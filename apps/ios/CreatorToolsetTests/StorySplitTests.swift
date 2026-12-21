@@ -19,6 +19,40 @@ final class StorySplitTests: XCTestCase {
         for i in from..<min(to, xs.count) { xs[i] = value }
     }
 
+    @MainActor
+    func testOpeningAShortVideoBuildsOnePlayableStory() async throws {
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "tiny", withExtension: "mp4"))
+        let model = StorySplitterModel()
+        model.open { PickedVideo(url: url, name: url.lastPathComponent) }
+        for _ in 0..<100 where model.loading || model.analysing != nil {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertNil(model.error)
+        XCTAssertNotNil(model.player)
+        XCTAssertEqual(model.stories.count, 1)
+        let story = try XCTUnwrap(model.stories.first)
+        model.seek(story.end / 2)
+        XCTAssertTrue(model.isCurrent(story))
+        model.seek(story.end)
+        XCTAssertFalse(model.isCurrent(story))
+    }
+
+    @MainActor
+    func testPlayheadMovesAcrossCutsAndSeeksBack() {
+        let cursor = StoryPlayhead()
+        let cuts = [StorySplitterModel.Cut(t: 8, mine: true)]
+        cursor.move(to: 7.9, cuts: cuts, duration: 12)
+        XCTAssertEqual(cursor.index, 0)
+        cursor.move(to: 8, cuts: cuts, duration: 12)
+        XCTAssertEqual(cursor.index, 1)
+        cursor.move(to: 12, cuts: cuts, duration: 12)
+        XCTAssertNil(cursor.index)
+        cursor.move(to: 9, cuts: [], duration: 12)
+        XCTAssertEqual(cursor.index, 0)
+        cursor.move(to: .nan, cuts: cuts, duration: 12)
+        XCTAssertEqual(cursor.seconds, 9)
+    }
+
     func testFindsHardCutsPausesAndABeat() {
         let frames = (0..<(30 * 30)).map { StorySplit.Frame(t: Double($0) / 30, diff: $0 == 300 ? 0.2 : 0.004) }
         // speech: short, irregular gaps between words, and one 0.6 s pause

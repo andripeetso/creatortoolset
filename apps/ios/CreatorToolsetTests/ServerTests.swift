@@ -35,6 +35,18 @@ final class ServerTests: XCTestCase {
         return cookie
     }
 
+    /// Adding the address starts the connection check. Wait for its route before starting an upload.
+    private func connected() async throws -> (Server, API) {
+        let cookie = try await signIn()
+        let server = Server(url: origin, username: "admin")
+        Servers.shared.add(server, cookie: cookie)
+        for _ in 0..<100 {
+            if let api = Servers.shared.api, !api.unrouted { return (server, api) }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw URLError(.cannotConnectToHost)
+    }
+
     func testSignInLink() async throws {
         let cookie = try await signIn()
         struct Link: Decodable { let path: String? }
@@ -62,7 +74,7 @@ final class ServerTests: XCTestCase {
         Servers.shared.add(Server(url: origin, username: "admin"), cookie: cookie)
         struct Secret: Decodable { let secret: String }
         struct On: Decodable { let recovery: [String] }
-        let made = try JSONDecoder().decode(Secret.self, from: try await API(server: origin, cookie: cookie).send("/api/auth/code/new"))
+        let made = try JSONDecoder().decode(Secret.self, from: try await API(server: origin, cookie: cookie).send("/api/auth/code/new", json: [String: String]()))
         let key = Self.base32(made.secret)
         let (data, response) = try await API.session.data(
             for: API(server: origin, cookie: cookie).request("/api/auth/code/on", method: "POST", json: ["code": Self.totp(key)]))
@@ -147,10 +159,7 @@ final class ServerTests: XCTestCase {
     }
 
     func testUploadAndScreens() async throws {
-        let cookie = try await signIn()
-        let server = Server(url: origin, username: "admin")
-        Servers.shared.add(server, cookie: cookie)
-        let api = try XCTUnwrap(Servers.shared.api)
+        let (server, api) = try await connected()
 
         let engine = UploadEngine.shared
         let name = "tinyacrobatics-\(UUID().uuidString.prefix(8)).mov"
@@ -198,10 +207,7 @@ final class ServerTests: XCTestCase {
     }
 
     func testRealContent() async throws {
-        let cookie = try await signIn()
-        let server = Server(url: origin, username: "admin")
-        Servers.shared.add(server, cookie: cookie)
-        let api = try XCTUnwrap(Servers.shared.api)
+        let (server, api) = try await connected()
 
         // a script to film and a post that is ready
         struct Made: Decodable { let id: String }
@@ -266,10 +272,7 @@ final class ServerTests: XCTestCase {
     /// New edit: two clips picked, Start. The edit is there with both uploads waiting before any byte goes; once both
     /// are in, it has them as its sources and its first step (analyze) is queued, without the phone doing more.
     func testNewEdit() async throws {
-        let cookie = try await signIn()
-        let server = Server(url: origin, username: "admin")
-        Servers.shared.add(server, cookie: cookie)
-        let api = try XCTUnwrap(Servers.shared.api)
+        let (server, api) = try await connected()
         let engine = UploadEngine.shared
         let edits = PhoneEdits.shared
 
@@ -320,10 +323,7 @@ final class ServerTests: XCTestCase {
         // Chats in the app around the tests reads the edits too, and clears a started edit's copies on the phone: hold it
         UserDefaults.standard.set("1", forKey: "ChatsSignedOut")
         defer { UserDefaults.standard.removeObject(forKey: "ChatsSignedOut") }
-        let cookie = try await signIn()
-        let server = Server(url: origin, username: "admin")
-        Servers.shared.add(server, cookie: cookie)
-        let api = try XCTUnwrap(Servers.shared.api)
+        let (server, api) = try await connected()
         let engine = UploadEngine.shared
         let edits = PhoneEdits.shared
         let video = try Data(contentsOf: try XCTUnwrap(Bundle(for: Self.self).url(forResource: "tiny", withExtension: "mp4")))

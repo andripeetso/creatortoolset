@@ -52,14 +52,16 @@ final class UploadTabTests: XCTestCase {
     }
 
     func testSelectAllPicksWhatCanStillBePicked() {
-        XCTAssertEqual(UploadSums.selectAll(roll, picked: []), .pick(["new", "new2"]))
-        XCTAssertEqual(UploadSums.selectAll(roll, picked: ["new"]), .pick(["new", "new2"]))
-        XCTAssertEqual(UploadSums.selectAll(roll, picked: ["new", "new2"]), .clear)
-        XCTAssertEqual(UploadSums.selectAll(UploadSums.listed(roll, filter: .favourites), picked: []), .pick(["new"]))
-        let sent = [PhoneClip(id: "there", badge: .uploaded)]
-        XCTAssertNil(UploadSums.selectAll(sent, picked: []))
-        XCTAssertEqual(UploadSums.selectAll(sent, picked: ["new"]), .clear)
-        XCTAssertNil(UploadSums.selectAll([], picked: []))
+        let memo = RollMemo()
+        _ = memo.clips("initial") { roll }
+        XCTAssertEqual(memo.listing(filter: .all, album: [], picked: []).action, .pick(["new", "new2"]))
+        XCTAssertEqual(memo.listing(filter: .all, album: [], picked: ["new", "new2"]).action, .clear)
+        XCTAssertEqual(memo.listing(filter: .favourites, album: [], picked: []).action, .pick(["new"]))
+        XCTAssertEqual(memo.listing(filter: .album("a"), album: ["new2"], picked: []).action, .pick(["new2"]))
+        XCTAssertNil(memo.listing(filter: .album("a"), album: [], picked: []).action)
+        _ = memo.clips("changed") { [] }
+        XCTAssertNil(memo.listing(filter: .all, album: [], picked: []).action)
+        XCTAssertEqual(memo.listing(filter: .all, album: [], picked: ["new"]).action, .clear)
     }
 
     func testUploadCountsPickedAndAddedEarlierOnce() {
@@ -170,7 +172,7 @@ final class UploadTabTests: XCTestCase {
         var picks = 0
         let redraw = median {
             let shown = UploadSums.listed(clips, filter: .notUploaded)
-            if case .pick(let open) = UploadSums.selectAll(shown, picked: []) { picks = open.count }
+            if case .pick(let open) = UploadSums.selectAll(available: shown.compactMap { $0.canPick ? $0.id : nil }, picked: []) { picks = open.count }
             _ = UploadSums.toSend(picked: ["asset-4000", "asset-4001"], uploads: uploads, badge: badge)
         }
         print(String(format: "UPLOAD-TAB-TIMING 5000 clips: walk %.2f ms, one redraw's sums %.2f ms", walk, redraw))

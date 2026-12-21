@@ -252,18 +252,25 @@ enum ChatList {
         func maker(_ video: ReviewListItem) -> String? {
             video.source.flatMap(AppRoute.from(path:)).map(path).flatMap { have.contains($0) ? $0 : nil }
         }
-        let newest = videos.filter { $0.picture != nil }.sorted { $0.at > $1.at }
+        var latest: [String: ReviewListItem] = [:]
+        var pictures: [String: ReviewListItem] = [:]
+        var standalone: [ChatRow] = []
+        for video in videos {
+            guard let id = maker(video) else { standalone.append(row(video)); continue }
+            if video.at > (latest[id]?.at ?? -.infinity) { latest[id] = video }
+            if video.picture != nil, video.at > (pictures[id]?.at ?? -.infinity) { pictures[id] = video }
+        }
         let rows = others.map { row in
             var row = row
-            row.picture = newest.first { maker($0) == row.id }?.picture ?? row.picture
-            // its cut waits in Review: the row opens the cut there and says which version is ready, not the file's name
-            if row.status == .review, let video = videos.filter({ maker($0) == row.id }).max(by: { $0.at < $1.at }) {
+            row.picture = pictures[row.id]?.picture ?? row.picture
+            // The newest cut can be waiting for review before its picture is ready.
+            if row.status == .review, let video = latest[row.id] {
                 row.review = video.id
                 row.detail = video.ready
             }
             return row
         }
-        return rows + videos.filter { maker($0) == nil }.map(row)
+        return rows + standalone
     }
 
     /// A row he dismissed steps back under Done and says nothing, until something about it changes
@@ -840,6 +847,7 @@ struct ChatsView: View {
     }
 
     private var list: some View {
+        let shown = self.shown
         // one workspace on this computer: naming it on every row says nothing
         let many = (workspaces.lists[servers.currentId ?? ""]?.count ?? 0) > 1
         return List {

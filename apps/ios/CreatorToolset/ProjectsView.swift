@@ -29,12 +29,13 @@ struct ProjectsView: View {
 
     private var list: some View {
         let words = query.trimmingCharacters(in: .whitespaces).lowercased()
-        let edits = chats.rows.filter { !$0.route.isAssistant }
+        let edits = ProjectEdits(rows: chats.rows, sessions: model.sessions)
         let sessions = model.sessions.filter { $0.shows(kind: kind.isEmpty ? nil : kind, words: words) }
-        let reviews = edits.filter { $0.shelf == .active && $0.status == .review }
+        let reviews = chats.rows.filter { !$0.route.isAssistant && $0.shelf == .active && $0.status == .review }
         // a review sits under To review, not twice on one screen
-        let others = ChatList.others(edits, sessions: model.sessions)
-            .filter { row in (words.isEmpty || row.title.lowercased().contains(words)) && !reviews.contains { $0.id == row.id } }
+        let reviewIDs = Set(reviews.map(\.id))
+        let others = edits.others
+            .filter { row in (words.isEmpty || row.title.lowercased().contains(words)) && !reviewIDs.contains(row.id) }
         let toReview = reviews.filter { words.isEmpty || $0.title.lowercased().contains(words) }
         return List {
             header
@@ -127,8 +128,8 @@ struct ProjectsView: View {
     }
 
     /// A project's card, with the badge of its edit that waits on the person, when one does.
-    private func card(_ session: WorkshopSession, edits: [ChatRow]) -> some View {
-        let waits = edits.first { $0.status.waitsOnYou && ChatList.belongs($0, to: session) }?.status
+    private func card(_ session: WorkshopSession, edits: ProjectEdits) -> some View {
+        let waits = edits.waiting(for: session)
         return Button { AppNavigator.shared.open(.session(session.id)) } label: { ProjectCard(session: session, waits: waits) }
             .buttonStyle(.plain)
             .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))

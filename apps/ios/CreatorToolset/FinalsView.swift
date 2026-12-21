@@ -417,17 +417,63 @@ struct ReadyToPost: Identifiable, Hashable {
     var line: String { piece?.summary ?? session.kindLabel ?? "" }
 
     /// Every session with that status, in the server's order, each with its newest final.
-    static func list(sessions: [WorkshopSession], pieces: [FinalsData.Piece], made: FinalsSessions) -> [ReadyToPost] {
-        sessions.filter(\.toPost).map { session in
-            let its = pieces.filter { made.session(of: $0)?.id == session.id }
-            return ReadyToPost(session: session, piece: its.max { $0.when.date < $1.when.date })
+    static func list(sessions: [WorkshopSession], catalog: FinalsCatalog?, made: FinalsSessions) -> [ReadyToPost] {
+        let ready = sessions.filter(\.toPost)
+        guard !ready.isEmpty else { return [] }
+        var latest: [String: FinalsData.Piece] = [:]
+        for month in catalog?.months ?? [] {
+            for piece in month.pieces {
+                guard let session = made.session(of: piece), session.toPost, latest[session.id] == nil else { continue }
+                latest[session.id] = piece
+            }
+        }
+        return ready.map { ReadyToPost(session: $0, piece: latest[$0.id]) }
+    }
+}
+
+/// The date order, sections and counts change only when the library changes.
+struct FinalsCatalog {
+    struct Month {
+        let title: String
+        var pieces: [FinalsData.Piece]
+    }
+
+    let data: FinalsData
+    private(set) var months: [Month] = []
+    private(set) var counts: [FinalsData.Piece.Kind: Int] = [:]
+
+    init(_ data: FinalsData) {
+        self.data = data
+        let dated = data.stacks.enumerated().map { (piece: $0.element, date: $0.element.when.date, at: $0.offset) }
+        // Keep the server order on a tie, including pieces without a date.
+        for item in dated.sorted(by: { $0.date != $1.date ? $0.date > $1.date : $0.at < $1.at }) {
+            if let kind = item.piece.type { counts[kind, default: 0] += 1 }
+            let title = item.date == .distantPast ? "" : item.date.formatted(.dateTime.month(.wide).year())
+            if months.last?.title != title { months.append(Month(title: title, pieces: [])) }
+            months[months.count - 1].pieces.append(item.piece)
+        }
+    }
+
+    func matching(query: String, kind: FinalsData.Piece.Kind?, folder: String?) -> [Month] {
+        let words = query.trimmingCharacters(in: .whitespaces).lowercased()
+        if words.isEmpty, kind == nil, folder == nil { return months }
+        return months.compactMap { month in
+            let pieces = month.pieces.filter { piece in
+                if let kind, piece.type != kind { return false }
+                if let folder, piece.folder != folder { return false }
+                if words.isEmpty || piece.title.lowercased().contains(words) { return true }
+                return piece.versions.contains { ($0.name ?? $0.file).lowercased().contains(words) }
+            }
+            return pieces.isEmpty ? nil : Month(title: month.title, pieces: pieces)
         }
     }
 }
 
 @MainActor
 final class FinalsModel: ObservableObject {
-    @Published private(set) var data: FinalsData?
+    @Published private(set) var catalog: FinalsCatalog?
+    var data: FinalsData? { catalog?.data }
+    private var request = 0
     @Published private(set) var links = FinalsLinks()
     @Published private(set) var edits: [FinalsEdit] = []
     @Published private(set) var error: String?
@@ -454,44 +500,65 @@ final class FinalsModel: ObservableObject {
         }
         let key = "\(api.cacheKey)\(studio ? "-studio" : "")"
         #if DEBUG
-        if PhoneDemo.on { return data = PhoneDemo.finals }
+        if PhoneDemo.on { return catalog = PhoneDemo.finals.map(FinalsCatalog.init) }
         #endif
+        if key == self.key, !force, let checkedAt, Date().timeIntervalSince(checkedAt) < 60 { return }
+        request += 1
+        let current = request
+        defer { if request == current, loading { loading = false } }
         if key != self.key {
-            self.key = key
-            data = DiskCache.read("finals-\(key)")
-            links = DiskCache.read("finals-links-\(key)") ?? FinalsLinks()
-            edits = DiskCache.read("finals-edits-\(key)") ?? []
+            self.key = nil
             checkedAt = nil
+            catalog = nil
+            links = FinalsLinks()
+            edits = []
+            loading = true
+            error = nil
+            needsSignIn = false
+            let cached = await Task.detached(priority: .userInitiated) {
+                (DiskCache.read("finals-\(key)", as: FinalsData.self).map(FinalsCatalog.init),
+                 DiskCache.read("finals-links-\(key)", as: FinalsLinks.self) ?? FinalsLinks(),
+                 DiskCache.read("finals-edits-\(key)", as: [FinalsEdit].self) ?? [])
+            }.value
+            guard request == current, !Task.isCancelled else { return }
+            self.key = key
+            (catalog, links, edits) = cached
         }
-        if !force, let checkedAt, Date().timeIntervalSince(checkedAt) < 60 { return }
-        loading = data == nil
-        defer { if key == self.key { loading = false } }   // another list asked for meanwhile is still being read
+        if loading != (data == nil) { loading = data == nil }
         // a server without the Workshop link or the AI Editor, an account without them: the finals show all the same
         async let linked: FinalsLinks? = try? await api.get("/api/library/workshop")
         async let edited: Lossy<FinalsEdit>? = try? await api.get("/api/editor")
         do {
             let answer = studio ? try await api.studioFinals() : FinalsData(core: try await api.finals())
-            guard key == self.key else { return }   // another list was asked for meanwhile
-            let fresh = answer.showable
-            if fresh != data { data = fresh }
-            DiskCache.write("finals-\(key)", fresh)
-            checkedAt = Date()
-            error = nil
-            needsSignIn = false
+            guard request == current, !Task.isCancelled else { return }
+            let previous = data
+            let updated = await Task.detached(priority: .userInitiated) { () -> FinalsCatalog? in
+                let fresh = answer.showable
+                return fresh == previous ? nil : FinalsCatalog(fresh)
+            }.value
+            guard request == current, !Task.isCancelled else { return }
+            if let updated {
+                catalog = updated
+                DiskCache.writeLater("finals-\(key)", updated.data)
+            }
+            if loading { loading = false }
+            if error != nil { error = nil }
+            if needsSignIn { needsSignIn = false }
         } catch {
-            // a load SwiftUI called off (the screen restarted it or was left) is no lost connection
-            guard key == self.key, !Task.isCancelled else { return }
+            guard request == current, !Task.isCancelled else { return }
             needsSignIn = error.needsToolsetSignIn
             self.error = needsSignIn ? nil : error.localizedDescription
+            checkedAt = nil
         }
-        if let fresh = await linked, key == self.key {
-            if fresh != links { links = fresh }
-            DiskCache.write("finals-links-\(key)", fresh)
+        if let fresh = await linked, request == current, !Task.isCancelled, fresh != links {
+            links = fresh
+            DiskCache.writeLater("finals-links-\(key)", fresh)
         }
-        if let fresh = await edited?.wrappedValue, key == self.key {
-            if fresh != edits { edits = fresh }
-            DiskCache.write("finals-edits-\(key)", fresh)
+        if let fresh = await edited?.wrappedValue, request == current, !Task.isCancelled, fresh != edits {
+            edits = fresh
+            DiskCache.writeLater("finals-edits-\(key)", fresh)
         }
+        if request == current, !Task.isCancelled, error == nil, !needsSignIn { checkedAt = Date() }
     }
 }
 
@@ -516,8 +583,8 @@ struct FinalsView: View {
     private var studio: Bool { FinalsModel.usesStudio(plugins, access) }
 
     var body: some View {
-        let made = FinalsSessions(pieces: pieces, sessions: workshop.sessions, links: model.links, edits: model.edits)
-        let ready = ReadyToPost.list(sessions: workshop.sessions, pieces: pieces, made: made)
+        let months = model.catalog?.matching(query: query, kind: kind, folder: folder) ?? []
+        let ready = query.isEmpty ? readyToPost : []
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if model.needsSignIn {
@@ -525,13 +592,13 @@ struct FinalsView: View {
                 } else if let error = model.error {
                     Problem(text: error).padding(.horizontal)
                 }
-                if !ready.isEmpty, query.isEmpty { readyRow(ready) }
+                if !ready.isEmpty { readyRow(ready) }
                 if !pieces.isEmpty { filters.padding(.horizontal) }
             }
 
             if model.loading {
                 ProgressView().padding(.top, 60)
-            } else if shown.isEmpty, model.data != nil, !pieces.isEmpty || ready.isEmpty {
+            } else if months.isEmpty, model.data != nil, !pieces.isEmpty || ready.isEmpty {
                 ToolIntro(symbol: "paperplane", title: pieces.isEmpty ? "Nothing to publish yet" : "No matching finals")
                     .padding(.top, 40)
             }
@@ -567,17 +634,23 @@ struct FinalsView: View {
             await sessions
             openAtLaunch()
         }
-        .navigationDestination(for: FinalsData.Piece.self) { detail($0, made: made) }
+        .navigationDestination(for: FinalsData.Piece.self) { detail($0) }
         .navigationDestination(for: WorkshopSession.self) { FinalDetailView(piece: nil, link: nil, made: $0, sure: true, api: model.api) }
-        .navigationDestination(item: $opened) { detail($0, made: made) }
+        .navigationDestination(item: $opened) { detail($0) }
         .navigationDestination(item: $openedSession) { FinalDetailView(piece: nil, link: nil, made: $0, sure: true, api: model.api) }
         .navigationDestination(item: $tool) { name in
             if name == "captions" { CaptionStudioView() } else { StorySplitterView() }
         }
     }
 
-    private func detail(_ piece: FinalsData.Piece, made: FinalsSessions) -> some View {
-        FinalDetailView(piece: piece, link: model.links.link(of: piece.id), made: made.session(of: piece),
+    private var readyToPost: [ReadyToPost] {
+        let made = FinalsSessions(pieces: pieces, sessions: workshop.sessions, links: model.links, edits: model.edits)
+        return ReadyToPost.list(sessions: workshop.sessions, catalog: model.catalog, made: made)
+    }
+
+    private func detail(_ piece: FinalsData.Piece) -> some View {
+        let made = FinalsSessions(pieces: [piece], sessions: workshop.sessions, links: model.links, edits: model.edits)
+        return FinalDetailView(piece: piece, link: model.links.link(of: piece.id), made: made.session(of: piece),
                         sure: made.sure(of: piece), api: model.api) {
             await model.load(studio: studio, force: true)
         }
@@ -627,40 +700,15 @@ struct FinalsView: View {
 
     private var pieces: [FinalsData.Piece] { model.data?.stacks ?? [] }
 
-    private var shown: [FinalsData.Piece] {
-        let words = query.trimmingCharacters(in: .whitespaces).lowercased()
-        func matches(_ piece: FinalsData.Piece) -> Bool {
-            if let kind, piece.type != kind { return false }
-            if let folder, piece.folder != folder { return false }
-            if words.isEmpty || piece.title.lowercased().contains(words) { return true }
-            return piece.versions.contains { ($0.name ?? $0.file).lowercased().contains(words) }
-        }
-        let dated: [(piece: FinalsData.Piece, date: Date, at: Int)] = pieces.enumerated()
-            .filter { matches($0.element) }
-            .map { (piece: $0.element, date: $0.element.when.date, at: $0.offset) }
-        // newest first; without dates, as the server listed them
-        return dated.sorted { $0.date != $1.date ? $0.date > $1.date : $0.at < $1.at }.map { $0.piece }
-    }
-
-    private var months: [(title: String, pieces: [FinalsData.Piece])] {
-        var out: [(title: String, pieces: [FinalsData.Piece])] = []
-        for piece in shown {
-            let date = piece.when.date
-            let title = date == .distantPast ? "" : date.formatted(.dateTime.month(.wide).year())
-            if out.last?.title == title { out[out.count - 1].pieces.append(piece) } else { out.append((title, [piece])) }
-        }
-        return out
-    }
-
     private var filters: some View {
         VStack(alignment: .leading, spacing: 8) {
             // a list whose pieces have no kind (the core library's) has no kind to pick
-            if pieces.contains(where: { $0.type != nil }) {
+            if let counts = model.catalog?.counts, !counts.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         chip("All \(pieces.count)", on: kind == nil) { kind = nil }
                         ForEach(FinalsData.Piece.Kind.allCases) { k in
-                            let n = pieces.filter { $0.type == k }.count
+                            let n = counts[k] ?? 0
                             if n > 0 { chip("\(k.plural) \(n)", on: kind == k) { kind = kind == k ? nil : k } }
                         }
                     }

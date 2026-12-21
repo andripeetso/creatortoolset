@@ -117,12 +117,26 @@ final class FinalsTests: XCTestCase {
         XCTAssertNil(postDescription(for: "7", link: empty, docs: []))
     }
 
+    func testCatalogKeepsDateOrderAndSearchesVersionsWithinFilters() throws {
+        var data = try ToolsetAPI.snake.decode(FinalsData.self, from: finals)
+        data.stacks.reverse()
+        let catalog = FinalsCatalog(data)
+        XCTAssertEqual(catalog.counts[.reel], 2)
+        XCTAssertEqual(catalog.months.flatMap(\.pieces).map(\.title), ["Sleep routine reel", "Client cuts"])
+        let found = catalog.matching(query: "  TEASER ", kind: .reel, folder: nil)
+        XCTAssertEqual(found.flatMap(\.pieces).map(\.title), ["Client cuts"])
+        XCTAssertTrue(catalog.matching(query: "teaser", kind: nil, folder: "1").isEmpty)
+        let plugin = FinalsCatalog(try ToolsetAPI.snake.decode(FinalsData.self, from: pluginStacks).showable)
+        XCTAssertEqual(plugin.matching(query: "rolling", kind: .reel, folder: "1").flatMap(\.pieces).map(\.id), ["11"])
+    }
+
     func testReadyToPostShowsEachSessionWithItsFinal() throws {
         let rows = try JSONDecoder().decode(Lossy<WorkshopSession>.self, from: sessions).wrappedValue
-        let pieces = try ToolsetAPI.snake.decode(FinalsData.self, from: finals).stacks
+        let catalog = FinalsCatalog(try ToolsetAPI.snake.decode(FinalsData.self, from: finals))
+        let pieces = catalog.data.stacks
         let linked = try JSONDecoder().decode(FinalsLinks.self, from: links)
         func ready(_ sessions: [WorkshopSession], links: FinalsLinks = FinalsLinks(), edits: [FinalsEdit] = []) -> [ReadyToPost] {
-            ReadyToPost.list(sessions: sessions, pieces: pieces,
+            ReadyToPost.list(sessions: sessions, catalog: catalog,
                              made: FinalsSessions(pieces: pieces, sessions: sessions, links: links, edits: edits))
         }
 
@@ -240,23 +254,31 @@ final class FinalsTests: XCTestCase {
         XCTAssertEqual(Orientation.allowed, .portrait)
         XCTAssertEqual(delegate.application(UIApplication.shared, supportedInterfaceOrientationsFor: nil), .portrait)
 
-        ScriptSession.enter(reader)
+        Orientation.enter(reader, keepAwake: true)
         XCTAssertTrue(UIApplication.shared.isIdleTimerDisabled)
         XCTAssertEqual(Orientation.allowed, .allButUpsideDown)
         XCTAssertEqual(delegate.application(UIApplication.shared, supportedInterfaceOrientationsFor: nil), .allButUpsideDown)
 
         // fullScreenCover handoff keeps both screen awake and landscape enabled
-        ScriptSession.enter(prompter)
-        ScriptSession.leave(reader)
+        Orientation.enter(prompter, keepAwake: true)
+        Orientation.leave(reader)
         await Task.yield()
         XCTAssertTrue(UIApplication.shared.isIdleTimerDisabled)
         XCTAssertEqual(Orientation.allowed, .allButUpsideDown)
 
-        ScriptSession.leave(prompter)
+        Orientation.leave(prompter)
         await Task.yield()
         XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
         XCTAssertEqual(Orientation.allowed, .portrait)
         XCTAssertEqual(delegate.application(UIApplication.shared, supportedInterfaceOrientationsFor: nil), .portrait)
+
+        let editor = UUID()
+        Orientation.enter(editor, keepAwake: false)
+        XCTAssertEqual(Orientation.allowed, .allButUpsideDown)
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+        Orientation.leave(editor)
+        await Task.yield()
+        XCTAssertEqual(Orientation.allowed, .portrait)
 
         // standalone prompter renders explicit white text (never light-mode black on black) without camera drop shadow
         let doc = WorkshopDoc(id: "d1", kind: "reel", title: "Reel", blocks: [.init(id: "b1", text: "Hello")], hooks: nil, caption: nil, pinned: nil)

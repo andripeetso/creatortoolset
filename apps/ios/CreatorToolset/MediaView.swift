@@ -5,7 +5,6 @@ import SwiftUI
 struct MediaView: View {
     @EnvironmentObject private var servers: Servers
     @ObservedObject private var access = ToolsetAccess.shared
-    @State private var query = ""
     @State private var uploading = debugArg("MakeUpload") != nil
     @State private var activity = false
 
@@ -16,7 +15,7 @@ struct MediaView: View {
             } else if servers.api == nil {
                 SignInAgainButton {}.padding(.horizontal, 24).frame(maxHeight: .infinity)
             } else {
-                LibraryBrowse(segment: .constant(.library))
+                LibraryBrowse()
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -25,10 +24,6 @@ struct MediaView: View {
                 // only as tall as the strip: an empty one draws nothing
                 .background(.bar, ignoresSafeAreaEdges: [])
         }
-        .environment(\.libraryQuery, query)
-        .environment(\.hidesUploadSegments, true)
-        // the website's own line for its Media Library page; a plug-in's catalog keeps its own
-        .searchable(text: $query, prompt: LibraryBrowse.catalog(ServerPlugins.shared, access) ? "Search footage" : "Search clips and transcripts")
         .toolsetPage()
         .navigationTitle("Media")
         .toolbar {
@@ -38,15 +33,7 @@ struct MediaView: View {
         }
         .workspaceSwitcher()
         .sheet(isPresented: $activity) { ActivityView() }
-        .navigationDestination(isPresented: $uploading) { UploadMediaView() }
-    }
-}
-
-/// Upload media: the camera roll, picked clips going to the workspace's Media Library. Media's Upload button and the
-/// first row of Tools open it.
-struct UploadMediaView: View {
-    var body: some View {
-        UploadView().environment(\.hidesUploadSegments, true)
+        .navigationDestination(isPresented: $uploading) { UploadView() }
     }
 }
 

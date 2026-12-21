@@ -34,7 +34,7 @@ final class PhotoLibrary: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
 
     @Published private(set) var access = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     @Published var kind: Kind = .videos {
-        didSet { reload() }
+        didSet { if kind != oldValue { assets = []; reload() } }
     }
     @Published private(set) var assets: [PHAsset] = []
     @Published private(set) var albums: [Album] = []
@@ -43,6 +43,9 @@ final class PhotoLibrary: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
     @Published private(set) var cameraMarks: [String: CameraMark] = [:]
     @Published private(set) var cameraCheck: (done: Int, total: Int)?
     let images = PHCachingImageManager()
+    @Published private(set) var reading = false
+    private(set) var revision = 0
+    private var fetch: Task<Void, Never>?
     private var observing = false
     private var cameraTask: Task<Void, Never>?
     /// Photos waiting for the camera check; switching Videos and Photos adds to it instead of starting over.
@@ -95,31 +98,44 @@ final class PhotoLibrary: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
     }
 
     func reload() {
+        fetch?.cancel()
         guard canRead else {
             assets = []
+            albums = []
+            reading = false
             return
         }
         if !observing {
             PHPhotoLibrary.shared().register(self)
             observing = true
         }
-        loadAlbums()
+        if assets.isEmpty { reading = true }
+        fetch = Task { [kind] in
+            let (list, found) = await Self.snapshot(kind)
+            guard !Task.isCancelled, canRead, kind == self.kind else { return }
+            if found != albums { albums = found }
+            revision += 1
+            assets = list
+            if reading { reading = false }
+            if kind == .photos { checkCameraOrigins() }
+        }
+    }
+
+    /// PhotoKit fetches and enumeration can block on a large library.
+    nonisolated private static func snapshot(_ kind: Kind) async -> ([PHAsset], [Album]) {
         let result = PHAsset.fetchAssets(with: kind == .videos ? .video : .image, options: Self.fetchOptions())
         var list: [PHAsset] = []
         list.reserveCapacity(result.count)
-        result.enumerateObjects { asset, _, _ in list.append(asset) }
-        assets = list
-        if kind == .photos { checkCameraOrigins() }
-    }
-
-    /// The person's own albums, in the order Photos shows them.
-    private func loadAlbums() {
+        result.enumerateObjects { asset, _, stop in
+            if Task.isCancelled { stop.pointee = true } else { list.append(asset) }
+        }
+        guard !Task.isCancelled else { return ([], []) }
         var found: [Album] = []
         PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: nil)
             .enumerateObjects { collection, _, _ in
                 found.append(Album(id: collection.localIdentifier, title: collection.localizedTitle ?? "Album"))
             }
-        if found != albums { albums = found }
+        return (list, found)
     }
 
     private func checkCameraOrigins() {
@@ -153,7 +169,9 @@ final class PhotoLibrary: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
                 batch.map { ($0.localIdentifier, CameraOrigin.quick($0) ?? CameraOrigin.fromMetadata($0)) }
             }.value
             let now = Date()
-            for entry in found { cameraMarks[entry.id] = CameraMark(camera: entry.camera, checkedAt: now) }
+            var updated = cameraMarks
+            for entry in found { updated[entry.id] = CameraMark(camera: entry.camera, checkedAt: now) }
+            cameraMarks = updated
             cameraDone += batch.count
             cameraCheck = (cameraDone, cameraDone + cameraQueue.count)
             batches += 1
@@ -306,6 +324,7 @@ final class LibraryIndex: ObservableObject {
     @Published private(set) var marks: [String: [String: Mark]] = [:]
     @Published private(set) var progress: (done: Int, total: Int)?
     private var running: Task<Void, Never>?
+    private var checkingServer: String?
     private var queue: [PHAsset] = []
     private var queued: Set<String> = []
     private var done = 0
@@ -324,11 +343,13 @@ final class LibraryIndex: ObservableObject {
 
     func markInLibrary(_ assetIds: [String], server: String?) {
         guard let server, !assetIds.isEmpty else { return }
+        var known = marks[server] ?? [:]
         for id in assetIds {
-            var mark = marks[server]?[id] ?? Mark(name: "", size: 0, inLibrary: true, checkedAt: Date())
+            var mark = known[id] ?? Mark(name: "", size: 0, inLibrary: true, checkedAt: Date())
             mark.inLibrary = true
-            marks[server, default: [:]][id] = mark
+            known[id] = mark
         }
+        marks[server] = known
         save()
     }
 
@@ -343,6 +364,16 @@ final class LibraryIndex: ObservableObject {
     /// Queues the clips that need asking and keeps the one running check going: switching Videos and Photos adds to
     /// it, never starts it over. `check` answers which of the names (with their sizes) the library has.
     func refresh(_ assets: [PHAsset], server: String, check: @escaping ([(name: String, size: Int64)]) async throws -> Set<String>) {
+        // A batch added after a server switch must use the new library's check.
+        if checkingServer != server {
+            running?.cancel()
+            running = nil
+            checkingServer = server
+            progress = nil
+            queue = []
+            queued = []
+            done = 0
+        }
         let now = Date()
         let known = marks[server] ?? [:]
         let pending = assets.filter { !queued.contains($0.localIdentifier) && Self.needsCheck(known[$0.localIdentifier], now: now) }
@@ -355,20 +386,23 @@ final class LibraryIndex: ObservableObject {
 
     private func drain(server: String, check: ([(name: String, size: Int64)]) async throws -> Set<String>) async {
         defer {
-            running = nil
-            progress = nil
-            queue = []
-            queued = []
-            done = 0
-            save()
+            if !Task.isCancelled {
+                running = nil
+                progress = nil
+                queue = []
+                queued = []
+                done = 0
+                save()
+            }
         }
         var batches = 0
-        while !queue.isEmpty {
+        while !Task.isCancelled, !queue.isEmpty {
             let batch = Array(queue.prefix(200))
             queue.removeFirst(batch.count)
             let named: [(id: String, name: String, size: Int64)] = await Task.detached(priority: .utility) {
                 batch.compactMap { asset in Exporter.nameAndSize(for: asset).map { (asset.localIdentifier, $0.name, $0.size) } }
             }.value
+            guard !Task.isCancelled else { return }
             // the server answers per name, and iPhones reuse IMG_ numbers: each request carries every name once
             var remaining = named
             while !remaining.isEmpty {
@@ -379,12 +413,15 @@ final class LibraryIndex: ObservableObject {
                     if seen.insert(entry.name.lowercased()).inserted { round.append(entry) } else { later.append(entry) }
                 }
                 guard let found = try? await check(round.map { ($0.name, $0.size) }) else { return }  // offline: next time
+                guard !Task.isCancelled else { return }
                 let now = Date()
+                var known = marks[server] ?? [:]
                 for entry in round {
-                    let already = marks[server]?[entry.id]?.inLibrary == true
-                    marks[server, default: [:]][entry.id] = Mark(name: entry.name, size: entry.size,
-                                                                inLibrary: already || found.contains(entry.name), checkedAt: now)
+                    let already = known[entry.id]?.inLibrary == true
+                    known[entry.id] = Mark(name: entry.name, size: entry.size,
+                                           inLibrary: already || found.contains(entry.name), checkedAt: now)
                 }
+                marks[server] = known
                 remaining = later
             }
             done += batch.count
@@ -403,7 +440,9 @@ final class LibraryIndex: ObservableObject {
 /// A square thumbnail of a Photos clip.
 struct AssetThumbnail: View {
     let assetId: String
+    var asset: PHAsset?
     var side: CGFloat = 120
+    @Environment(\.displayScale) private var scale
     @State private var image: UIImage?
 
     var body: some View {
@@ -412,12 +451,14 @@ struct AssetThumbnail: View {
             if let image { Image(uiImage: image).resizable().scaledToFill() }
         }
         .clipped()
-        .task(id: assetId) { await load() }
+        .task(id: "\(assetId)|\(side * scale)") { await load() }
     }
 
     private func load() async {
-        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil).firstObject else { return }
-        let scale = UIScreen.main.scale
+        guard let asset = asset ?? PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil).firstObject else {
+            image = nil
+            return
+        }
         let size = CGSize(width: side * scale, height: side * scale)
         let options = PHImageRequestOptions()
         options.deliveryMode = .opportunistic
@@ -431,6 +472,9 @@ struct AssetThumbnail: View {
             }
             continuation.onTermination = { _ in images.cancelImageRequest(request) }
         }
-        for await picture in stream { image = picture }
+        for await picture in stream {
+            guard !Task.isCancelled else { return }
+            image = picture
+        }
     }
 }

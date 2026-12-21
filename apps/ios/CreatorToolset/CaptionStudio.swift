@@ -462,9 +462,45 @@ final class CaptionFonts: ObservableObject {
     }
 }
 
+/// Rows observe only the highlighted IDs. Only the animated overlay needs each video frame.
 @MainActor
-final class CaptionClock: ObservableObject {
-    @Published var time: Double = 0
+@Observable
+final class CaptionClock {
+    private(set) var time: Double = 0
+    private(set) var current: CapCue?
+    private(set) var highlighted: Set<Int> = []
+    private var nextChange = -Double.infinity
+    private var cues: [CapCue] = []
+
+    func replace(_ cues: [CapCue]) {
+        self.cues = cues
+        nextChange = -.infinity
+        advance(to: time)
+    }
+
+    func advance(to seconds: Double) {
+        guard seconds.isFinite else { return }
+        let seekBack = seconds < time
+        time = seconds
+        guard seekBack || seconds >= nextChange else { return }
+
+        // Keep input order for overlapping cues and light up all rows covering this moment.
+        var active: Set<Int> = []
+        var first: CapCue?
+        var boundary = Double.infinity
+        for cue in cues {
+            if cue.start > seconds {
+                boundary = min(boundary, cue.start)
+            } else if seconds < cue.end {
+                if first == nil { first = cue }
+                active.insert(cue.id)
+                boundary = min(boundary, cue.end)
+            }
+        }
+        nextChange = boundary
+        if highlighted != active { highlighted = active }
+        if current != first { current = first }
+    }
 }
 
 /// Videos picked on this phone, kept until the server has the original and the captions, so a project carries on
@@ -558,7 +594,11 @@ final class CaptionEditor: ObservableObject, Identifiable {
     private var connection: API? { API.current.flatMap { $0.cacheKey == server ? $0 : nil } }
     @Published var name = ""
     @Published private(set) var clips: [CapClip] = []
-    @Published private(set) var clip: CapClip?
+    @Published private(set) var clip: CapClip? {
+        didSet {
+            if clip?.cues != oldValue?.cues { clock.replace(clip?.cues ?? []) }
+        }
+    }
     @Published private(set) var presets: [CapPreset] = DiskCache.read(CaptionEditor.presetsKey) ?? []
     /// What's running; nil when idle. Each operation sets it and clears it itself.
     enum Step: Equatable {
@@ -646,8 +686,6 @@ final class CaptionEditor: ObservableObject, Identifiable {
     var style: CapStyle? { clip?.style ?? presets.first?.style }
     var transcript: String { cues.map(\.text).joined(separator: "\n") }
     var matched: Bool { clip?.cadenceApplied ?? false }
-
-    func cue(at t: Double) -> CapCue? { cues.first { t >= $0.start && t < $0.end } }
 
     // MARK: Loading
 
@@ -772,6 +810,7 @@ final class CaptionEditor: ObservableObject, Identifiable {
                 size = CGSize(width: size.height, height: size.width)
             }
         }
+        guard self.player === player, !Task.isCancelled else { return }
         if size.width > 0 { frame = size }
         if let family = next.style?.fontFamily { await CaptionFonts.shared.load(family) }
     }
@@ -780,6 +819,7 @@ final class CaptionEditor: ObservableObject, Identifiable {
         if let observer { player?.removeTimeObserver(observer) }
         player?.pause()
         player = next
+        clock.advance(to: 0)
         #if DEBUG
         if let t = debugArg("SeekTo").flatMap(Double.init) {
             Task {
@@ -788,8 +828,11 @@ final class CaptionEditor: ObservableObject, Identifiable {
             }
         }
         #endif
-        observer = next.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] t in
-            MainActor.assumeIsolated { self?.clock.time = t.seconds }
+        observer = next.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self, weak next] t in
+            MainActor.assumeIsolated {
+                guard let self, let next, self.player === next else { return }
+                self.clock.advance(to: t.seconds)
+            }
         }
     }
 

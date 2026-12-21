@@ -164,6 +164,7 @@ final class WorkshopModel: ObservableObject {
     @Published private(set) var needsSignIn = false
     @Published private(set) var loading = false
     private var checkedAt: Date?
+    private var request = 0
     /// The server and account the sessions are of.
     private var key: String?
 
@@ -189,18 +190,22 @@ final class WorkshopModel: ObservableObject {
         if PhoneDemo.on { return sessions = PhoneDemo.sessions }
         #endif
         if !force, let checkedAt, Date().timeIntervalSince(checkedAt) < 60 { return }
-        loading = sessions.isEmpty
-        defer { loading = false }
+        request += 1
+        let current = request
+        if loading != sessions.isEmpty { loading = sessions.isEmpty }
+        defer { if request == current, loading { loading = false } }
         do {
             let fresh: Lossy<WorkshopSession> = try await api.get("/api/workshop/sessions")
-            guard api.cacheKey == key else { return }   // the server changed while it was asked
-            sessions = fresh.wrappedValue
-            DiskCache.write("workshop-\(api.cacheKey)", sessions)
+            guard request == current, api.cacheKey == key, !Task.isCancelled else { return }
+            if sessions != fresh.wrappedValue {
+                sessions = fresh.wrappedValue
+                DiskCache.writeLater("workshop-\(api.cacheKey)", sessions)
+            }
             checkedAt = Date()
-            error = nil
-            needsSignIn = false
+            if error != nil { error = nil }
+            if needsSignIn { needsSignIn = false }
         } catch {
-            guard api.cacheKey == key else { return }
+            guard request == current, api.cacheKey == key, !Task.isCancelled else { return }
             needsSignIn = error.needsToolsetSignIn
             self.error = needsSignIn ? nil : error.localizedDescription
         }

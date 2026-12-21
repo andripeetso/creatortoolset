@@ -15,7 +15,7 @@ struct UploadItem: Codable, Identifiable, Hashable {
         /// stopped there finds no move, and is dropped.
         static let moves: [State: Set<State>] = [
             .picked: [
-                .preparing,   // Upload (uploadAll → retry)
+                .preparing,   // Upload (prepareUploads)
                 .sending,     // a New edit's Start (send)
                 .picked,      // a New edit's Try again before anything was sent (restart)
             ],
@@ -222,17 +222,47 @@ final class UploadStore: ObservableObject {
     @discardableResult
     func move(_ id: UUID, to next: UploadItem.State, _ change: (inout UploadItem) -> Void = { _ in }) -> Bool {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return false }
-        var item = items[i]
-        guard item.state.canMove(to: next) else {
-            Self.log.error("upload move refused: \(item.state.rawValue, privacy: .public) to \(next.rawValue, privacy: .public)")
+        let before = items[i]
+        var item = before
+        guard Self.move(&item, to: next, change) else { return false }
+        items[i] = item
+        save(soon: Self.onlyProgress(before, item))
+        return true
+    }
+
+    private static func move(_ item: inout UploadItem, to next: UploadItem.State, _ change: (inout UploadItem) -> Void) -> Bool {
+        let from = item.state
+        guard from.canMove(to: next) else {
+            Self.log.error("upload move refused: \(from.rawValue, privacy: .public) to \(next.rawValue, privacy: .public)")
             assert(!item.isWorking, "an upload on its way has no move from \(item.state) to \(next)")
             return false
         }
-        let before = item
         item.state = next
         change(&item)
-        items[i] = item
-        save(soon: Self.onlyProgress(before, item))
+        return true
+    }
+
+    static func resetRetry(_ item: inout UploadItem) {
+        item.attempts = 0
+        item.nextAttemptAt = nil
+        item.note = nil
+        item.catalog = nil
+    }
+
+    /// Publish, reindex and save once for the whole selection, including any failed clips.
+    func prepareUploads(blur: Bool?, server: String?) -> Bool {
+        var batch = items
+        var changed = false
+        for i in batch.indices where batch[i].edit == nil && (batch[i].state == .picked || batch[i].state == .failed) {
+            let applyBlur = batch[i].state == .picked && batch[i].server == server
+            if Self.move(&batch[i], to: .preparing, { item in
+                if applyBlur { item.blur = blur }
+                Self.resetRetry(&item)
+            }) { changed = true }
+        }
+        guard changed else { return false }
+        items = batch
+        save()
         return true
     }
 
@@ -296,6 +326,27 @@ enum AppFiles {
     static let slices: URL = dir("slices")
 
     static func upload(_ id: UUID) -> URL { uploads.appendingPathComponent(id.uuidString) }
+    /// A security-scoped URL from Files is valid only while we make our own copy.
+    static func copySelection(_ source: URL, id: UUID) throws -> Int64 {
+        let scoped = source.startAccessingSecurityScopedResource()
+        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+        let destination = upload(id)
+        guard try source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+        do {
+            try FileManager.default.copyItem(at: source, to: destination)
+            let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)
+            guard let size = attributes[.size] as? NSNumber, size.int64Value > 0 else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            return size.int64Value
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
+            throw error
+        }
+    }
+
     static func slice(_ step: TransferStep) -> URL { slices.appendingPathComponent("\(step.itemId.uuidString)-\(step.kind.rawValue)-\(step.part)") }
 
     static func removeSlices(of id: UUID) {

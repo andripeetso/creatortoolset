@@ -27,7 +27,11 @@ struct ActivityView: View {
                 if !failed.isEmpty {
                     Section("Needs a look") { ForEach(failed) { row($0) } }
                 }
-                let working = items.filter { $0.isWorking || $0.state == .picked }
+                let picked = items.filter { $0.state == .picked }
+                if !picked.isEmpty {
+                    Section("Ready to upload") { ForEach(picked) { row($0) } }
+                }
+                let working = items.filter(\.isWorking)
                 if !working.isEmpty {
                     Section {
                         ForEach(working) { row($0) }
@@ -43,7 +47,7 @@ struct ActivityView: View {
                 if !recent.isEmpty {
                     Section("Recently uploaded") { ForEach(Array(recent)) { row($0) } }
                 }
-                if failed.isEmpty && working.isEmpty && recent.isEmpty {
+                if items.isEmpty {
                     ToolIntro(symbol: "arrow.up.circle", title: "Nothing uploading")
                         .frame(maxWidth: .infinity)
                         .listRowBackground(Color.clear)

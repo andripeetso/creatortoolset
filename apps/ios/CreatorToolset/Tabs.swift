@@ -79,15 +79,36 @@ extension ChatList {
     /// Whether an edit or a Review video is a project's: the AI Editor names an edit after the project it is made for,
     /// and a cut after its edit ("Handstand basics, cut 2"). The assistant's chats belong to no project.
     static func belongs(_ row: ChatRow, to session: WorkshopSession) -> Bool {
-        guard !row.route.isAssistant else { return false }
         let name = FinalsSessions.nameKey(session.title)
-        let before = row.title.split(separator: ",", maxSplits: 1).first.map(String.init) ?? row.title
-        return !name.isEmpty && [row.title, before].contains { FinalsSessions.nameKey($0) == name }
+        return !row.route.isAssistant && !name.isEmpty && titleKeys(row).contains(name)
     }
 
-    /// The edits and Review videos that are no project's: Projects lists them last, under Other edits.
-    static func others(_ rows: [ChatRow], sessions: [WorkshopSession]) -> [ChatRow] {
-        rows.filter { row in !row.route.isAssistant && !sessions.contains { belongs(row, to: $0) } }
+    fileprivate static func titleKeys(_ row: ChatRow) -> [String] {
+        let full = FinalsSessions.nameKey(row.title)
+        guard row.title.contains(","), let prefix = row.title.split(separator: ",", maxSplits: 1).first else { return [full] }
+        return [full, FinalsSessions.nameKey(String(prefix))]
+    }
+}
+
+/// Resolve project badges and unassigned edits in list order, once for the whole screen.
+struct ProjectEdits {
+    private(set) var others: [ChatRow] = []
+    private var badges: [String: RowStatus] = [:]
+
+    init(rows: [ChatRow], sessions: [WorkshopSession]) {
+        let names = Set(sessions.map { FinalsSessions.nameKey($0.title) }).subtracting([""])
+        for row in rows where !row.route.isAssistant {
+            var assigned = false
+            for key in ChatList.titleKeys(row) where names.contains(key) {
+                assigned = true
+                if row.status.waitsOnYou, badges[key] == nil { badges[key] = row.status }
+            }
+            if !assigned { others.append(row) }
+        }
+    }
+
+    func waiting(for session: WorkshopSession) -> RowStatus? {
+        badges[FinalsSessions.nameKey(session.title)]
     }
 }
 

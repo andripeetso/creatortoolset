@@ -256,6 +256,7 @@ struct NewEditView: View {
     @State private var picks: [PhotosPickerItem] = []
     @State private var picking = false
     @State private var copying = 0
+    @State private var importTask: Task<Void, Never>?
     @State private var started = false
     @State private var problem: String?
     @State private var blur = true
@@ -312,7 +313,7 @@ struct NewEditView: View {
                 ToolbarItem(placement: .primaryAction) {
                     Button { picking = true } label: { Image(systemName: "plus") }
                         .accessibilityLabel("Add clips")
-                        .disabled(clips.count >= Self.maxClips)
+                        .disabled(clips.count >= Self.maxClips || copying > 0)
                 }
             }
             .photosPicker(isPresented: $picking, selection: $picks, maxSelectionCount: max(1, Self.maxClips - clips.count),
@@ -335,12 +336,13 @@ struct NewEditView: View {
             if clips.isEmpty { picking = true }
         }
         .onDisappear {
+            importTask?.cancel()
             if !started { for clip in clips { try? FileManager.default.removeItem(at: AppFiles.upload(clip.id)) } }
         }
         .onChange(of: picks) { _, items in
             guard !items.isEmpty else { return }
             picks = []
-            Task { await copy(items) }
+            importTask = Task { await copy(items) }
         }
     }
 
@@ -349,11 +351,17 @@ struct NewEditView: View {
         copying += items.count
         for item in items {
             defer { copying -= 1 }
+            guard !Task.isCancelled else { return }
             do {
                 guard let file = try await item.loadTransferable(type: PickedFile.self),
                       let id = UUID(uuidString: file.url.lastPathComponent) else { continue }
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: file.url)
+                    return
+                }
                 keep(id, name: file.name)
             } catch {
+                guard !Task.isCancelled else { return }
                 problem = "Couldn't copy a clip from Photos: \(error.localizedDescription)"
             }
         }

@@ -96,21 +96,12 @@ final class UploadEngine: ObservableObject {
     /// (false: Blur faces turned off) is stamped on the picked ones of `server`, the one whose switch was on screen;
     /// one that failed, or is queued on another server, keeps what it has.
     func uploadAll(blur: Bool? = nil, server: String? = nil) {
-        for item in store.items where (item.state == .picked || item.state == .failed) && item.edit == nil {
-            if item.state == .picked, item.server == server { store.update(item.id) { $0.blur = blur } }
-            retry(item.id)
-        }
+        if store.prepareUploads(blur: blur, server: server) { kick() }
     }
 
     /// One clip again from the start of its way: the copy on the phone, then the server's own count.
     func retry(_ id: UUID) {
-        store.move(id, to: .preparing) {
-            $0.attempts = 0
-            $0.nextAttemptAt = nil
-            $0.note = nil
-            $0.catalog = nil
-        }
-        kick()
+        if store.move(id, to: .preparing, UploadStore.resetRetry) { kick() }
     }
 
     /// The uploads taken off before they were in (Activity's Remove, Stop and remove), by id, persisted in a dedicated

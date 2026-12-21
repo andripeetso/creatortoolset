@@ -25,6 +25,7 @@ struct StorySplitterView: View {
                     ToolbarItem(placement: .topBarTrailing) {
                         PhotosPicker("Another video", selection: $item, matching: .videos,
                                      preferredItemEncoding: .current)
+                        .disabled(model.saving != nil)
                     }
                 }
             }
@@ -42,10 +43,9 @@ struct StorySplitterView: View {
 
     @ViewBuilder private var content: some View {
         if let player = model.player {
-            VStack(spacing: 0) {
+            VideoEditorLayout(portraitFraction: 0.4) {
                 NativePlayer(player: player)
-                    .frame(height: 300)
-                    .background(.black)
+            } controls: {
                 List {
                     if let error = model.error { errorRow(error) }
                     if let p = model.analysing {
@@ -66,9 +66,10 @@ struct StorySplitterView: View {
                         stories
                     }
                 }
-            }
-            .safeAreaInset(edge: .bottom) {
-                if model.analysis != nil { saveBar }
+                .contentMargins(.top, 10, for: .scrollContent)
+                .safeAreaInset(edge: .bottom) {
+                    if model.analysis != nil { saveBar }
+                }
             }
         } else if model.loading {
             ProgressView("Getting the video…")
@@ -99,7 +100,7 @@ struct StorySplitterView: View {
 
     private func controls(_ analysis: StorySplit.Analysis) -> some View {
         Section {
-            Timeline(analysis: analysis, cuts: model.cuts, now: model.now) { model.seek($0) }
+            Timeline(analysis: analysis, cuts: model.cuts, playhead: model.playhead) { model.seek($0) }
                 .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
             HStack {
                 Button { model.cutHere() } label: { Label("Cut here", systemImage: "scissors") }
@@ -129,17 +130,17 @@ struct StorySplitterView: View {
                     }
             }
         } footer: {
-            Text(model.stories.count > 1 ? "Tap a story to play it. Swipe one to join it with the next."
+            Text(!model.cuts.isEmpty ? "Tap a story to play it. Swipe one to join it with the next."
                                          : "Tap the story to play it.")
         }
     }
 
     private var saveBar: some View {
-        let n = model.stories.count
+        let n = model.cuts.count + 1
         return VStack(spacing: 8) {
             if let saving = model.saving {
                 ProgressView(value: min(1, (Double(saving.story) + saving.p) / Double(max(1, n)))) {
-                    Text("Saving story \(saving.story + 1) of \(n)").font(.footnote)
+                    Text(saving.story < n ? "Saving story \(saving.story + 1) of \(n)" : "Adding to Photos…").font(.footnote)
                 }
             }
             if let done = model.done {
@@ -221,7 +222,8 @@ private struct StoryRow: View {
 private struct Timeline: View {
     let analysis: StorySplit.Analysis
     let cuts: [StorySplitterModel.Cut]
-    let now: Double
+    let playhead: StoryPlayhead
+    @Environment(\.verticalSizeClass) private var height
     let seek: (Double) -> Void
 
     var body: some View {
@@ -251,17 +253,46 @@ private struct Timeline: View {
                 }
                 for s in analysis.spots where s.why.isShot { line(s.t, 1, 8, .white.opacity(0.7)) }
                 for c in cuts { line(c.t, 2, size.height, c.mine ? .yellow : Color("AccentColor")) }
-                line(now, 1.5, size.height, .white)
+            }
+            .overlay(alignment: .leading) {
+                StoryCursor(playhead: playhead, duration: analysis.duration, width: geo.size.width)
             }
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
                 seek(min(1, max(0, drag.location.x / max(1, geo.size.width))) * analysis.duration)
             })
         }
-        .frame(height: 64)
+        .frame(height: height == .compact ? 48 : 64)
         .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8))
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .accessibilityLabel("Timeline")
+    }
+}
+
+/// Only the cursor moves at video speed. The waveform stays put and the list observes the story index.
+@MainActor
+@Observable
+final class StoryPlayhead {
+    private(set) var seconds = 0.0
+    private(set) var index: Int?
+
+    func move(to t: Double, cuts: [StorySplitterModel.Cut], duration: Double) {
+        guard t.isFinite else { return }
+        seconds = t
+        let current = t >= 0 && t < duration ? (cuts.firstIndex { $0.t > t } ?? cuts.count) : nil
+        if index != current { index = current }
+    }
+}
+
+private struct StoryCursor: View {
+    let playhead: StoryPlayhead
+    let duration: Double
+    let width: CGFloat
+
+    var body: some View {
+        Rectangle().fill(.white).frame(width: 1.5)
+            .offset(x: width * playhead.seconds / max(duration, 0.001) - 0.75)
+            .allowsHitTesting(false)
     }
 }
 
@@ -294,11 +325,16 @@ final class StorySplitterModel: ObservableObject {
     /// Reading the video: 0...1.
     @Published private(set) var analysing: Double?
     @Published private(set) var analysis: StorySplit.Analysis?
-    @Published private(set) var cuts: [Cut] = [] { didSet { done = nil } }
+    @Published private(set) var cuts: [Cut] = [] {
+        didSet {
+            done = nil
+            movePlayhead(to: playhead.seconds)
+        }
+    }
     @Published var target = 20.0 {
         didSet { if target != oldValue { autoSplit() } }
     }
-    @Published private(set) var now = 0.0
+    let playhead = StoryPlayhead()
     @Published private(set) var saving: (story: Int, p: Double)?
     @Published private(set) var done: String?
     @Published private(set) var error: String?
@@ -307,6 +343,9 @@ final class StorySplitterModel: ObservableObject {
     private var run = 0
     private var task: Task<Void, Never>?
     private var observer: Any?
+
+    deinit { task?.cancel() }
+
     /// A story played on its own stops at its end.
     private var playing: Story?
 
@@ -321,7 +360,11 @@ final class StorySplitterModel: ObservableObject {
         }
     }
 
-    func isCurrent(_ story: Story) -> Bool { now >= story.start && now < story.end }
+    func isCurrent(_ story: Story) -> Bool { playhead.index == story.index }
+
+    private func movePlayhead(to t: Double) {
+        playhead.move(to: t, cuts: cuts, duration: analysis?.duration ?? 0)
+    }
 
     /// A new video: `load` fetches it (from Photos: a copy on disk).
     func open(_ load: @escaping () async throws -> PickedVideo?) {
@@ -335,28 +378,28 @@ final class StorySplitterModel: ObservableObject {
         analysing = nil
         loading = true
         task?.cancel()
-        task = Task {
+        task = Task(priority: .utility) { [weak self] in
             do {
                 guard let picked = try await load() else {
                     throw Failure(message: "Couldn't read that video.")
                 }
-                guard run == self.run else { return }
-                source = picked
-                setPlayer(AVPlayer(url: picked.url))
-                loading = false
-                analysing = 0
-                let analysis = try await StorySignals.analyse(picked.url) { p in
+                guard run == self?.run else { return }
+                self?.source = picked
+                self?.setPlayer(AVPlayer(url: picked.url))
+                self?.loading = false
+                self?.analysing = 0
+                let analysis = try await StorySignals.analyse(picked.url) { [weak self] p in
                     Task { @MainActor [weak self] in
                         if let self, self.run == run, self.analysing != nil { self.analysing = p }
                     }
                 }
-                guard run == self.run else { return }
+                guard let self, run == self.run else { return }
                 self.analysis = analysis
                 cuts = plan(analysis, pinned: [])
             } catch {
-                if run == self.run { self.error = error.localizedDescription }
+                if let self, run == self.run { self.error = error.localizedDescription }
             }
-            if run == self.run {
+            if let self, run == self.run {
                 loading = false
                 analysing = nil
             }
@@ -390,7 +433,7 @@ final class StorySplitterModel: ObservableObject {
 
     func seek(_ t: Double) {
         playing = nil
-        now = t
+        movePlayhead(to: t)
         player?.seek(to: CMTime(seconds: t, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
@@ -405,17 +448,20 @@ final class StorySplitterModel: ObservableObject {
         if let observer { player?.removeTimeObserver(observer) }
         player?.pause()
         observer = nil
-        now = 0
+        movePlayhead(to: 0)
         playing = nil
         player = new
-        observer = new?.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) { [weak self] time in
-            MainActor.assumeIsolated { self?.tick(time.seconds) }
+        observer = new?.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) { [weak self, weak new] time in
+            MainActor.assumeIsolated {
+                guard let self, let new, self.player === new else { return }
+                self.tick(time.seconds)
+            }
         }
     }
 
     private func tick(_ t: Double) {
         guard t.isFinite else { return }
-        now = t
+        movePlayhead(to: t)
         guard let story = playing else { return }
         if t >= story.end {
             player?.pause()
@@ -451,7 +497,9 @@ final class StorySplitterModel: ObservableObject {
                 saving = (i + 1, 0)
             }
             try await SaveToPhotos.add(files)
-            done = "Saved \(plural(files.count, "story", "stories")) to Photos"
+            if bounds == [0] + cuts.map(\.t) + [analysis.duration] {
+                done = "Saved \(plural(files.count, "story", "stories")) to Photos"
+            }
         } catch {
             self.error = error.localizedDescription
         }
@@ -563,19 +611,22 @@ enum StorySignals {
                 CVPixelBufferUnlockBaseAddress(pixels, .readOnly)
                 continue
             }
-            var luma = [Float](repeating: 0, count: w * h), diff = 0.0
+            // Read the previous pixel before replacing it, reusing one buffer for the whole clip.
+            let compare = last.count == w * h
+            if !compare { last = [Float](repeating: 0, count: w * h) }
+            var diff = 0.0
             for y in 0..<h {
                 let line = base + y * row
                 for x in 0..<w {
                     let px = line + x * 4 // B, G, R, A
                     let i = y * w + x
-                    luma[i] = Float((0.299 * Double(px[2]) + 0.587 * Double(px[1]) + 0.114 * Double(px[0])) / 255)
-                    if last.count == luma.count { diff += abs(Double(luma[i]) - Double(last[i])) }
+                    let luma = Float((0.299 * Double(px[2]) + 0.587 * Double(px[1]) + 0.114 * Double(px[0])) / 255)
+                    if compare { diff += abs(Double(luma) - Double(last[i])) }
+                    last[i] = luma
                 }
             }
             CVPixelBufferUnlockBaseAddress(pixels, .readOnly)
             frames.append(StorySplit.Frame(t: t, diff: diff / Double(w * h)))
-            last = luma
             let percent = Int(100 * min(1, t / duration))
             if percent != shown { shown = percent; progress(Double(percent) / 100) }
         }

@@ -101,6 +101,31 @@ final class TicketPlayer: AVPlayer {
     }
 }
 
+/// Keep the preview and the editing controls usable when the phone rotates.
+struct VideoEditorLayout<Preview: View, Controls: View>: View {
+    let portraitFraction: CGFloat
+    @ViewBuilder var preview: () -> Preview
+    @ViewBuilder var controls: () -> Controls
+    @State private var orientationToken = UUID()
+
+    var body: some View {
+        GeometryReader { geometry in
+            let size = geometry.size
+            let wide = size.width > size.height
+            let layout = wide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+            layout {
+                preview()
+                    .frame(width: wide ? size.width * 0.46 : size.width, height: wide ? size.height : size.height * portraitFraction)
+                    .background(.black, ignoresSafeAreaEdges: [])
+                    .clipped()
+                controls().frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .onAppear { Orientation.enter(orientationToken, keepAwake: false) }
+        .onDisappear { Orientation.leave(orientationToken) }
+    }
+}
+
 /// The iPhone's own player (the one Photos uses): scrubbing, ±10 s, speed, full screen, Picture in Picture, AirPlay,
 /// sound with the ring switch on silent. Its controls stay hidden until a tap, so a big play button shows until it
 /// first plays. `overlay` rides on the video, full screen too (captions drawn over a video); it never takes touches.
@@ -129,8 +154,9 @@ struct NativePlayer<Overlay: View>: View {
                 }
             }
             .onReceive(player.publisher(for: \.timeControlStatus)) { status in
-                if status != .paused { started = true }
+                if status != .paused, !started { started = true }
             }
+            .onChange(of: ObjectIdentifier(player)) { _, _ in started = player.timeControlStatus != .paused }
             .id(ObjectIdentifier(player))   // another video starts with its button again
     }
 }

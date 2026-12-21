@@ -1,4 +1,5 @@
 import BackgroundTasks
+import Combine
 import Sentry
 import SwiftUI
 
@@ -70,19 +71,26 @@ struct RootView: View {
     @ObservedObject private var access = ToolsetAccess.shared
     @ObservedObject private var plugins = ServerPlugins.shared
     @ObservedObject private var nav = AppNavigator.shared
-    @ObservedObject private var chats = ChatsModel.shared
-    @ObservedObject private var workshop = WorkshopModel.shared
+    private let workshop = WorkshopModel.shared
     @ObservedObject private var workspaces = Workspaces.shared
-    /// Uploads that need a look (on Media's badge). Counted from the store's list, not by watching the store: a byte
-    /// going up must not redraw every tab.
-    @State private var failed = 0
+    // Keep list refreshes, connection messages and transfer progress out of the tab view.
+    @State private var badges: [AppTab: Int] = [:]
+    private static let counts = Publishers.CombineLatest3(
+        ChatsModel.shared.$rows,
+        WorkshopModel.shared.$sessions,
+        UploadEngine.shared.store.$items.map { items in
+            items.reduce(0) { $0 + ($1.state == .failed && $1.edit == nil ? 1 : 0) }
+        }.removeDuplicates()
+    )
+    .map { AppTab.badges(rows: $0.0, failedUploads: $0.2, sessions: $0.1) }
+    .removeDuplicates()
+
     private static var placed = false
 
     var body: some View {
         if servers.list.isEmpty {
             NavigationStack { FirstRunView() }
         } else {
-            let badges = AppTab.badges(rows: chats.rows, failedUploads: failed, sessions: workshop.sessions)
             // another workspace shows its own projects, media and finals: those tabs start again there; Chats stays
             let picked = workspaces.picked ?? ""
             TabView(selection: $nav.tab) {
@@ -120,16 +128,17 @@ struct RootView: View {
                 ChatsModel.shared.watch()   // whichever tab it opens on: the badges and notifications need the rows
                 StudioHooks.serverChanged()
                 await workspaces.load()
+                guard !Task.isCancelled else { return }
+                async let capabilities: Void = plugins.refresh()
+                async let projects: Void = workshop.load()
                 await access.refresh()
-                // a Caption Studio video picked on this phone that hasn't all reached the server carries on
+                guard !Task.isCancelled else { return }
+                // A picked video that hasn't all reached the server carries on.
                 CaptionEditor.resumeKept()
-                await plugins.refresh()
-                await workshop.load()
+                _ = await (capabilities, projects)
             }
             .onAppear(perform: place)
-            .onReceive(UploadEngine.shared.store.$items.map { $0.filter { $0.state == .failed && $0.edit == nil }.count }.removeDuplicates()) {
-                failed = $0
-            }
+            .onReceive(Self.counts) { if badges != $0 { badges = $0 } }
         }
     }
 
@@ -320,12 +329,29 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     }
 }
 
-/// Orientations the current screen allows. The app stays portrait except while reading or filming a script.
+/// Reading, recording and editing can rotate. Only scripts keep the phone awake.
 @MainActor
 enum Orientation {
     private(set) static var allowed: UIInterfaceOrientationMask = .portrait
 
-    static func set(_ mask: UIInterfaceOrientationMask) {
+    private static var screens: [UUID: Bool] = [:]
+
+    static func enter(_ token: UUID, keepAwake: Bool) {
+        screens[token] = keepAwake
+        if keepAwake { UIApplication.shared.isIdleTimerDisabled = true }
+        set(.allButUpsideDown)
+    }
+
+    static func leave(_ token: UUID) {
+        screens[token] = nil
+        // Let a presented prompter or recorder claim its place before restoring portrait.
+        Task { @MainActor in
+            UIApplication.shared.isIdleTimerDisabled = screens.values.contains(true)
+            if screens.isEmpty { set(.portrait) }
+        }
+    }
+
+    private static func set(_ mask: UIInterfaceOrientationMask) {
         guard allowed != mask else { return }
         allowed = mask
         for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {

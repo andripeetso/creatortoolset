@@ -91,6 +91,13 @@ enum DiskCache {
         return try? JSONDecoder().decode(T.self, from: data)
     }
 
+    // Keep consecutive saves in order without encoding entire lists on the main thread.
+    private static let writer = DispatchQueue(label: "toolset.cache", qos: .utility)
+
+    static func writeLater<T: Encodable & Sendable>(_ name: String, _ value: T) {
+        writer.async { write(name, value) }
+    }
+
     static func write<T: Encodable>(_ name: String, _ value: T) {
         guard let data = try? JSONEncoder().encode(value) else { return }
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -168,17 +175,22 @@ struct ToolsetImage: View {
     var contentMode: ContentMode = .fill
     var api: API?
     @State private var image: UIImage?
+    @State private var loadedKey: String?
 
     var body: some View {
+        let key = "\(api?.cacheKey ?? "")|\(maxPixels)|\(path ?? "")"
         ZStack {
             Rectangle().fill(Color(.secondarySystemBackground))
-            if let image {
+            if let image, loadedKey == key {
                 Image(uiImage: image).resizable().aspectRatio(contentMode: contentMode)
             }
         }
-        .task(id: "\(api?.cacheKey ?? "")|\(path ?? "")") {
-            guard let path else { return }
-            image = await ToolsetImages.shared.image(path, maxPixels: maxPixels, api: api ?? API.current)
+        .task(id: key) {
+            guard let path else { image = nil; loadedKey = nil; return }
+            let next = await ToolsetImages.shared.image(path, maxPixels: maxPixels, api: api ?? API.current)
+            guard !Task.isCancelled else { return }
+            image = next
+            loadedKey = key
         }
     }
 }

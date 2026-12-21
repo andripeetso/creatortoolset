@@ -76,9 +76,9 @@ struct ScriptReaderView: View {
         .fullScreenCover(isPresented: $recorder) {
             PrompterRecorder(docs: docs ?? [], size: $textSize, speed: $speed, marginX: $marginX)
         }
-        .onAppear { ScriptSession.enter(orientationToken) }
+        .onAppear { Orientation.enter(orientationToken, keepAwake: true) }
         .onDisappear {
-            ScriptSession.leave(orientationToken)
+            Orientation.leave(orientationToken)
             playing = false
         }
     }
@@ -188,9 +188,9 @@ struct ScriptPrompterView: View {
         .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .statusBarHidden()
-        .onAppear { ScriptSession.enter(orientationToken) }
+        .onAppear { Orientation.enter(orientationToken, keepAwake: true) }
         .onDisappear {
-            ScriptSession.leave(orientationToken)
+            Orientation.leave(orientationToken)
             playing = false
         }
     }
@@ -240,29 +240,6 @@ struct ScriptPrompterView: View {
         .padding(.horizontal, landscape ? 12 : 40)
         .padding(.vertical, landscape ? 16 : 0)
         .padding(.bottom, landscape ? 0 : 20)
-    }
-}
-
-/// Keeps the screen awake and landscape unlocked while any script or prompter screen is open,
-/// including across fullScreenCover handoffs.
-@MainActor
-enum ScriptSession {
-    private static var tokens: Set<UUID> = []
-
-    static func enter(_ token: UUID) {
-        tokens.insert(token)
-        UIApplication.shared.isIdleTimerDisabled = true
-        Orientation.set(.allButUpsideDown)
-    }
-
-    static func leave(_ token: UUID) {
-        tokens.remove(token)
-        // wait a turn so a presented cover (PrompterRecorder / ScriptPrompterView) can claim its token before resetting
-        Task { @MainActor in
-            guard tokens.isEmpty else { return }
-            UIApplication.shared.isIdleTimerDisabled = false
-            Orientation.set(.portrait)
-        }
     }
 }
 

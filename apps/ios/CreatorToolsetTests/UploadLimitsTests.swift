@@ -76,6 +76,43 @@ final class UploadLimitsTests: XCTestCase {
         return try JSONDecoder().decode([UploadItem].self, from: Data(contentsOf: file))
     }
 
+    func testFilesImportMakesAnIndependentCopyAndCleansUpAnEmptyFile() throws {
+        let source = folder.appendingPathComponent("clip.mov")
+        let id = UUID(), empty = UUID()
+        made += [id, empty]
+        try Data("clip".utf8).write(to: source)
+        XCTAssertEqual(try AppFiles.copySelection(source, id: id), 4)
+        try Data().write(to: source)
+        XCTAssertEqual(try Data(contentsOf: AppFiles.upload(id)), Data("clip".utf8))
+        XCTAssertThrowsError(try AppFiles.copySelection(source, id: empty))
+        XCTAssertFalse(hasCopy(empty))
+    }
+
+    func testOneQueueSaveForAnEntireSelection() throws {
+        let store = UploadStore(file: file)
+        let picked = clips(100)
+        var failed = clips(1, state: .failed)[0]
+        failed.attempts = 4
+        failed.note = "Retry"
+        var edit = clips(1)[0]
+        edit.edit = UUID()
+        let active = clips(1, state: .sending)[0]
+        store.add(picked + [failed, edit, active])
+        let start = store.writes
+        XCTAssertTrue(store.prepareUploads(blur: false, server: server.id))
+        XCTAssertFalse(store.prepareUploads(blur: false, server: server.id))
+        XCTAssertEqual(store.writes, start + 1)
+        XCTAssertTrue(store.items.prefix(100).allSatisfy { $0.state == .preparing && $0.blur == false })
+        let retry = try XCTUnwrap(store.item(failed.id))
+        XCTAssertEqual(retry.state, .preparing)
+        XCTAssertEqual(retry.attempts, 0)
+        XCTAssertNil(retry.note)
+        XCTAssertNil(retry.blur)
+        XCTAssertEqual(store.item(edit.id), edit)
+        XCTAssertEqual(store.item(active.id), active)
+        XCTAssertEqual(try saved(), store.items)
+    }
+
     func testTenPickedClipsHoldThreeCopiesAndTheRestWaitInPhotos() async throws {
         let engine = engine()
         let picked = clips(10)

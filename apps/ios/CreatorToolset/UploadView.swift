@@ -20,6 +20,8 @@ struct PhoneClip: Identifiable, Equatable {
     var favourite = false
     /// nil for a photo.
     var duration: Double?
+    /// Reuse the roll's existing asset when its thumbnail comes on screen.
+    var asset: PHAsset?
 
     /// Not in the library and not on its way: a tap picks it.
     var canPick: Bool { badge == .none }
@@ -46,10 +48,9 @@ enum UploadSums {
     }
 
     /// The button at the left of the bar; nil when the list has nothing to pick and nothing is picked.
-    static func selectAll(_ listed: [PhoneClip], picked: Set<String>) -> SelectAll? {
-        let open = listed.filter(\.canPick).map(\.id)
+    static func selectAll(available open: [String], picked: Set<String>) -> SelectAll? {
         if open.isEmpty { return picked.isEmpty ? nil : .clear }
-        return open.allSatisfy(picked.contains) ? .clear : .pick(open)
+        return picked.count >= open.count && open.allSatisfy(picked.contains) ? .clear : .pick(open)
     }
 
     /// What one press of Upload sends: the picked clips that can still be picked (`fresh`), and with them every upload
@@ -176,12 +177,31 @@ enum UploadTrace {
 final class RollMemo {
     private var key = ""
     private var clips: [PhoneClip] = []
+    private var filter: PhoneFilter?
+    private var album: Set<String> = []
+    private var shown: [PhoneClip] = []
+    private var available: [String] = []
+    private(set) var notUploaded = 0
+
+    /// Picking a clip changes the button, never which clips the filter lists.
+    func listing(filter: PhoneFilter, album: Set<String>, picked: Set<String>) -> (clips: [PhoneClip], action: UploadSums.SelectAll?) {
+        if filter != self.filter || album != self.album {
+            self.filter = filter
+            self.album = album
+            shown = UploadSums.listed(clips, filter: filter, album: album)
+            available = shown.compactMap { $0.canPick ? $0.id : nil }
+        }
+        return (shown, UploadSums.selectAll(available: available, picked: picked))
+    }
+
     /// What each upload was doing at the last look (`UploadSums.states`).
     var states: [UUID: UploadItem.State] = [:]
 
     func clips(_ key: String, walk: () -> [PhoneClip]) -> [PhoneClip] {
         if key != self.key {
             clips = walk()
+            filter = nil
+            notUploaded = clips.reduce(0) { $0 + ($1.badge == .uploaded ? 0 : 1) }
             self.key = key
         }
         return clips
@@ -190,14 +210,8 @@ final class RollMemo {
 
 // MARK: The tab
 
-/// The Upload tab is the camera roll: pick clips, press Upload. The Media Library sits beside it.
+/// Pick clips from the camera roll or Files, then queue them for the Media Library.
 struct UploadView: View {
-    enum Segment: String, CaseIterable, Identifiable {
-        case phone = "This phone"
-        case library = "Media Library"
-        var id: String { rawValue }
-    }
-
     @EnvironmentObject private var servers: Servers
     /// The uploads are read through it (`engine.store`) and not followed: the store says "changed" many times a
     /// second while bytes go up, and the tab is redrawn only when an upload's state changes (`uploadsChanged`). The
@@ -205,22 +219,22 @@ struct UploadView: View {
     @EnvironmentObject private var engine: UploadEngine
     @ObservedObject private var library = PhotoLibrary.shared
     @ObservedObject private var index = LibraryIndex.shared
-    @ObservedObject private var access = ToolsetAccess.shared
     @ObservedObject private var plugins = ServerPlugins.shared
     @Environment(\.scenePhase) private var scenePhase
     /// Goes up when the roll, a camera verdict, the library's answers or an upload's state changed: only then is the
     /// whole roll walked again (`memo`).
     @State private var stale = 0
     @State private var memo = RollMemo()
-    @State private var segment: Segment = debugArg("UploadSegment") == "library" ? .library : .phone
     @State private var filter: PhoneFilter = debugArg("UploadFilter") == "all" ? .all : .notUploaded
-    /// Kept here, above the two sides, so a look at the Media Library does not drop the picks.
     @State private var picked: Set<String> = []
     @State private var album: Set<String> = []
     /// When the clips now on their way began, so the strip can say "5 · 2 left".
     @State private var runStart: Date?
     @State private var showingActivity = debugArg("UploadShow") == "activity"
     @State private var importing = false
+    @State private var copying: String?
+    @State private var pending = 0
+    @State private var files: [UploadItem] = []
     @State private var problem: String?
     @State private var blur = true
     /// Screenshots, screen recordings and images saved from other apps stay out of the way unless asked for.
@@ -229,9 +243,7 @@ struct UploadView: View {
 
     var body: some View {
         Group {
-            if segment == .library, showsLibrary {
-                LibraryBrowse(segment: $segment)
-            } else if library.canRead {
+            if library.canRead {
                 roll
             } else {
                 photosAsk
@@ -242,8 +254,12 @@ struct UploadView: View {
         .sheet(isPresented: $showingActivity) { ActivityView() }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.movie, .image, .audio, .item],
                       allowsMultipleSelection: true) { result in
-            guard case .success(let urls) = result else { return }
-            for url in urls { keep(url) }
+            switch result {
+            case .success(let urls):
+                Task { await keep(urls) }
+            case .failure(let error):
+                if (error as? CocoaError)?.code != .userCancelled { problem = error.localizedDescription }
+            }
         }
         .onReceive(library.$assets) { _ in stale += 1 }
         .onReceive(library.$cameraMarks) { _ in stale += 1 }
@@ -253,15 +269,14 @@ struct UploadView: View {
         .onChange(of: scenePhase) { _, phase in if phase == .active { library.refreshAccess() } }
     }
 
-    /// The Media Library side: for an account that has it on a server that is signed in.
-    private var showsLibrary: Bool { access.allows("media") && servers.api != nil }
-
     /// The store changed its uploads. Bytes going up, a note or a retry count change nothing here.
     private func uploadsChanged(_ items: [UploadItem]) {
         let list = uploads(items).list
         let states = UploadSums.states(list)
         if states != memo.states {
             memo.states = states
+            pending = list.filter { $0.state == .picked || $0.state == .failed }.count
+            files = list.filter { $0.state == .picked && $0.assetId == nil }
             stale += 1
         }
         let working = list.contains(where: \.isWorking)
@@ -273,19 +288,19 @@ struct UploadView: View {
     @ViewBuilder private var roll: some View {
         let _ = UploadTrace.drew()
         let clips = self.clips
-        let shown = UploadSums.listed(clips, filter: filter, album: album)
-        let send = toSend()
+        let (shown, action) = memo.listing(filter: filter, album: album, picked: picked)
+        let send = picked.isEmpty ? pending : toSend().count
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
-                UploadSegments(segment: $segment, shown: showsLibrary)
-                chips(notUploaded: UploadSums.listed(clips, filter: .notUploaded).count)
-                UploadStrip(since: runStart) { showingActivity = true }
+                chips(notUploaded: memo.notUploaded)
+                uploadStatus
                 checks
-                if let problem { Problem(text: problem) }
             }
             .padding(.horizontal)
             .padding(.bottom, 6)
-            if shown.isEmpty {
+            if library.reading {
+                ProgressView("Loading Photos…").padding(.top, 40)
+            } else if shown.isEmpty {
                 ToolIntro(symbol: "photo.on.rectangle", title: emptyLine(clips))
             }
             MediaGrid {
@@ -298,16 +313,20 @@ struct UploadView: View {
             }
         }
         .toolbar { ToolbarItem(placement: .topBarTrailing) { filterMenu } }
-        .safeAreaInset(edge: .bottom) { bar(UploadSums.selectAll(shown, picked: picked), count: send.count) }
+        .safeAreaInset(edge: .bottom) { bar(action, count: send) }
         .refreshable { await engine.reconcile() }
-        .task(id: "\(library.kind.rawValue) \(library.assets.count) \(servers.currentId ?? "") \(plugins.known.catalog)") {
+        .task(id: "\(library.kind.rawValue) \(library.revision) \(servers.currentId ?? "") \(plugins.known.catalog)") {
             // the studio's library answers by name and size before anything is picked
             if plugins.known.catalog, let api = servers.api, let server = servers.currentId {
                 index.refresh(library.assets, server: server, check: CatalogAPI(api: api).sameFiles)
             }
-            loadAlbum()
         }
-        .onChange(of: filter) { _, _ in loadAlbum() }
+        .task(id: "\(filter) \(library.revision)") {
+            guard case .album(let id) = filter else { return album = [] }
+            let ids = await Self.albumAssets(id)
+            guard !Task.isCancelled, filter == .album(id) else { return }
+            if let ids { album = ids } else { filter = .notUploaded }
+        }
         .task { await debugRun() }
     }
 
@@ -365,7 +384,7 @@ struct UploadView: View {
                 guard !cameraOnly || library.isFromCamera(asset) else { return nil }
                 let id = asset.localIdentifier
                 return PhoneClip(id: id, badge: badge(id, byAsset), favourite: asset.isFavorite,
-                                 duration: asset.mediaType == .video ? asset.duration : nil)
+                                 duration: asset.mediaType == .video ? asset.duration : nil, asset: asset)
             }
         }
     }
@@ -427,7 +446,7 @@ struct UploadView: View {
             }
             Toggle(library.kind == .photos ? "Only camera photos" : "Hide screen recordings", isOn: $cameraOnly)
             Divider()
-            Button("From Files", systemImage: "folder") { importing = true }
+            Button("From Files", systemImage: "folder") { importing = true }.disabled(copying != nil)
             Button("Activity", systemImage: "list.bullet") { showingActivity = true }
         } label: {
             Image(systemName: "line.3.horizontal.decrease")
@@ -448,6 +467,7 @@ struct UploadView: View {
                     }
                     if count > 0 {
                         WideButton(title: "Upload \(count)", systemImage: "arrow.up") { upload() }
+                            .disabled(copying != nil)
                     } else {
                         Spacer(minLength: 0)
                     }
@@ -481,50 +501,80 @@ struct UploadView: View {
 
     private func toSend() -> (fresh: [String], count: Int) {
         let uploads = uploads()
-        return UploadSums.toSend(picked: picked, uploads: uploads.list) { badge($0, uploads.byAsset) }
+        return UploadSums.toSend(picked: library.canRead ? picked : [], uploads: uploads.list) { badge($0, uploads.byAsset) }
     }
 
     /// One press: the picked clips join the uploads and everything waiting starts, the clips that failed with it.
     private func upload() {
-        guard let server = servers.currentId else { return }
-        var chosen: [PHAsset] = []
-        // the picks can mix videos and photos: fetched by id
-        PHAsset.fetchAssets(withLocalIdentifiers: toSend().fresh, options: nil).enumerateObjects { asset, _, _ in chosen.append(asset) }
-        engine.add(chosen, server: server)
+        guard copying == nil, let server = servers.currentId else { return }
+        let fresh = toSend().fresh
+        if !fresh.isEmpty {
+            var chosen: [PHAsset] = []
+            PHAsset.fetchAssets(withLocalIdentifiers: fresh, options: nil).enumerateObjects { asset, _, _ in chosen.append(asset) }
+            engine.add(chosen, server: server)
+        }
         engine.uploadAll(blur: blur ? nil : false, server: server)
         picked.removeAll()
         blur = true
     }
 
-    /// A file from Files is copied into the app at once and waits for Upload with the clips.
-    private func keep(_ url: URL) {
-        guard let server = servers.current else { return }
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let id = UUID()
-        do {
-            try FileManager.default.copyItem(at: url, to: AppFiles.upload(id))
-        } catch {
-            return problem = "Couldn't copy \(url.lastPathComponent): \(error.localizedDescription)"
+    @ViewBuilder private var uploadStatus: some View {
+        UploadStrip(since: runStart) { showingActivity = true }
+        if let file = files.first {
+            Button { showingActivity = true } label: {
+                HStack(spacing: 12) {
+                    ToolIcon(symbol: "doc", size: 34)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(files.count == 1 ? file.filename : "\(files.count) files")
+                            .font(.subheadline.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                        Text("Ready to upload").font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right").foregroundStyle(.tertiary).font(.caption)
+                }
+                .padding(10)
+                .toolsetCard(radius: 16)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens Activity to review or remove files")
         }
-        let size = ((try? FileManager.default.attributesOfItem(atPath: AppFiles.upload(id).path)[.size]) as? NSNumber)?.int64Value ?? 0
-        guard size > 0 else {
-            try? FileManager.default.removeItem(at: AppFiles.upload(id))
-            return problem = "\(url.lastPathComponent) is empty"
-        }
+        if let copying { ProgressView(copying).font(.subheadline) }
+        if let problem { Problem(text: problem) }
+    }
+
+    /// Copy one file at a time without tying up scrolling or requiring Photos access.
+    private func keep(_ urls: [URL]) async {
+        guard copying == nil, let server = servers.current else { return }
+        let workspace = engine.workspace(on: server.id)
         problem = nil
-        engine.add(id: id, filename: url.lastPathComponent, size: size, server: server)
+        defer { copying = nil }
+        for (offset, url) in urls.enumerated() {
+            copying = "Copying \(offset + 1) of \(urls.count)"
+            let id = UUID()
+            do {
+                let size = try await Task.detached(priority: .userInitiated) {
+                    try AppFiles.copySelection(url, id: id)
+                }.value
+                guard !Task.isCancelled, servers.currentId == server.id, engine.workspace(on: server.id) == workspace else {
+                    try? FileManager.default.removeItem(at: AppFiles.upload(id))
+                    problem = "The upload destination changed. Choose the file again."
+                    return
+                }
+                engine.add(id: id, filename: url.lastPathComponent, size: size, server: server)
+            } catch {
+                problem = "Couldn’t copy \(url.lastPathComponent). \(error.localizedDescription)"
+            }
+        }
     }
 
     /// Which clips the picked album holds. An album deleted in Photos goes back to Not uploaded.
-    private func loadAlbum() {
-        guard case .album(let id) = filter else { return album = [] }
+    nonisolated private static func albumAssets(_ id: String) async -> Set<String>? {
         guard let collection = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject else {
-            return filter = .notUploaded
+            return nil
         }
         var ids = Set<String>()
         PHAsset.fetchAssets(in: collection, options: nil).enumerateObjects { asset, _, _ in ids.insert(asset.localIdentifier) }
-        album = ids
+        return ids
     }
 
     // MARK: Photos access
@@ -533,9 +583,8 @@ struct UploadView: View {
     private var photosAsk: some View {
         ScrollView {
             VStack(spacing: 12) {
-                UploadSegments(segment: $segment, shown: showsLibrary)
-                ToolIntro(symbol: "photo.on.rectangle", title: "Upload from Photos",
-                          detail: "Choose the photos and videos to add to your Media Library.")
+                ToolIntro(symbol: "photo.on.rectangle", title: "Add to your Media Library",
+                          detail: "Choose photos and videos from Photos or pick a file from Files.")
                 if library.access == .notDetermined {
                     WideButton(title: "Allow Photos access", systemImage: "photo.on.rectangle") {
                         Task { await library.requestAccess() }
@@ -546,49 +595,25 @@ struct UploadView: View {
                         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                     }
                 }
+                Button("Choose from Files", systemImage: "folder") { importing = true }
+                    .frame(minHeight: 44)
+                    .disabled(copying != nil)
+                uploadStatus
             }
             .padding(.horizontal)
         }
-        .toolbar { ToolbarItem(placement: .topBarTrailing) { filterMenu } }
+        .safeAreaInset(edge: .bottom) { bar(nil, count: pending) }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Activity", systemImage: "list.bullet") { showingActivity = true }
+            }
+        }
         // a debug run asks by itself (a simulator granted Photos beforehand answers without a prompt)
         .task { if debugArg("UploadDo") != nil || debugArg("UploadPick") != nil { await library.requestAccess() } }
     }
 }
 
 // MARK: Pieces
-
-/// This phone | Media Library, under the title; only for an account that has the Media Library.
-struct UploadSegments: View {
-    @Binding var segment: UploadView.Segment
-    let shown: Bool
-    /// Hosted on Make's Media side, where the Media Library is a side of its own and Upload a button.
-    @Environment(\.hidesUploadSegments) private var hidden
-
-    var body: some View {
-        if shown, !hidden {
-            Picker("Show", selection: $segment) {
-                ForEach(UploadView.Segment.allCases) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.segmented)
-        }
-    }
-}
-
-private struct HidesUploadSegments: EnvironmentKey { static let defaultValue = false }
-/// The words searched for in the Media Library grid (Make's Media side).
-private struct LibraryQuery: EnvironmentKey { static let defaultValue = "" }
-
-extension EnvironmentValues {
-    var hidesUploadSegments: Bool {
-        get { self[HidesUploadSegments.self] }
-        set { self[HidesUploadSegments.self] = newValue }
-    }
-
-    var libraryQuery: String {
-        get { self[LibraryQuery.self] }
-        set { self[LibraryQuery.self] = newValue }
-    }
-}
 
 /// What is on its way and what failed; a tap opens Activity. Nothing when all is fine. It follows the bytes itself,
 /// so a tick redraws this strip and not the roll.
@@ -662,7 +687,7 @@ struct PhoneClipCell: View {
     var body: some View {
         Color.clear
             .aspectRatio(1, contentMode: .fit)
-            .overlay(AssetThumbnail(assetId: clip.id))
+            .overlay(AssetThumbnail(assetId: clip.id, asset: clip.asset))
             .clipped()
             .overlay(alignment: .bottomLeading) {
                 if let duration = clip.duration {

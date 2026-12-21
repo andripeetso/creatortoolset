@@ -66,6 +66,8 @@ final class Workspaces: ObservableObject {
 
     private static let listsKey = "workspaces.lists"
     private var lookedAt = Date.distantPast
+    private var listRequest = 0
+    private var waitingRequest = 0
     private var bag = Set<AnyCancellable>()
 
     private init() {
@@ -82,7 +84,6 @@ final class Workspaces: ObservableObject {
         Servers.shared.$currentId.dropFirst().removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.apply(API.current?.workspace)
-                Task { await self?.load() }
             }
         }.store(in: &bag)
     }
@@ -105,11 +106,10 @@ final class Workspaces: ObservableObject {
     /// The entry the phone is in: the picked workspace on the server in use (its first, or the server itself, until
     /// one is picked).
     var current: WorkspaceEntry? {
-        let here = entries.filter { $0.server.id == Servers.shared.currentId }
-        return here.first { $0.workspace?.id == picked } ?? here.first
+        guard let server = servers.first(where: { $0.id == Servers.shared.currentId }) else { return nil }
+        let list = lists[server.id] ?? []
+        return WorkspaceEntry(server: server, workspace: list.first { $0.id == picked } ?? list.first)
     }
-
-    func isCurrent(_ entry: WorkspaceEntry) -> Bool { entry.id == current?.id }
 
     /// A workspace of the server in use, by its id (a chat's, a new chat's).
     func entry(_ id: String?) -> WorkspaceEntry? {
@@ -126,6 +126,8 @@ final class Workspaces: ObservableObject {
             var currentProjectId: String?
             var projects: Tolerant<Workspace>
         }
+        listRequest += 1
+        let request = listRequest
         let servers = self.servers
         let answers = await withTaskGroup(of: (Server, Answer?).self) { group in
             for server in servers {
@@ -135,7 +137,9 @@ final class Workspaces: ObservableObject {
             for await answer in group { all.append(answer) }
             return all
         }
-        var fresh = lists.filter { id, _ in servers.contains { $0.id == id } }
+        guard request == listRequest, !Task.isCancelled else { return }
+        let ids = Set(servers.map(\.id))
+        var fresh = lists.filter { id, _ in ids.contains(id) }
         for (server, answer) in answers {
             guard let answer else { continue }   // not reached: what it said last time stays
             let list = answer.projects.items
@@ -158,6 +162,8 @@ final class Workspaces: ObservableObject {
         if PhoneDemo.on { return waiting = PhoneDemo.waiting }
         #endif
         guard force || Date().timeIntervalSince(lookedAt) > 20 else { return }
+        waitingRequest += 1
+        let request = waitingRequest
         lookedAt = Date()
         let entries = self.entries
         let fresh = await withTaskGroup(of: [(String, WorkspaceWaiting)].self) { group in
@@ -181,6 +187,7 @@ final class Workspaces: ObservableObject {
             for await part in group { for (id, w) in part { all[id] = w } }
             return all
         }
+        guard request == waitingRequest, !Task.isCancelled else { return }
         if fresh != waiting { waiting = fresh }
     }
 
@@ -254,7 +261,7 @@ final class Workspaces: ObservableObject {
     // MARK: Colours
 
     /// The website's colours (`PROJECT_COLORS`, Tailwind 600), by name, in its order.
-    static let palette: [(name: String, rgb: (Double, Double, Double))] = [
+    nonisolated static let palette: [(name: String, rgb: (Double, Double, Double))] = [
         ("violet", (124, 58, 237)), ("sky", (2, 132, 199)), ("emerald", (5, 150, 105)), ("amber", (217, 119, 6)),
         ("rose", (225, 29, 72)), ("orange", (234, 88, 12)), ("teal", (13, 148, 136)), ("pink", (219, 39, 119)),
         ("blue", (37, 99, 235)), ("indigo", (79, 70, 229)), ("fuchsia", (192, 38, 211)), ("red", (220, 38, 38)),
@@ -368,10 +375,11 @@ struct WorkspaceSwitcher: View {
 
     var body: some View {
         let entries = workspaces.entries
+        let currentId = workspaces.current?.id
         let manyServers = Set(entries.map(\.server.id)).count > 1
         NavigationStack {
             List(entries) { entry in
-                let current = workspaces.isCurrent(entry)
+                let current = entry.id == currentId
                 let waits = workspaces.waiting[entry.id]
                 Button {
                     workspaces.pick(entry)
@@ -414,6 +422,7 @@ struct WorkspaceSwitcher: View {
         .presentationDetents([.medium, .large])
         .task {
             await workspaces.load()
+            guard !Task.isCancelled else { return }
             await workspaces.look(force: true)
         }
     }

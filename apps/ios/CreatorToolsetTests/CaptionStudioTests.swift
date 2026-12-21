@@ -7,6 +7,30 @@ import XCTest
 final class CaptionStudioTests: XCTestCase {
     private let project = Data(##"{"id":"994cafde-2bd9-4625-b48d-8bef086d8e05","name":"test","revision":4,"createdAt":1790645903648,"updatedAt":1790646143408,"duration":11.72,"fps":30,"model":"cloud/deepgram","autoCadence":true,"script":"","clips":[{"id":"3124a562-3352-424e-929e-11fd4e0a2b37","name":"test","duration":11.72,"createdAt":1790645903648,"srcWidth":1080,"srcHeight":1920,"srcFps":30,"style":{"fontFamily":"Montserrat","fontSizePct":2.5,"textColor":"#FFFFFF","highlightColor":"#FFFFFF","outlineColor":"#000000","outlineWidth":0,"shadowDepth":0,"boxEnabled":true,"boxColor":"#000000","boxOpacity":1,"uppercase":false,"lowercase":false,"position":"bottom","marginVPct":7,"animation":"none","wordsPerCaption":3,"maxCharsPerLine":24,"fitBox":true,"boxX":50,"boxY":63.9,"boxW":68.5,"boxH":4.17},"words":[{"end":0.55,"start":0.3,"text":"Hi,","timing":"aligned","utterance":0,"id":1,"confidence":0.98},{"end":0.85,"start":0.6,"text":"this","timing":"aligned","utterance":0,"id":2,"confidence":0.98},{"end":1.15,"start":0.9,"text":"is","timing":"aligned","utterance":0,"id":3,"confidence":0.98},{"end":1.45,"start":1.2,"text":"a","timing":"aligned","utterance":0,"id":4,"confidence":0.98},{"end":1.75,"start":1.5,"text":"quick","timing":"aligned","utterance":0,"id":5,"confidence":0.98},{"end":2.05,"start":1.8,"text":"test","timing":"aligned","utterance":0,"id":6,"confidence":0.98},{"start":2.1,"end":2.35,"text":"of","timing":"aligned","utterance":0,"id":7,"confidence":0.98},{"start":2.4,"end":2.65,"text":"Caption","timing":"aligned","utterance":0,"id":8,"confidence":0.98},{"confidence":0.98,"utterance":0,"timing":"aligned","text":"Studio","start":2.7,"end":2.95,"id":9}],"originalWords":[{"end":0.55,"start":0.3,"text":"Hi,","timing":"aligned","utterance":0,"id":1,"confidence":0.98},{"end":0.85,"start":0.6,"text":"this","timing":"aligned","utterance":0,"id":2,"confidence":0.98}],"cues":[{"start":0.3,"id":1,"end":2.099,"lines":[6],"words":[{"end":0.55,"start":0.3,"text":"Hi,","timing":"aligned","utterance":0,"id":1,"confidence":0.98},{"end":0.85,"start":0.6,"text":"this","timing":"aligned","utterance":0,"id":2,"confidence":0.98},{"end":1.15,"start":0.9,"text":"is","timing":"aligned","utterance":0,"id":3,"confidence":0.98},{"end":1.45,"start":1.2,"text":"a","timing":"aligned","utterance":0,"id":4,"confidence":0.98},{"end":1.75,"start":1.5,"text":"quick","timing":"aligned","utterance":0,"id":5,"confidence":0.98},{"end":2.05,"start":1.8,"text":"test","timing":"aligned","utterance":0,"id":6,"confidence":0.98}]},{"start":2.1,"id":2,"end":2.999,"lines":[3],"words":[{"start":2.1,"end":2.35,"text":"of","timing":"aligned","utterance":0,"id":7,"confidence":0.98},{"start":2.4,"end":2.65,"text":"Caption","timing":"aligned","utterance":0,"id":8,"confidence":0.98},{"confidence":0.98,"utterance":0,"timing":"aligned","text":"Studio","start":2.7,"end":2.95,"id":9}]}],"posSegments":[],"texts":[{"id":"t1","text":"Hello","x":50,"y":20,"sizePct":4,"future":true}],"cadenceApplied":false,"cadenceFit":null,"cadenceDirty":false,"done":false,"peaks":null,"hasOriginal":true,"originalBytes":37723012}]}"##.utf8)
 
+    @MainActor
+    func testPlaybackTracksBoundariesOverlapsSeeksAndNewTimings() {
+        let clock = CaptionClock()
+        let first = CapCue(id: 1, start: 1, end: 3, words: [])
+        let second = CapCue(id: 2, start: 2, end: 4, words: [])
+        clock.replace([first, second])
+        XCTAssertNil(clock.current)
+        clock.advance(to: 1)
+        XCTAssertEqual(clock.highlighted, [1])
+        clock.advance(to: 2.5)
+        XCTAssertEqual(clock.current, first)
+        XCTAssertEqual(clock.highlighted, [1, 2])
+        clock.advance(to: 3)
+        XCTAssertEqual(clock.current, second)
+        clock.advance(to: 4)
+        XCTAssertTrue(clock.highlighted.isEmpty)
+        clock.advance(to: 1.5)
+        XCTAssertEqual(clock.current, first)
+        clock.replace([second])
+        XCTAssertNil(clock.current)
+        clock.advance(to: .nan)
+        XCTAssertEqual(clock.time, 1.5)
+    }
+
     func testProjectDecodesAndRoundTrips() throws {
         let decoded = try JSONDecoder().decode(CapProject.self, from: project)
         let clip = try XCTUnwrap(decoded.clips.first)

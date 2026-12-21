@@ -92,7 +92,9 @@ on its uploads, then started with both as its sources), and the routes each scre
 TEST_RUNNER_CT_TEST_SERVER=http://127.0.0.1:43127 TEST_RUNNER_CT_TEST_PASSWORD=<APP_SECRET> pnpm test:ios
 ```
 
-Run the server with a scratch `DATA_DIR` for this: the test signs in as `admin` and adds files to its library.
+Use a scratch `DATA_DIR`. These tests sign in as `admin`, add files and temporarily enable sign-in codes.
+On a fresh server, enable Originals in the test workspace's Media Library settings and turn on server video work
+so the test can upload through a password session and play the processed clip.
 `TEST_RUNNER_CT_TEST_STUDIO=1` when that server has the studio plug-in.
 `-startTab <0-4>` or `-startTab chats|projects|media|publish|tools` as a launch argument opens that tab (for simulator
 screenshots); in a debug build `-localServer <address>` adds a server without sign-in, `-OpenPath /assistant` (or any

@@ -164,10 +164,19 @@ extension Array where Element == ReviewComment {
     /// One version's comments as threads: the timed ones by their moment in the video, then the
     /// ones about the whole video, each group by when it was written; replies under their comment, oldest first.
     func threads(version: Int) -> [ReviewThread] {
-        filter { $0.version == version && $0.parentId == nil }
+        var roots: [ReviewComment] = []
+        var replies: [String: [ReviewComment]] = [:]
+        for comment in self {
+            if let parent = comment.parentId {
+                replies[parent, default: []].append(comment)
+            } else if comment.version == version {
+                roots.append(comment)
+            }
+        }
+        return roots
             .sorted { ($0.t ?? .infinity, $0.createdAt) < ($1.t ?? .infinity, $1.createdAt) }
             .map { top in
-                ReviewThread(comment: top, replies: filter { $0.parentId == top.id }.sorted { $0.createdAt < $1.createdAt })
+                ReviewThread(comment: top, replies: replies[top.id, default: []].sorted { $0.createdAt < $1.createdAt })
             }
     }
 }

@@ -5,15 +5,14 @@ import SwiftUI
 /// The Media Library side of the Upload tab. On a server whose library is a plug-in's catalog: its finished footage,
 /// searched like the website, each clip playable and savable to Photos. Elsewhere: the server's own library.
 struct LibraryBrowse: View {
-    @Binding var segment: UploadView.Segment
     @ObservedObject private var plugins = ServerPlugins.shared
     @ObservedObject private var access = ToolsetAccess.shared
 
     var body: some View {
         if Self.catalog(plugins, access) {
-            CatalogBrowse(segment: $segment)
+            CatalogBrowse()
         } else {
-            ServerLibraryGrid(segment: $segment)
+            ServerLibraryGrid()
         }
     }
 
@@ -170,7 +169,6 @@ final class BrowseCache {
 /// The catalog's finished footage, searched like the website (keywords and meaning), newest first when the field is
 /// empty.
 struct CatalogBrowse: View {
-    @Binding var segment: UploadView.Segment
     @EnvironmentObject private var servers: Servers
     @State private var query = ""
     @State private var submitted = ""
@@ -182,7 +180,7 @@ struct CatalogBrowse: View {
     @State private var error: String?
     @State private var loadTask: Task<Void, Never>?
     @State private var opened: CatalogClip?
-    @FocusState private var searching: Bool
+    @State private var searching = false
     /// The server and workspace this screen opened in: its list and pictures ask there.
     @State private var api: API?
 
@@ -191,8 +189,6 @@ struct CatalogBrowse: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
-                UploadSegments(segment: $segment, shown: true)
-                searchField
                 if searching && query.isEmpty && !recent.isEmpty {
                     recentSearches
                 } else {
@@ -225,6 +221,10 @@ struct CatalogBrowse: View {
             .opacity(loading && !clips.isEmpty ? 0.4 : 1)
             .padding(.bottom, 20)
         }
+        .searchable(text: $query, isPresented: $searching, prompt: "Search footage")
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .onSubmit(of: .search) { load() }
         .scrollDismissesKeyboard(.immediately)
         .onChange(of: query) { _, new in if new.isEmpty && !submitted.isEmpty { load() } }
         .onChange(of: mediaChoice) { _, _ in load() }
@@ -247,26 +247,6 @@ struct CatalogBrowse: View {
             // and opens a clip: -Open <clip id>
             if opened == nil, let id = debugArg("Open").flatMap(Int.init) { opened = clips.first { $0.id == id } }
         }
-    }
-
-    private var searchField: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField("Search the library", text: $query)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-                .focused($searching)
-                .onSubmit { load() }
-            if !query.isEmpty {
-                Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Clear the search")
-            }
-        }
-        .padding(.horizontal, 14)
-        .frame(height: 44)
-        .background(ToolsetStyle.surface, in: Capsule())
     }
 
     private var recentSearches: some View {
@@ -302,7 +282,10 @@ struct CatalogBrowse: View {
             BrowseCache.shared.remember(search: words)
             recent = BrowseCache.shared.recent
         }
-        loadTask = Task { await fetch(words, media: media, force: force) }
+        loadTask = Task {
+            guard !Task.isCancelled else { return }
+            await fetch(words, media: media, force: force)
+        }
     }
 
     private func fetch(_ words: String, media: CatalogMedia, force: Bool) async {
@@ -315,6 +298,7 @@ struct CatalogBrowse: View {
         let cached = cache.entry(key)
         error = nil
         if let cached {
+            loading = false
             clips = shown(cached.clips)
             if cached.isFresh() && !force { return }
         } else {
@@ -516,6 +500,12 @@ enum LibraryListing {
     struct Page: Decodable {
         let items: [Asset]
         let next: String?
+
+        /// New uploads can shift a page boundary while the grid is open.
+        func appending(to existing: [Asset]) -> [Asset] {
+            var seen = Set(existing.map(\.id))
+            return existing + items.filter { seen.insert($0.id).inserted }
+        }
     }
     private struct Libraries: Decodable {
         struct Library: Decodable {
@@ -604,7 +594,6 @@ enum LibraryListing {
 /// The server's own Media Library: its folders (open one, back up the trail) and its clips, newest first, 60 at a
 /// time; the search box asks the server's search, as the website's page does.
 struct ServerLibraryGrid: View {
-    @Binding var segment: UploadView.Segment
     @EnvironmentObject private var servers: Servers
     @State private var library: (id: String, name: String)?
     /// nil until read (an empty list is a library with no folders)
@@ -612,12 +601,18 @@ struct ServerLibraryGrid: View {
     @State private var openId: String?
     @State private var assets: [Asset] = []
     @State private var next: String?
-    @State private var loaded = false
+    private struct Search: Equatable {
+        let words: String
+        let folder: String?
+    }
+    @State private var loaded: Search?
+    @State private var request = 0
     @State private var error: String?
     @State private var open: Asset?
     /// The server and workspace this screen opened in: its list and pictures ask there.
     @State private var api: API?
-    @Environment(\.libraryQuery) private var query
+    @State private var query = ""
+    private var search: Search { Search(words: query.trimmingCharacters(in: .whitespaces), folder: openId) }
 
     private var openFolder: LibraryFolder? { folders?.first { $0.id == openId } }
     private var searching: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty || openFolder?.query?.q?.isEmpty == false }
@@ -625,7 +620,6 @@ struct ServerLibraryGrid: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
-                UploadSegments(segment: $segment, shown: true)
                 if let error { Problem(text: error) }
                 if openId != nil { trail }
                 ForEach(LibraryListing.foldersAt(folders ?? [], open: openId, search: query)) { folder in
@@ -645,15 +639,15 @@ struct ServerLibraryGrid: View {
             }
             .padding(.horizontal)
             .padding(.bottom, 6)
-            if loaded && assets.isEmpty && error == nil {
+            if loaded == search, assets.isEmpty, error == nil, next == nil {
                 // the website's own lines (LibraryPage.tsx)
                 ToolIntro(symbol: "photo.on.rectangle",
                           title: searching ? "No clips found" : openId != nil ? "No clips in this folder" : "No clips yet")
-            } else if !loaded {
+            } else if loaded != search {
                 ProgressView().padding(.top, 60)
             }
             MediaGrid {
-                ForEach(assets) { asset in
+                ForEach(loaded == search ? assets : []) { asset in
                     Button { open = asset } label: {
                         Color.clear
                             .aspectRatio(1, contentMode: .fit)
@@ -670,16 +664,21 @@ struct ServerLibraryGrid: View {
                             .accessibilityLabel(asset.title)
                     }
                     .buttonStyle(.plain)
-                    .onAppear { if asset == assets.last, next != nil { Task { await load(more: true) } } }
+                }
+                if let next, loaded == search {
+                    if error == nil {
+                        ProgressView().frame(minHeight: 44)
+                            .task(id: next) { await load(cursor: next) }
+                    } else {
+                        Button("Retry") { Task { await load(cursor: next) } }.frame(minHeight: 44)
+                    }
                 }
             }
         }
-        .task(id: "\(query)|\(openId ?? "")") {
-            if !query.isEmpty { try? await Task.sleep(for: .milliseconds(300)) }   // one read when typing stops
-            guard !Task.isCancelled else { return }
-            await load(more: false)
-        }
-        .refreshable { await load(more: false, folders: true) }
+        .searchable(text: $query, prompt: "Search clips and transcripts")
+        .scrollDismissesKeyboard(.interactively)
+        .task(id: search) { await load() }
+        .refreshable { await load(refresh: true) }
         .sheet(item: $open) { AssetView(asset: $0, api: api) }
     }
 
@@ -697,23 +696,46 @@ struct ServerLibraryGrid: View {
         }
     }
 
-    private func load(more: Bool, folders reread: Bool = false) async {
+    private func load(cursor: String? = nil, refresh: Bool = false) async {
+        let target = search
+        guard !Task.isCancelled, cursor == nil || (next == cursor && loaded == target) else { return }
+        request += 1
+        let current = request
+        func wanted() -> Bool { !Task.isCancelled && request == current && search == target }
+        if cursor == nil {
+            next = nil
+            error = nil
+            if loaded != target { assets = [] }
+            if !refresh, !target.words.isEmpty {
+                try? await Task.sleep(for: .milliseconds(300))
+                guard wanted() else { return }
+            }
+        }
         if api == nil { api = servers.api }
         guard let api else { return }
-        defer { loaded = true }
+        defer { if wanted() { loaded = target } }
         #if DEBUG
-        if PhoneDemo.on { return assets = PhoneDemo.assets(query) }
+        if PhoneDemo.on { return assets = PhoneDemo.assets(target.words) }
         #endif
         do {
-            if library == nil { library = try await LibraryListing.library(api) }
+            if library == nil {
+                let answer = try await LibraryListing.library(api)
+                guard wanted() else { return }
+                library = answer
+            }
             guard let library else { return }
-            if reread || folders == nil { folders = try await LibraryListing.folders(api, library: library.id) }
-            let page = try await LibraryListing.page(api, library: library.id, open: openFolder, search: query, cursor: more ? next : nil)
-            assets = more ? assets + page.items : page.items
-            next = page.next
+            if refresh || folders == nil {
+                let answer = try await LibraryListing.folders(api, library: library.id)
+                guard wanted() else { return }
+                folders = answer
+            }
+            let page = try await LibraryListing.page(api, library: library.id, open: openFolder, search: target.words, cursor: cursor)
+            guard wanted() else { return }
+            assets = cursor == nil ? page.items : page.appending(to: assets)
+            next = page.next == cursor ? nil : page.next
             error = nil
-        } catch let e as URLError where e.code == .cancelled {   // the search changed while it was asked
         } catch {
+            guard wanted() else { return }
             self.error = error.localizedDescription
         }
     }

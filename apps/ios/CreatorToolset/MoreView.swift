@@ -76,7 +76,7 @@ struct ToolsView: View {
         .listSectionSpacing(16)
         .toolsetPage()
         .navigationTitle("Tools")
-        .navigationDestination(isPresented: $uploadOpen) { UploadMediaView() }
+        .navigationDestination(isPresented: $uploadOpen) { UploadView() }
         .connectionHeader()
         .navigationDestination(isPresented: $computersOpen) { ServersView() }
     }

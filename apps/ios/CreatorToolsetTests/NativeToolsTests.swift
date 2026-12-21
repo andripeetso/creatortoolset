@@ -360,6 +360,15 @@ final class NativeToolsTests: XCTestCase {
         let row = ChatList.merge(videos: [video], others: [edit])
         XCTAssertEqual(row.map(\.detail), ["Draft 2 is ready · 1:30"])
         XCTAssertEqual(row.map(\.review), ["r1"])
+        var earlier = video
+        earlier.id = "older"
+        earlier.at = video.at - 1
+        earlier.picture = "previous.jpg"
+        var latest = video
+        latest.picture = nil
+        let merged = ChatList.merge(videos: [earlier, latest], others: [edit])
+        XCTAssertEqual(merged.map(\.review), ["r1"])
+        XCTAssertEqual(merged.map(\.picture), ["previous.jpg"])
     }
 
     func testHowLongAJobTook() throws {

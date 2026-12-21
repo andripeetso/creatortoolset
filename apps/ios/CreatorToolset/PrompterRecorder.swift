@@ -52,10 +52,10 @@ struct PrompterRecorder: View {
         .preferredColorScheme(.dark)
         .statusBarHidden()
         .task { await camera.setUp() }
-        .onAppear { ScriptSession.enter(orientationToken) }
+        .onAppear { Orientation.enter(orientationToken, keepAwake: true) }
         .onDisappear {
             camera.tearDown()
-            ScriptSession.leave(orientationToken)
+            Orientation.leave(orientationToken)
         }
         .onChange(of: camera.recording) { _, on in playing = on }
     }

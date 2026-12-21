@@ -137,18 +137,25 @@ struct CaptionEditorView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            player
-            status
-            Picker("Panel", selection: $panel) {
-                ForEach(Panel.allCases, id: \.self) { Text($0.rawValue) }
+        VideoEditorLayout(portraitFraction: debugArg("PlayerHeight").flatMap(Double.init) ?? 0.46) {
+            if let player = editor.player {
+                NativePlayer(player: player) { CaptionOverlay(editor: editor, clock: editor.clock) }
+            } else {
+                Color.black
             }
-            .pickerStyle(.segmented)
-            .padding(.horizontal)
-            .padding(.vertical, 8)
-            switch panel {
-            case .captions: captionList
-            case .style: CaptionStylePanel(editor: editor)
+        } controls: {
+            VStack(spacing: 0) {
+                status
+                Picker("Panel", selection: $panel) {
+                    ForEach(Panel.allCases, id: \.self) { Text($0.rawValue) }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+                switch panel {
+                case .captions: captionList
+                case .style: CaptionStylePanel(editor: editor)
+                }
             }
         }
         .toolsetPage()
@@ -206,17 +213,6 @@ struct CaptionEditorView: View {
     }
 
     /// The iPhone's own player with the captions on it (full screen too).
-    private var player: some View {
-        ZStack {
-            Color.black
-            if let player = editor.player {
-                NativePlayer(player: player) { CaptionOverlay(editor: editor, clock: editor.clock) }
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .containerRelativeFrame(.vertical) { height, _ in height * (debugArg("PlayerHeight").flatMap(Double.init) ?? 0.46) }
-    }
-
     @ViewBuilder private var status: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let text = editor.exporting ?? editor.step?.label {
@@ -475,7 +471,7 @@ private struct CaptionStylePanel: View {
 
 private struct CueRow: View {
     let cue: CapCue
-    @ObservedObject var playhead: CaptionClock
+    let playhead: CaptionClock
     let seek: () -> Void
 
     var body: some View {
@@ -488,7 +484,7 @@ private struct CueRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .listRowBackground(playhead.time >= cue.start && playhead.time < cue.end ? Color("AccentColor").opacity(0.18) : nil)
+        .listRowBackground(playhead.highlighted.contains(cue.id) ? Color("AccentColor").opacity(0.18) : nil)
     }
 }
 
@@ -497,14 +493,14 @@ private struct CueRow: View {
 /// box, one rounded background around all lines, or an outline ring.
 private struct CaptionOverlay: View {
     @ObservedObject var editor: CaptionEditor
-    @ObservedObject var clock: CaptionClock
+    let clock: CaptionClock
     @ObservedObject private var fonts = CaptionFonts.shared
 
     var body: some View {
         GeometryReader { geo in
             let rect = AVMakeRect(aspectRatio: editor.frame, insideRect: CGRect(origin: .zero, size: geo.size))
-            if let style = editor.clip?.style, rect.height > 0, let cue = editor.cue(at: clock.time) {
-                CaptionBlock(cue: cue, style: style, time: clock.time,
+            if let style = editor.clip?.style, rect.height > 0, let cue = clock.current {
+                CaptionBlock(cue: cue, style: style, time: style.animation == "none" ? cue.start : clock.time,
                              maxChars: style.maxChars(width: editor.frame.width, height: editor.frame.height),
                              font: fonts.font(style.fontFamily, size: style.fontSizePct / 100 * rect.height),
                              scale: rect.height / 1080)

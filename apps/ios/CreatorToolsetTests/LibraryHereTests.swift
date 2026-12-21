@@ -374,6 +374,9 @@ final class LibraryListingTests: XCTestCase {
         let top = try await LibraryListing.page(api, library: "lib_a", open: nil, search: "", session: session)
         XCTAssertEqual(top.items.map(\.title), ["Beach day"])
         XCTAssertEqual(top.next, "c2")
+        let another = Asset(id: "next", kind: "video", title: "Waves", versionId: "v2", thumbUrl: nil, state: "ready")
+        let overlap = LibraryListing.Page(items: top.items + [another, another], next: nil)
+        XCTAssertEqual(overlap.appending(to: top.items).map(\.id), top.items.map(\.id) + ["next"])
         _ = try await LibraryListing.page(api, library: "lib_a", open: folder("f2"), search: " ", cursor: "c2", session: session)
         // words: the server's search, in the open folder; a saved search runs its own words and kind with the typed ones
         let found = try await LibraryListing.page(api, library: "lib_a", open: folder("f2"), search: "a+b", session: session)

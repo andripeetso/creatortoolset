@@ -245,8 +245,13 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertFalse(ChatList.belongs(other, to: project))
         XCTAssertFalse(ChatList.belongs(chat, to: project))   // a chat is no project's edit
         // the edits of no project are Other edits; chats are never there
-        XCTAssertEqual(ChatList.others([edit, cut, other, chat], sessions: [project]).map(\.title), ["Warm-up reel"])
-        XCTAssertEqual(ChatList.others([edit, other], sessions: []).count, 2)
+        let index = ProjectEdits(rows: [edit, cut, other, chat], sessions: [project])
+        XCTAssertEqual(index.others.map(\.title), ["Warm-up reel"])
+        XCTAssertEqual(index.waiting(for: project), .review)
+        XCTAssertEqual(ProjectEdits(rows: [edit, other], sessions: []).others.count, 2)
+        let first = ChatRow(id: "e3", route: .edit("e3"), title: cut.title, detail: "", status: .yourGo, at: .now)
+        XCTAssertEqual(ProjectEdits(rows: [first, edit], sessions: [project]).waiting(for: project), .yourGo)
+        XCTAssertNil(ProjectEdits(rows: [chat], sessions: [project]).waiting(for: project))
     }
 
     func testEachThingThatWaitsBadgesItsOwnTab() {
