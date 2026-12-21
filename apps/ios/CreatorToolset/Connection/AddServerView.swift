@@ -114,6 +114,9 @@ struct AddServerView: View {
                 }
             }
         }
+        .onChange(of: account.profile != nil) { _, signedIn in
+            if first, signedIn { dismiss() }
+        }
         .onChange(of: address) { error = nil }
         .onChange(of: code) { error = nil }
         .onAppear {
@@ -269,83 +272,6 @@ struct AccountSignInButtons: View {
         } catch {
             problem = error.localizedDescription
         }
-    }
-}
-
-/// The first screen, with nothing saved: sign in with the account the computer uses, and the phone finds the
-/// computer; scanning a code or typing an address sit behind "Other ways to connect".
-struct FirstRunView: View {
-    @ObservedObject private var account = Account.shared
-    @ObservedObject private var accountServers = AccountServers.shared
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                if account.profile != nil, !accountServers.loading, accountServers.problem == nil, accountServers.computers.isEmpty, accountServers.hosted.isEmpty {
-                    NoComputerYet()
-                } else if account.profile != nil {
-                    Text("Your computers").font(.largeTitle.bold())
-                    AccountComputersRows()
-                } else {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Connect to your computer").font(.largeTitle.bold())
-                        Text("Creator Toolset needs a Mac or a server. Use the same sign-in here and on your computer.")
-                            .foregroundStyle(.secondary)
-                    }
-                    Link("New here? Create an account and set up your Mac", destination: Account.setupURL)
-                        .font(.body.weight(.semibold))
-                    AccountSignInButtons()
-                }
-                NavigationLink { AddServerView(first: true) } label: {
-                    Text("Other ways to connect")
-                        .font(.body.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 50)
-                }
-                .buttonStyle(.bordered)
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 48)
-        }
-        .toolbar(.hidden, for: .navigationBar)
-        .task { if account.profile != nil { await accountServers.refresh() } }
-    }
-}
-
-/// Signed in, and the account has no computer yet: install it there; this keeps checking while it's open.
-struct NoComputerYet: View {
-    @ObservedObject private var accountServers = AccountServers.shared
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Connect your Mac").font(.largeTitle.bold())
-            Text("You’re signed in. Open Creator Toolset on your Mac, sign in with the same account and leave it running.")
-                .foregroundStyle(.secondary)
-            Text("If your Mac doesn’t appear, check Reach from anywhere in Settings → Computers on your Mac.")
-                .foregroundStyle(.secondary)
-            Link(destination: Account.setupURL) {
-                Label("Get the Mac app and setup instructions", systemImage: "desktopcomputer.and.arrow.down")
-            }
-            HStack(spacing: 10) {
-                ProgressView()
-                Text("Looking for your computer…").foregroundStyle(.secondary)
-            }
-            ShareLinkButton()
-        }
-        .task {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(10))
-                await accountServers.afterSignIn()
-            }
-        }
-    }
-}
-
-private struct ShareLinkButton: View {
-    var body: some View {
-        SwiftUI.ShareLink(item: Account.setupURL) {
-            Label("Send the link to my computer", systemImage: "square.and.arrow.up")
-        }
-        .buttonStyle(.bordered)
     }
 }
 

@@ -35,6 +35,8 @@ final class AccountServers: ObservableObject {
     /// Hosted servers the account signed in to (signed in with the same Apple, Google or GitHub).
     @Published private(set) var hosted: [Computer] = []
     @Published private(set) var loading = false
+    /// Keep setup visible during later checks. Only a successful list can tell us the account is empty.
+    @Published private(set) var hasListed = false
     /// Set only when nothing at all can be listed; a failed list with servers known keeps them and retries quietly.
     @Published private(set) var problem: String?
     @Published private(set) var traceId: String?
@@ -176,6 +178,7 @@ final class AccountServers: ObservableObject {
         failures = 0
         retry?.cancel()
         problem = nil
+        hasListed = true
         traceId = nil
         adopt()
         await withTaskGroup(of: (String, Health?).self) { group in
@@ -415,6 +418,7 @@ final class AccountServers: ObservableObject {
         generation &+= 1
         retry?.cancel()
         failures = 0
+        hasListed = false
         problem = nil
         relay = nil
         computers = []

@@ -41,8 +41,9 @@ through its keychain group.
 
 ## Connecting a computer
 
-On first launch, **Connect to your computer** offers Apple, Google and GitHub. If you’re new, you can
-[create an account and get the Mac app](https://creatortoolset.com/download). Use the same sign-in on both.
+On first launch, tap **Create a free account** to [set up your account and get the Mac app](https://creatortoolset.com/download).
+You can also **Send setup link to Mac**. Back on your iPhone, tap **Sign in** and choose the same Apple,
+Google or GitHub account you used on your Mac. Keep the Mac app running. The iPhone looks for it automatically.
 If your Mac doesn’t appear, check **Settings → Computers → Reach from anywhere** on your Mac.
 Choose **Other ways to connect** for the scanner or address field. Later, use
 **Tools → Computers → Add a computer**.

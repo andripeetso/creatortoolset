@@ -41,10 +41,20 @@ final class AccountSignInTests: XCTestCase {
     }
 
     func testSignInAddresses() {
+        XCTAssertEqual(Account.setupURL.absoluteString, "https://creatortoolset.com/download")
         XCTAssertEqual(Account.loginURL(Account.site, "apple", challenge: "C").absoluteString,
                        "https://creatortoolset.com/api/account/login/apple?app=1&create=0&challenge=C")
         XCTAssertEqual(Account.loginURL(URL(string: "https://studio.example.test/")!, "google", challenge: "C", forSite: true).absoluteString,
                        "https://studio.example.test/api/account/login/google?for=site&app=1&challenge=C")
+    }
+
+    func testFirstLaunchShowsSetupOnlyAfterAnEmptyList() {
+        typealias Step = FirstRunView.Step
+        XCTAssertEqual(Step.next(signedIn: false, hasListed: true, hasComputers: true, hasProblem: false), .welcome)
+        XCTAssertEqual(Step.next(signedIn: true, hasListed: false, hasComputers: false, hasProblem: false), .looking)
+        XCTAssertEqual(Step.next(signedIn: true, hasListed: true, hasComputers: false, hasProblem: false), .setup)
+        XCTAssertEqual(Step.next(signedIn: true, hasListed: true, hasComputers: true, hasProblem: false), .computers)
+        XCTAssertEqual(Step.next(signedIn: true, hasListed: false, hasComputers: false, hasProblem: true), .computers)
     }
 
     func testWhereASheetEnds() {
