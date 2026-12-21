@@ -4,8 +4,12 @@ The phone side of Creator Toolset: talk to your AI, get footage into the Media L
 your scripts while you film. It talks to any Creator Toolset server: the one on your own computer, your own server,
 or a hosted one.
 
-Tabs: Chats · Edits · Upload · Finals · More (Edits and Finals only for an account that has them; each tab's badge
-counts what waits there). The app follows the phone's light or dark look:
+[Download on the App Store](https://creatortoolset.com/iphone) for iOS 17 or later, or [build from source](#build-and-test).
+[Connect to your Mac or server](#connecting-a-computer) before you start.
+
+## After you connect
+
+The app follows your phone’s light or dark appearance. The five tabs show what your account can use.
 
 - **Chats** opens first: the assistant's chats, one row each, with a badge when one asks you something. The round
   button starts a new chat. Replies are text only: a picture in a reply keeps its description, and the app never
@@ -17,41 +21,31 @@ counts what waits there). The app follows the phone's light or dark look:
   an older server, and in a workspace whose Media Library is a plug-in's, a video goes up as the chat's own file.
   Which of the two is asked of the server as the upload begins, never guessed: with no connection the message waits,
   Queued, and nothing of it goes up. A file taken off in Upload's Activity before it was in marks its message Not sent.
-- **Edits**: each video in Review and each New edit as a card, with the picture of its newest cut, its step and a
-  badge when it waits on you; the ones that wait on top, then Working and Done. Swipe a card to dismiss it, or to
-  delete a Review video (it stays in Review's trash for 30 days). **New edit** at the top: pick clips from Photos (in
-  the order picked), then Start; the clips go up by background transfers and the server starts the edit when the last
-  one is in, with the phone locked or the app closed. Its card shows how far it is and opens the edit or its Review
-  video; one that stopped offers Try again. The tab is there for an account with the AI Editor or Review. An edit or
-  a Review video opens here, from a card, a link in a chat or a notification; each tab keeps its own screens. The
-  line that tells the phone what changed is closed while the app is in the background.
-- **Upload** is the camera roll. Pick clips and press Upload; they keep going with the phone locked. On a server whose
-  Media Library belongs to a plug-in, the clips go there with the same sign-in. The Media Library sits beside the roll.
+- **Projects** groups your work by stage. Open a project to see its edits, review a video or read the **Script**
+  beside the camera lens as you film. To start an edit, choose **New edit**, pick clips from Photos in order and
+  tap **Start**. Uploads continue in the background. The server starts editing when it has all the clips.
+- **Media** opens the Media Library. Tap **Upload** to pick clips from Photos. Transfers continue with the phone
+  locked. If your server uses a plug-in for the Media Library, your clips go there with the same sign-in.
   A file the server holds for its blur says in Activity how far it is, as in a chat, until it is ready (read every 5
   seconds while it changes, up to a minute apart while it doesn't, and not at all once it failed, until Retry). A file to
   blur always goes up as it is, never as the phone's own 720p copy: the main computer needs the original.
-- **Finals** shows what is ready to post and every finished piece: save it to Photos, copy its post description, split
-  it into stories, send it to the team or mark it published.
-- **More**: the tools the account has (Scripts opens a script to read while filming, with a record button that films
-  with the script by the lens; Story Splitter cuts a video into stories on the phone; Caption Studio captions
-  a video with the server's own layout and keeps the video on the phone until the server has it; Face Blur, on a
-  server with the plug-in `blur-faces`, covers faces in photos and videos from Photos on the phone and saves the
-  covered copy to Photos), and Settings: your
-  computers, the account, notifications, appearance, Wi-Fi-only uploads and Photos access.
+- **Publish** shows finished work. Save a video to Photos, copy its post description, split it into stories,
+  send it to the team or mark it published.
+- **Tools** includes **Upload media**, Story Splitter, Caption Studio and, on servers with the plug-in, Face Blur.
+  You can also manage your account, computers, notifications, appearance, Wi-Fi-only uploads and Photos access here.
 
-On a server with a plug-in for the AI Editor, each AI Editor edit is a card on Edits and opens its own thread, and the
+On a server with a plug-in for the AI Editor, each AI Editor edit is a card in Projects and opens its own thread, and the
 phone registers for push (then it posts no notifications of its own, so nothing is told twice). Share → Creator
 Toolset links your own post to its Workshop project or saves a link to the Analyzer, using the sign-in the app shares
 through its keychain group.
 
 ## Connecting a computer
 
-[Download on the App Store](https://creatortoolset.com/iphone) for iOS 17 or later, or [build from source](#build-and-test).
 On first launch, **Connect to your computer** offers Apple, Google and GitHub. If you’re new, you can
 [create an account and get the Mac app](https://creatortoolset.com/download). Use the same sign-in on both.
 If your Mac doesn’t appear, check **Settings → Computers → Reach from anywhere** on your Mac.
 Choose **Other ways to connect** for the scanner or address field. Later, use
-**More → Add a computer**.
+**Tools → Computers → Add a computer**.
 
 - **Sign in** with the same account as your Mac to find computers connected to it.
 - **Scan a code.** In the Mac app, choose **Start another way → From my phone** on first launch or
@@ -62,7 +56,7 @@ Choose **Other ways to connect** for the scanner or address field. Later, use
 - **Type the address** and enter the code or sign in with your username and password. Without a scheme,
   a local address uses HTTP and other addresses use HTTPS.
 
-To send footage, open the same workspace on your iPhone, choose **Upload**, select your clips and tap **Upload**.
+To send footage, open the same workspace on your iPhone, choose **Media → Upload**, select your clips and tap **Upload**.
 The Mac’s **From my phone** screen lists the uploaded videos.
 
 An account with a sign-in code turned on asks for it after the password (here and for a computer on the account): the
@@ -99,12 +93,12 @@ TEST_RUNNER_CT_TEST_SERVER=http://127.0.0.1:43127 TEST_RUNNER_CT_TEST_PASSWORD=<
 
 Run the server with a scratch `DATA_DIR` for this: the test signs in as `admin` and adds files to its library.
 `TEST_RUNNER_CT_TEST_STUDIO=1` when that server has the studio plug-in.
-`-startTab <0-4>` or `-startTab chats|edits|upload|finals|more` as a launch argument opens that tab (for simulator
+`-startTab <0-4>` or `-startTab chats|projects|media|publish|tools` as a launch argument opens that tab (for simulator
 screenshots); in a debug build `-localServer <address>` adds a server without sign-in, `-OpenPath /assistant` (or any
 page path) opens its screen on its tab, and
 `-signinDemo list|none|password|old|add|problem|partly|code|wrong|setup` shows the sign-in screen with a made-up account and asks no server anything
 (`-servers '<hex of a saved list's JSON>'` gives one launch a connected computer, so the tabs show).
-`-newEdit YES` opens New edit on Edits, and in a debug build `-newEditFiles <path>,<path>` picks those files.
+`-newEdit YES` opens New edit on Projects, and in a debug build `-newEditFiles <path>,<path>` picks those files.
 
 The server side of the contract is `apps/captions/api/ios-contract.test.ts` with
 `apps/captions/api/__fixtures__/ios-public-paths.json`: every path the app calls. Add a path there when the app
@@ -124,7 +118,7 @@ sign-in), in App Store Connect's sign-in fields, never in this repository. The n
 
 - Creator Toolset connects to the person's own Creator Toolset server: on their computer, on their home network
   (`http://` addresses, hence `NSAllowsArbitraryLoads`) or on a server they run. Nothing is hosted for them.
-- Native screens: Chats, Upload (Photos to the server, in the background), Finals, Scripts with a prompter camera,
+- Native screens: Chats, Projects with a prompter camera, Media with background uploads, Publish, Tools,
   Face Blur, Story Splitter, Caption Studio. Tools with no screen of their own open the server's web pages.
 - Background modes: `audio` keeps a video playing in Picture in Picture and the read-aloud of a reply going with the
   phone locked; `fetch` resumes a waiting upload and looks for what is waiting on the person.
