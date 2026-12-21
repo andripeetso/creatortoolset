@@ -9,6 +9,7 @@ import SwiftUI
 final class Account: ObservableObject {
     static let shared = Account()
     static let site = URL(string: "https://creatortoolset.com/")!
+    static let setupURL = site.appending(path: "download")
     /// The connect service: it lists the computers linked to the account and connects this phone to one.
     static let connectService = URL(string: "https://connect.creatortoolset.com/")!
     static let providers = ["apple", "google", "github"]
@@ -182,7 +183,7 @@ final class Account: ObservableObject {
         }
     }
 
-    /// The account's own sign-in sends `create=0`: a phone never makes an account (only a Mac links computers to one).
+    /// `create=0` keeps sign-in separate from the website’s explicit choice to create an account.
     static func loginURL(_ server: URL, _ provider: String, challenge: String, forSite: Bool = false) -> URL {
         API(server: server, cookie: nil).url("/api/account/login/\(provider)?\(forSite ? "for=site&" : "")app=1\(forSite ? "" : "&create=0")&challenge=\(challenge)")
     }

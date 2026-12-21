@@ -24,8 +24,8 @@ Ground rules for whoever runs it:
   Settings → API keys.
 - Every paid service on your own keys (Settings → API keys, or the server's `.env`). The server's Anthropic
   key is never used for AI. See "Whose keys pay" in step 8.
-- A plain browser for viewing and downloading work. Use the Mac app to create and edit, or build the
-  [iPhone app](apps/ios) in Xcode for uploads, chat and reviewing on the go.
+- A plain browser for viewing and downloading work. Use the Mac app to create and edit, or get the
+  [iPhone app on the App Store](https://creatortoolset.com/iphone) for uploads, chat and reviewing on the go.
 - Your server works with its own sign-in. Connecting a Creator Toolset account is optional.
 
 ## 1. Choose the server and the domain

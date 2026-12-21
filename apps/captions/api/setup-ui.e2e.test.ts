@@ -545,7 +545,9 @@ describe.skipIf(!enabled).sequential("first video", () => {
     await button("From my phone").click();
     expect((await list).ok()).toBe(true);
     expect(await page.getByText("Just uploaded").count()).toBe(0);
-    await page.getByText(/Build it in Xcode/).waitFor();
+    const store = page.getByRole("link", { name: "Get the iPhone app on the App Store" });
+    await store.waitFor();
+    expect(await store.getAttribute("href")).toBe("https://creatortoolset.com/iphone");
     const network = button("Turn on Network access");
     await network.waitFor();
     expect(await page.getByText(/scan this code/).count()).toBe(0);

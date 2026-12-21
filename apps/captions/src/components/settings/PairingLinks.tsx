@@ -4,6 +4,7 @@ import QRCode from "qrcode";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { IPHONE_DOWNLOAD } from "@/lib/pairing";
 import { useAuth } from "@/lib/auth";
 import { setNetworkAccess, thisMacBridge } from "@/lib/thisMac";
 import { untilAccess, type Endpoint, accessName, atTime, endpointName, expiresIn, hostOf, ms, READ_ONLY, STANDARD, createPairingLink, type AccessScope, type CreatedLink, type PairingLink } from "@/lib/access";
@@ -43,6 +44,7 @@ export function CreateLinkDialog({ open, onOpenChange, onCreated }: { open: bool
   };
   return (
     <FormDialog open={open} onOpenChange={onOpenChange} title="Create link" submitLabel="Create link" busy={busy} error={error} onSubmit={create}>
+      <a className="text-sm underline underline-offset-4" href={IPHONE_DOWNLOAD} target="_blank" rel="noreferrer">Get the iPhone app on the App Store</a>
       <label className="block space-y-1.5">
         <span className="block text-xs font-medium">Name (optional)</span>
         <input className={cn(inputCls, "w-full text-sm")} value={label} onChange={(e) => setLabel(e.target.value)} placeholder="e.g. Living room iPad" disabled={busy} autoFocus />

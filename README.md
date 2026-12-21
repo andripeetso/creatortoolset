@@ -19,7 +19,7 @@
 
 <p align="center">
   <a href="../../releases/latest"><b>Download for Mac</b></a> ·
-  <a href="#phone">Phone</a> ·
+  <a href="https://creatortoolset.com/iphone"><b>Download for iPhone</b></a> ·
   <a href="https://creatortoolset.com/docs"><b>Docs</b></a> ·
   <a href="SELF_HOSTING.md">Self-host</a> ·
   <a href="https://creatortoolset.com/docs/plug-ins-and-packs">Plug-ins</a>
@@ -53,7 +53,7 @@
 Not for you if you need a Windows or Android app (there is none), or a hosted service with no setup (Creator Toolset Cloud is not open to add yet).
 
 <p align="center">
-  <a href="#tools">Tools</a> · <a href="#chat-mode">Chat</a> · <a href="#your-ai">Your AI</a> · <a href="#built-for-agents">Agents</a> · <a href="#phone">Phone</a> · <a href="#contributing">Contributing</a>
+  <a href="#tools">Tools</a> · <a href="#chat-mode">Chat</a> · <a href="#your-ai">Your AI</a> · <a href="#built-for-agents">Agents</a> · <a href="https://creatortoolset.com/iphone"><b>Download for iPhone</b></a> · <a href="#contributing">Contributing</a>
 </p>
 
 ## Tools
@@ -136,7 +136,10 @@ The chat list keeps your last 100 chats, each marked with its workspace, and you
 
 The iPhone app talks to any Creator Toolset server, your Mac included. Chat with the assistant, watch your edits and Review
 videos, upload from the camera roll (uploads keep going with the phone locked), and read your scripts while you film.
-Build [the iPhone app](apps/ios) in Xcode. On your Mac, choose **Start another way → From my phone** on the first
+[Get Creator Toolset on the App Store](https://creatortoolset.com/iphone). [Set up an account](https://creatortoolset.com/download)
+and use the same sign-in on your Mac and iPhone. Keep the Mac app running.
+
+To connect without an account, on your Mac choose **Start another way → From my phone** on the first
 screen or **Settings → Computers → Create link** later. For a local connection, use the same Wi-Fi network, turn
 on **Network access** when offered and keep the Mac app running. On the iPhone, choose **Other ways to connect**
 and scan the QR code.
@@ -223,7 +226,7 @@ menu to switch between This Mac and any server of yours (⌥⌘1 to ⌥⌘9), a 
 | You want | Get it | You need |
 |---|---|---|
 | The Mac app | [Download for Mac](../../releases/latest) | Apple silicon, macOS 14 or newer (Screen Recorder needs 15) |
-| The iPhone app | Build [apps/ios](apps/ios) in Xcode | A Mac or server to pair with |
+| The iPhone app | [Download on the App Store](https://creatortoolset.com/iphone) | iOS 17 or later and a Mac or server to connect to |
 | Your own server | [SELF_HOSTING.md](SELF_HOSTING.md), the Docker kit | x86_64 Linux, 4 vCPU, 8 GB RAM, ports 80 and 443 open, a domain |
 | From source | The commands below | Node.js 22 or newer, pnpm 10, `ffmpeg` and `zip` |
 
@@ -271,7 +274,7 @@ Your own computers can join one account through a Cloudflare Tunnel ([apps/relay
 - **Anonymous usage and crash reports** go from the downloaded Mac app to creatortoolset.com. They hold no name, account, file
   or content. Turn them off in **Settings → General → Usage and crash reports**.
 - **Creator Toolset Cloud is not open to add yet.** The Mac app shows it as "Coming soon".
-- **Limits are written down.** The Mac app needs Apple silicon, the iPhone app is built in Xcode for now, and the Docker
+- **Limits are written down.** The Mac app needs Apple silicon, the [iPhone app](apps/ios) needs iOS 17 or later, and the Docker
   kit needs x86_64 Linux.
 
 ## Contributing

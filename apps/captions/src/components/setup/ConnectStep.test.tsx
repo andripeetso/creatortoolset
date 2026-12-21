@@ -85,7 +85,8 @@ it("never sends a person to Network access or a password first: the link is made
 it("only suggests scanning when there is an address and a QR code", () => {
   const empty = phone({ ...made, urls: [] });
   expect(empty).toContain("No address is available");
-  expect(empty).toContain("Xcode");
+  expect(empty).toContain('href="https://creatortoolset.com/iphone"');
+  expect(empty).toContain("Get the iPhone app on the App Store");
   expect(empty).not.toMatch(/scan|QR code/i);
 });
 

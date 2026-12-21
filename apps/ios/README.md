@@ -46,8 +46,11 @@ through its keychain group.
 
 ## Connecting a computer
 
-Build the app in Xcode (see [Build and test](#build-and-test)). On first launch, **Connect to your computer**
-offers account sign-in. Choose **Other ways to connect** for the scanner or address field. Later, use
+[Download on the App Store](https://creatortoolset.com/iphone) for iOS 17 or later, or [build from source](#build-and-test).
+On first launch, **Connect to your computer** offers Apple, Google and GitHub. If you’re new, you can
+[create an account and get the Mac app](https://creatortoolset.com/download). Use the same sign-in on both.
+If your Mac doesn’t appear, check **Settings → Computers → Reach from anywhere** on your Mac.
+Choose **Other ways to connect** for the scanner or address field. Later, use
 **More → Add a computer**.
 
 - **Sign in** with the same account as your Mac to find computers connected to it.

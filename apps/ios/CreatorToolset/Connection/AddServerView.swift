@@ -289,9 +289,11 @@ struct FirstRunView: View {
                 } else {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Connect to your computer").font(.largeTitle.bold())
-                        Text("Sign in with the account you use on your computer. Your chats, cuts, footage and finals follow.")
+                        Text("Creator Toolset needs a Mac or a server. Use the same sign-in here and on your computer.")
                             .foregroundStyle(.secondary)
                     }
+                    Link("New here? Create an account and set up your Mac", destination: Account.setupURL)
+                        .font(.body.weight(.semibold))
                     AccountSignInButtons()
                 }
                 NavigationLink { AddServerView(first: true) } label: {
@@ -315,11 +317,13 @@ struct NoComputerYet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Set it up on your computer first").font(.largeTitle.bold())
-            Text("Creator Toolset runs on your Mac. Install it there, sign in with the same account, and this phone connects by itself.")
+            Text("Connect your Mac").font(.largeTitle.bold())
+            Text("You’re signed in. Open Creator Toolset on your Mac, sign in with the same account and leave it running.")
                 .foregroundStyle(.secondary)
-            Link(destination: URL(string: "https://creatortoolset.com/download")!) {
-                Label("creatortoolset.com/download", systemImage: "desktopcomputer.and.arrow.down")
+            Text("If your Mac doesn’t appear, check Reach from anywhere in Settings → Computers on your Mac.")
+                .foregroundStyle(.secondary)
+            Link(destination: Account.setupURL) {
+                Label("Get the Mac app and setup instructions", systemImage: "desktopcomputer.and.arrow.down")
             }
             HStack(spacing: 10) {
                 ProgressView()
@@ -338,7 +342,7 @@ struct NoComputerYet: View {
 
 private struct ShareLinkButton: View {
     var body: some View {
-        SwiftUI.ShareLink(item: URL(string: "https://creatortoolset.com/download")!) {
+        SwiftUI.ShareLink(item: Account.setupURL) {
             Label("Send the link to my computer", systemImage: "square.and.arrow.up")
         }
         .buttonStyle(.bordered)

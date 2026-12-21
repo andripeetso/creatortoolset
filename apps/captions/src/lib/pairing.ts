@@ -1,6 +1,9 @@
 // A pairing link (`https://host/#token=…`, api/connect/contract.md) opened in a browser. The code is for the phone app:
 // this page takes it off the address bar at once and never sends it anywhere, so the link still works in the app.
 
+/** The public site's App Store redirect. A pairing code belongs only in appLink. */
+export const IPHONE_DOWNLOAD = "https://creatortoolset.com/iphone";
+
 /** The pairing code in a URL on the root page: `#token=` (what the server makes) or `?token=`; null when there is none. */
 export function pairingToken(url: URL): string | null {
   if (url.pathname !== "/") return null; // other pages' own query stays theirs

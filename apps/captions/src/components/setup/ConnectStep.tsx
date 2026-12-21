@@ -3,6 +3,7 @@ import { ChevronRight, Cloud, Copy, Link as LinkIcon, Monitor, Smartphone } from
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { AccountStep, hasAccountBridge } from "@/components/setup/AccountStep";
+import { IPHONE_DOWNLOAD } from "@/lib/pairing";
 import { useAuth } from "@/lib/auth";
 import { connectThisMac, thisMacLinked } from "@/lib/thisMac";
 import { createPairingLink, ms, revokePairingLink, STANDARD, type CreatedLink } from "@/lib/access";
@@ -109,7 +110,9 @@ export function PhoneRowView({
         <Smartphone className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden />
         <div className="min-w-0 flex-1">
           <p className="text-sm font-medium">Add your phone</p>
-          <p className="text-xs text-muted-foreground">You’ll need the Creator Toolset iPhone app. Build it in Xcode from the apps/ios folder in the Creator Toolset repository.</p>
+          <a className="text-xs text-muted-foreground underline underline-offset-4" href={IPHONE_DOWNLOAD} target="_blank" rel="noreferrer">
+            Get the iPhone app on the App Store
+          </a>
         </div>
         {(code === "gone" || code === null) && (
           <Button size="sm" variant="outline" onClick={onCreate}>
