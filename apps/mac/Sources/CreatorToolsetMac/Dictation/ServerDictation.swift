@@ -52,7 +52,7 @@ struct ServerTranscriber: Transcriber {
         } catch {
             throw ServerDictationError(userMessage: "Your server didn't answer")
         }
-        return Transcript(text: try Self.text(status: status, data: data))
+        return try Self.transcript(status: status, data: data)
     }
 
     /// The longest the words may take: no longer than the recording itself, and at least 10 s: a short one needs the
@@ -61,12 +61,15 @@ struct ServerTranscriber: Transcriber {
     static func timeout(seconds: TimeInterval) -> TimeInterval { max(10, seconds) }
 
     /// The words from the server's answer, or what to tell the person. Pure, so it is tested.
-    static func text(status: Int, data: Data) throws -> String {
+    static func transcript(status: Int, data: Data) throws -> Transcript {
         let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         let error = body?["error"] as? String
         switch status {
         case 200:
-            return (body?["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = (body?["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let engine = body?["engine"] as? String ?? ""
+            let provider = ["deepgram": "Deepgram", "openai": "OpenAI"][engine]
+            return Transcript(text: text, source: provider ?? "Server")
         case 402 where body?["code"] as? String == "NEEDS_KEY":
             // the same words as Settings: "Needs a Deepgram key"
             throw ServerDictationError(userMessage: error.flatMap { $0.hasPrefix("Needs") ? $0 : nil } ?? "Needs a Deepgram key")
@@ -90,8 +93,6 @@ struct SpeechServerTranscriber: Transcriber {
     let endpoint: URL
     var modelID: String { "speech server" }
 
-    private struct Response: Decodable { let text: String }
-
     /// An address with http(s) and a host, or nil (empty, or not one).
     static func url(_ text: String) -> URL? {
         guard let url = URL(string: text.trimmingCharacters(in: .whitespaces)), ["http", "https"].contains(url.scheme ?? ""),
@@ -107,11 +108,12 @@ struct SpeechServerTranscriber: Transcriber {
     static let skipAfterFailure: TimeInterval = 60
     /// Until when each server is skipped. Static: Dictation makes a new transcriber from the setting each time.
     static let downUntil = OSAllocatedUnfairLock<[URL: Date]>(initialState: [:])
+    var isPaused: Bool { Self.downUntil.withLock { ($0[endpoint] ?? .distantPast) > Date() } }
 
     func transcribe(_ audio: [Float], context: TranscriptionContext) async throws -> Transcript {
-        if let until = Self.downUntil.withLock({ $0[endpoint] }), until > Date() { throw URLError(.cannotConnectToHost) }
+        if isPaused { throw URLError(.cannotConnectToHost) }
         do {
-            return Transcript(text: try await postRetried(audio))
+            return try await postRetried(audio)
         } catch {
             if !Task.isCancelled { Self.downUntil.withLock { $0[endpoint] = Date() + Self.skipAfterFailure } }
             throw error
@@ -120,7 +122,7 @@ struct SpeechServerTranscriber: Transcriber {
 
     /// The first connection after launch can fail with "offline" while macOS checks Local Network access, so that
     /// error is tried once more.
-    private func postRetried(_ audio: [Float]) async throws -> String {
+    private func postRetried(_ audio: [Float]) async throws -> Transcript {
         do {
             return try await post(audio)
         } catch let error as URLError where error.code == .notConnectedToInternet {
@@ -136,9 +138,12 @@ struct SpeechServerTranscriber: Transcriber {
     struct Status: Sendable {
         let answers: Bool
         let model: String?
+        var paused = false
+        static let paused = Status(answers: false, model: nil, paused: true)
     }
 
     func check() async -> Status {
+        if isPaused { return .paused }
         var request = URLRequest(url: health)
         request.timeoutInterval = 3
         request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -159,7 +164,6 @@ struct SpeechServerTranscriber: Transcriber {
         request.timeoutInterval = 5
         for attempt in 1...10 {
             if (try? await URLSession.shared.data(for: request)) != nil {
-                Self.downUntil.withLock { $0[endpoint] = nil }
                 return DictationLog.info("speech server reachable (attempt \(attempt))")
             }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -167,7 +171,7 @@ struct SpeechServerTranscriber: Transcriber {
         DictationLog.warning("speech server not reachable; this Mac's model until it is")
     }
 
-    private func post(_ audio: [Float]) async throws -> String {
+    private func post(_ audio: [Float]) async throws -> Transcript {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
@@ -179,6 +183,11 @@ struct SpeechServerTranscriber: Transcriber {
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw URLError(.badServerResponse)
         }
-        return try JSONDecoder().decode(Response.self, from: data).text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let text = result["text"] as? String else { throw URLError(.cannotParseResponse) }
+        let model = (result["model"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = ModelRegistry.find(model)?.displayName ?? model
+        return Transcript(text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                          source: name.isEmpty ? "Speech server" : "Speech server · \(name)")
     }
 }

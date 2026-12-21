@@ -387,9 +387,9 @@ final class Dictation: ObservableObject {
         // History and Transcribe a file work from the first F14/F15, before any dictation
         DictationHistory.model.transcribe = { [weak self] url in
             guard let self else { throw TranscriberError.notLoaded }
-            let samples = try await Task.detached { try AudioFileLoader.load(url: url) }.value
-            guard !samples.isEmpty else { throw AudioFileLoader.LoaderError.invalidFormat }
-            return try await self.onDevice(samples)
+            let speech = try await Task.detached { DictationLevel.prepare(try AudioFileLoader.load(url: url)) }.value
+            guard !speech.isEmpty else { throw AudioFileLoader.LoaderError.invalidFormat }
+            return try await self.onDevice(speech)
         }
         TranscribeFile.model.transcribe = { [weak self] samples in
             guard let self else { throw TranscriberError.notLoaded }
@@ -439,6 +439,11 @@ final class Dictation: ObservableObject {
     /// Poll at most every 15 s while Settings shows the row.
     private func serverStatus() -> SpeechServerTranscriber.Status? {
         guard prefs.engine == .thisMac, let server = speechServer else { return nil }
+        // A failed transcription overrides even a fresh /health answer.
+        if server.isPaused {
+            serverCheck = nil
+            return .paused
+        }
         let address = prefs.server
         let last = serverCheck?.address == address ? serverCheck : nil
         if last == nil || Date().timeIntervalSince(last!.at) > 15 {
@@ -1023,7 +1028,10 @@ final class Dictation: ObservableObject {
                     let loaded = (try? await currentTranscriber().load()) != nil
                     if showing { showSetup() }
                     // Settings' Download: the swap is said on the Mac too, as Settings may be closed by now
-                    else if use, loaded, prefs.on, m.id == model.id { pill.showMessage("\(m.displayName) in use") }
+                    else if use, loaded, prefs.on, m.id == model.id {
+                        let active = prefs.engine == .thisMac && speechServer == nil
+                        pill.showMessage("\(m.displayName) \(active ? "in use" : "ready on this Mac")")
+                    }
                 }
             } catch {
                 DictationLog.error("download of \(m.id) stopped: \(error)")
@@ -1080,6 +1088,8 @@ final class Dictation: ObservableObject {
             "server": prefs.server,
             "serverAnswers": status?.answers ?? NSNull(),
             "serverModel": status?.model ?? NSNull(),
+            "serverPaused": status?.paused ?? false,
+            "lastDictation": controllerStore?.lastDictation ?? NSNull(),
             // the key's service the server's engine writes with ("" = the server's own choice); Settings may pick one
             "service": prefs.service,
             // what dictation listens for: the picked ones, else the server's Voice languages, else the Mac's

@@ -111,13 +111,22 @@ final class DictationDeliveryFixTests: XCTestCase {
         let audio = [Float](repeating: 0.1, count: 1_600)
         do { _ = try await server.transcribe(audio, context: TranscriptionContext()); XCTFail("500 is a failure") } catch {}
         XCTAssertEqual(site.requests.count, 1)
+        site.answer = { _ in (200, #"{"ok":true,"model":"ready"}"#) }
+        await server.warmUp()
+        let paused = await server.check()
+        XCTAssertTrue(paused.paused)
+        XCTAssertFalse(paused.answers)
+        XCTAssertNil(paused.model)
         do { _ = try await server.transcribe(audio, context: TranscriptionContext()); XCTFail("skipped") } catch {}
-        XCTAssertEqual(site.requests.count, 1, "skipped, no wait for the timeout")
+        XCTAssertEqual(site.requests.map(\.method), ["POST", "GET"], "a healthy warmup doesn't undo the pause")
 
         SpeechServerTranscriber.downUntil.withLock { $0[endpoint] = Date() - 1 }
+        let ready = await server.check()
+        XCTAssertFalse(ready.paused)
+        XCTAssertEqual(ready.model, "ready")
         site.answer = { _ in (200, #"{"text":"back"}"#) }
         let text = try await server.transcribe(audio, context: TranscriptionContext()).text
         XCTAssertEqual(text, "back")
-        XCTAssertEqual(site.requests.count, 2)
+        XCTAssertEqual(site.requests.map(\.method), ["POST", "GET", "GET", "POST"])
     }
 }

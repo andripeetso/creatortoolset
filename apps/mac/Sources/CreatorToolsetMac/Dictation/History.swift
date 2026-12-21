@@ -390,12 +390,13 @@ final class TranscribeFileModel: ObservableObject {
                 do {
                     // Decode + save off main (the key tap runs there). Saving puts it in
                     // History, so a failed transcription can be retried from there.
-                    let (samples, wav) = try await Task.detached {
+                    let (speech, wav) = try await Task.detached {
                         let samples = try AudioFileLoader.load(url: url)
                         guard !samples.isEmpty else { throw AudioFileLoader.LoaderError.invalidFormat }
-                        return (samples, Dictation.recordings.save(samples))
+                        let wav = Dictation.recordings.save(samples)
+                        return (DictationLevel.prepare(samples), wav)
                     }.value
-                    let text = try await transcribe(samples)
+                    let text = try await transcribe(speech)
                     if let wav { Dictation.recordings.saveTranscript(text, for: wav) }
                     DictationToast.show(title: "Transcription ready", subtitle: job.name, text: text)
                 } catch {

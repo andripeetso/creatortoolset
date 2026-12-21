@@ -81,3 +81,20 @@ it("drops a stale server model when dictation has to run on this Mac", () => {
   expect(row("dictation-server")!.textContent).toContain("Offline · transcribed on this Mac");
   expect(row("dictation-server")!.textContent).not.toContain("old model");
 });
+
+it("shows the actual last source separately and ignores a healthy check while the server is paused", () => {
+  const { host, row } = mount({
+    server, serverAnswers: true, serverModel: "old model", serverPaused: true,
+    lastDictation: "This Mac · Parakeet v3", model: local.id, models: [local],
+  });
+  expect(row("dictation-server")!.textContent).toContain("Temporarily paused · using Parakeet v3 on this Mac");
+  expect(host.textContent).not.toContain("old model");
+  expect(host.textContent).toContain("Last dictation");
+  expect(host.textContent).toContain("This Mac · Parakeet v3");
+});
+
+it("keeps the last result visible when the server is paused without a downloaded backup", () => {
+  const { host, row } = mount({ server, serverPaused: true, lastDictation: "Speech server · Parakeet v3" });
+  expect(row("dictation-server")!.textContent).toContain("Temporarily paused · recordings kept in History");
+  expect(host.textContent).toContain("Speech server · Parakeet v3");
+});

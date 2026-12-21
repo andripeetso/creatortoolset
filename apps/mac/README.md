@@ -556,9 +556,11 @@ ML compiles it, then about 2 s).
 - A speech server in Settings → Dictation gets each recording first as a WAV. The header `X-Dictation-Leveled: 1`
   tells the server it can skip its own gain adjustment. If the server reports a `model` at `/health`, Settings shows
   it beside the server. The model selected on this Mac is the backup. Clear the address to use this Mac alone.
-  The field starts empty unless imported from the earlier dictation app.
+  The field starts empty unless imported from the earlier dictation app. Last dictation shows where the last
+  delivered dictation ran during this app session, including the model if the transcription response named it.
 - If the server fails or takes longer than 4 s plus a quarter of the recording's length, this Mac's model writes
-  it down. Without a downloaded model the recording waits in History. While the model loads the pill says
+  it down. Settings shows the one-minute pause after a failed request even if the health check succeeds.
+  Without a downloaded model the recording waits in History. While the model loads the pill says
   "Getting the speech model ready".
 - This Mac runs Parakeet or Whisper. The default for English alone is Parakeet v3. Otherwise it is Whisper Large
   v3 Turbo. Downloads live in `~/Library/Application Support/Creator Toolset/dictation/models`. A complete copy in the earlier

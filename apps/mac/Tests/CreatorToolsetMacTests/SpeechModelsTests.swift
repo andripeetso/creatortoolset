@@ -229,16 +229,16 @@ final class SpeechModelsTests: XCTestCase {
     // MARK: dictation through the server
 
     func testTheServersAnswerIsTheWordsOrWhatToSay() throws {
-        XCTAssertEqual(try ServerTranscriber.text(status: 200, data: Data(#"{"text":" Hi there ","language":"en"}"#.utf8)), "Hi there")
+        XCTAssertEqual(try ServerTranscriber.transcript(status: 200, data: Data(#"{"text":" Hi there ","language":"en","engine":"deepgram"}"#.utf8)), Transcript(text: "Hi there", source: "Deepgram"))
         let needs = Data(#"{"error":"Needs an OpenAI key","code":"NEEDS_KEY"}"#.utf8)
-        XCTAssertThrowsError(try ServerTranscriber.text(status: 402, data: needs)) {
+        XCTAssertThrowsError(try ServerTranscriber.transcript(status: 402, data: needs)) {
             XCTAssertEqual($0 as? ServerDictationError, ServerDictationError(userMessage: "Needs an OpenAI key"))
         }
         let odd = Data(#"{"error":"Add your Deepgram (or OpenAI) key in Settings → API keys","code":"NEEDS_KEY"}"#.utf8)
-        XCTAssertThrowsError(try ServerTranscriber.text(status: 402, data: odd)) {
+        XCTAssertThrowsError(try ServerTranscriber.transcript(status: 402, data: odd)) {
             XCTAssertEqual(($0 as? ServerDictationError)?.userMessage, "Needs a Deepgram key")
         }
-        XCTAssertThrowsError(try ServerTranscriber.text(status: 502, data: Data("<html>".utf8))) {
+        XCTAssertThrowsError(try ServerTranscriber.transcript(status: 502, data: Data("<html>".utf8))) {
             XCTAssertEqual(($0 as? ServerDictationError)?.userMessage, "Your server couldn't write it down (HTTP 502)")
         }
         // the wait is the recording's own length, with a floor for a short one

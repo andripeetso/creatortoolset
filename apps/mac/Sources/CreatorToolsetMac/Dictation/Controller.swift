@@ -66,6 +66,8 @@ final class DictationController {
     private var discardedThrough = 0
     /// The newest transcription's delivery; the next one waits for it.
     private var lastDelivery: Task<Void, Never>?
+    /// The source of the last delivered dictation, even if the settings have since changed.
+    private(set) var lastDictation: String?
     /// What had focus when the current recording started.
     private var focusAtStart: FocusSnapshot?
 
@@ -161,9 +163,8 @@ final class DictationController {
             let started = CFAbsoluteTimeGetCurrent()
             let outcome: Result<Transcript, Error>
             do {
-                // The transcriber is an actor; this await runs off the main actor.
                 // Keep the original in History. Both attempts hear the same leveled speech.
-                let speech = DictationLevel.prepare(samples)
+                let speech = await Task.detached { DictationLevel.prepare(samples) }.value
                 let transcript = try await transcribe(speech, context: context, local: transcriber, remote: remote, id: id)
                 // Never log the transcript itself: the agent's log is a file on disk.
                 DictationLog.info(String(format: "→ %.2fs · %d chars", CFAbsoluteTimeGetCurrent() - started, transcript.text.count))
@@ -183,6 +184,7 @@ final class DictationController {
             case .success(let transcript):
                 do {
                     try delivery.deliver(transcript.text, focusAtStart: focus)
+                    lastDictation = transcript.source ?? "This Mac · \(ModelRegistry.find(transcriber.modelID)?.displayName ?? transcriber.modelID)"
                     observers.forEach { $0.dictationFinished() }
                 } catch {
                     observers.forEach { $0.dictationFailed(error) }
@@ -231,9 +233,9 @@ final class DictationController {
         observers.forEach(call)
     }
 
-    /// A saved recording or a dropped file, on this Mac with the current model.
-    func transcribeOnDevice(_ samples: [Float]) async throws -> String {
-        try await transcriber.transcribe(DictationLevel.prepare(samples), context: context()).text
+    /// History and dropped files are leveled off the main thread as part of decoding.
+    func transcribeOnDevice(_ speech: [Float]) async throws -> String {
+        try await transcriber.transcribe(speech, context: context()).text
     }
 
     /// The gesture discarded this recording (a short tap, a chord, or a

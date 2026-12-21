@@ -208,7 +208,8 @@ enum WAVWriter {
 
         for s in samples {
             let clamped = max(-1.0, min(1.0, s))
-            let i = Int16(clamped * 32767.0)
+            // Match the signed PCM decoder, including samples right at the gain threshold.
+            let i = Int16(min(32767, clamped * 32768))
             data.append(uint16LE(UInt16(bitPattern: i)))
         }
         return data
@@ -239,7 +240,7 @@ enum DictationLevel {
         let peak = vDSP.maximumMagnitude(samples)
         // Leave near-silence and recordings with loud peaks alone. Aim for
         // -26 dBFS RMS, with at most +18 dB of gain and headroom for peaks.
-        guard peak >= 0.001, peak < 0.85 else { return samples }
+        guard peak >= Float(32) / 32768, peak < 0.85 else { return samples }
         let rms = vDSP.rootMeanSquare(samples)
         guard rms > 0, rms < 0.05 else { return samples }
         let gain = min(8, 0.05 / rms, 0.85 / peak)

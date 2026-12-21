@@ -663,8 +663,6 @@ struct Transcript: Equatable, Sendable {
     /// Where the transcriber spent its time, when the engine reports it.
     var timings: TranscriberTimings?
 
-    init(text: String, timings: TranscriberTimings? = nil) {
-        self.text = text
-        self.timings = timings
-    }
+    /// Servers identify themselves in the response. Local models use the transcriber's ID.
+    var source: String?
 }

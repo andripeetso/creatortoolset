@@ -301,6 +301,7 @@ export function Dictation({ mac, serverNeeds }: { mac: ThisMacState | null; serv
   // the app downloads one model at a time
   const downloading = d.models.some((m) => m.progress !== null);
   const serverModel = d.models.find((m) => m.id === d.serverModel)?.name ?? d.serverModel;
+  const backup = d.models.find((m) => m.id === d.model && m.here);
   const keep = KEEP.includes(d.keep) ? KEEP : [...KEEP, d.keep].sort((a, b) => a - b);
   return (
     <>
@@ -397,13 +398,16 @@ export function Dictation({ mac, serverNeeds }: { mac: ThisMacState | null; serv
                     description={d.server
                       ? "Dictation goes to this server first. Clear the address to use this Mac alone."
                       : "The address of a speech server of your own, tried before this Mac."}
-                    status={d.server && d.serverAnswers === false
-                      ? <Status tone="attention">{d.models.find((m) => m.id === d.model)?.here ? "Offline · transcribed on this Mac" : "Offline · recordings kept in History"}</Status>
+                    status={d.server && d.serverPaused
+                      ? <Status tone="attention">Temporarily paused · {backup ? `using ${backup.name} on this Mac` : "recordings kept in History"}</Status>
+                      : d.server && d.serverAnswers === false
+                      ? <Status tone="attention">{backup ? "Offline · transcribed on this Mac" : "Offline · recordings kept in History"}</Status>
                       : d.server && d.serverAnswers && serverModel ? <Status tone="ok">{serverModel}</Status>
                       : undefined}
                     control={<ServerField value={d.server} save={(v) => set("server", v)} />}
                   />
                 )}
+                {d.lastDictation && <Row title="Last dictation" status={d.lastDictation} />}
               </Card>
             </Section>
           )}
