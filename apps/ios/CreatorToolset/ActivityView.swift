@@ -44,9 +44,12 @@ struct ActivityView: View {
                     Section("Recently uploaded") { ForEach(Array(recent)) { row($0) } }
                 }
                 if failed.isEmpty && working.isEmpty && recent.isEmpty {
-                    Text("Nothing uploading").foregroundStyle(.secondary)
+                    ToolIntro(symbol: "arrow.up.circle", title: "Nothing uploading")
+                        .frame(maxWidth: .infinity)
+                        .listRowBackground(Color.clear)
                 }
             }
+            .toolsetPage()
             .navigationTitle("Activity")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
@@ -77,7 +80,7 @@ struct ActivityView: View {
                 }
             }
             .frame(width: 56, height: 56)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .clipShape(RoundedRectangle(cornerRadius: ToolsetStyle.thumbnail))
             .overlay(alignment: .topTrailing) {
                 StatusBadge(kind: StatusBadge.kind(for: item, sent: store.sentBytes(item))).scaleEffect(0.75).offset(x: 6, y: -6)
             }

@@ -153,8 +153,6 @@ final class ShareModel: ObservableObject {
 
 struct ShareCard: View {
     @ObservedObject var model: ShareModel
-    /// The app's AccentColor (the extension has no asset catalog of its own).
-    private static let brand = Color(red: 0xE8 / 255, green: 0x5D / 255, blue: 0x75 / 255)
 
     var body: some View {
         VStack(spacing: 14) {
@@ -199,7 +197,7 @@ struct ShareCard: View {
             case .notConnected:
                 Image(systemName: "link.circle.fill")
                     .font(.system(size: 52))
-                    .foregroundStyle(Self.brand)
+                    .foregroundStyle(ToolsetStyle.violet)
                 Text("Sign in first").font(.headline)
                 Text("Open Creator Toolset and sign in to your computer, then share again.")
                     .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -212,14 +210,14 @@ struct ShareCard: View {
                 Button { model.close() } label: {
                     Text(isDone ? "Done" : "Close").bold().frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ToolsetActionStyle())
                 .controlSize(.large)
             }
         }
         .padding(28)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(.systemBackground))
-        .tint(Self.brand)
+        .toolsetPage()
+        .tint(ToolsetStyle.violet)
     }
 
     private var project: ShareLink.Workspace.Project? {
@@ -295,7 +293,7 @@ struct ShareCard: View {
                             }
                             .padding(12)
                             .frame(maxWidth: .infinity)
-                            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                            .toolsetCard(radius: 14)
                         }
                         .buttonStyle(.plain)
                     }
@@ -324,7 +322,7 @@ private struct KeepButton: View {
         .padding(.vertical, 6)
         if keep == .content {
             Button(action: action) { label }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ToolsetActionStyle())
                 .controlSize(.large)
         } else {
             Button(action: action) { label }

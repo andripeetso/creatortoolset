@@ -45,6 +45,7 @@ struct ScriptReaderView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             controls
         }
+        .toolsetPage()
         .navigationTitle(session.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)

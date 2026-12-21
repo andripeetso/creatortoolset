@@ -29,10 +29,11 @@ struct MediaView: View {
         .environment(\.hidesUploadSegments, true)
         // the website's own line for its Media Library page; a plug-in's catalog keeps its own
         .searchable(text: $query, prompt: LibraryBrowse.catalog(ServerPlugins.shared, access) ? "Search footage" : "Search clips and transcripts")
+        .toolsetPage()
         .navigationTitle("Media")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button("Upload") { uploading = true }
+                Button("Upload") { uploading = true }.toolsetToolbarAction()
             }
         }
         .workspaceSwitcher()

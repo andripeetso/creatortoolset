@@ -226,7 +226,6 @@ struct UploadView: View {
     /// Screenshots, screen recordings and images saved from other apps stay out of the way unless asked for.
     @AppStorage("upload.cameraOnly") private var cameraOnly = true
 
-    private let columns = [GridItem(.adaptive(minimum: 110), spacing: 2)]
 
     var body: some View {
         Group {
@@ -238,6 +237,7 @@ struct UploadView: View {
                 photosAsk
             }
         }
+        .toolsetPage()
         .navigationTitle("Upload")
         .sheet(isPresented: $showingActivity) { ActivityView() }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.movie, .image, .audio, .item],
@@ -286,9 +286,9 @@ struct UploadView: View {
             .padding(.horizontal)
             .padding(.bottom, 6)
             if shown.isEmpty {
-                Text(emptyLine(clips)).font(.subheadline).foregroundStyle(.secondary).padding(.top, 60)
+                ToolIntro(symbol: "photo.on.rectangle", title: emptyLine(clips))
             }
-            LazyVGrid(columns: columns, spacing: 2) {
+            MediaGrid {
                 ForEach(shown) { clip in
                     let isPicked = clip.canPick && picked.contains(clip.id)
                     PhoneClipCell(clip: clip, key: UploadStore.key(asset: clip.id, server: servers.currentId ?? ""), picked: isPicked)
@@ -534,13 +534,14 @@ struct UploadView: View {
         ScrollView {
             VStack(spacing: 12) {
                 UploadSegments(segment: $segment, shown: showsLibrary)
+                ToolIntro(symbol: "photo.on.rectangle", title: "Upload from Photos",
+                          detail: "Choose the photos and videos to add to your Media Library.")
                 if library.access == .notDetermined {
                     WideButton(title: "Allow Photos access", systemImage: "photo.on.rectangle") {
                         Task { await library.requestAccess() }
                     }
-                    .padding(.top, 48)
                 } else {
-                    Text("Photos access is off").font(.subheadline).foregroundStyle(.secondary).padding(.top, 48)
+                    Text("Photos access is off").font(.subheadline).foregroundStyle(.secondary)
                     WideButton(title: "Open Settings", systemImage: "gear") {
                         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                     }
@@ -635,13 +636,7 @@ struct ChipFace: View {
             Text(title).monospacedDigit()
             if let icon { Image(systemName: icon).font(.caption2.weight(.semibold)) }
         }
-        .font(.footnote.weight(.medium))
-        .padding(.horizontal, 12)
-        .frame(height: 32)
-        .background(on ? Color("AccentColor").opacity(0.25) : Color(.secondarySystemBackground), in: Capsule())
-        .foregroundStyle(on ? Color.primary : Color.secondary)
-        .frame(minHeight: 44)
-        .contentShape(Rectangle())
+        .toolsetFilter(selected: on)
     }
 }
 
@@ -671,11 +666,7 @@ struct PhoneClipCell: View {
             .clipped()
             .overlay(alignment: .bottomLeading) {
                 if let duration = clip.duration {
-                    Text(clock(duration))
-                        .font(.caption2.monospacedDigit().bold())
-                        .foregroundStyle(.white)
-                        .shadow(radius: 2)
-                        .padding(4)
+                    Text(clock(duration)).mediaOverlay()
                 }
             }
             .overlay(alignment: .topTrailing) {
@@ -691,7 +682,7 @@ struct PhoneClipCell: View {
             }
             .overlay {
                 if picked {
-                    Rectangle().strokeBorder(Color("AccentColor"), lineWidth: 3)
+                    RoundedRectangle(cornerRadius: ToolsetStyle.thumbnail).strokeBorder(Color("AccentColor"), lineWidth: 3)
                     Image(systemName: "checkmark.circle.fill")
                         .font(.title2)
                         .foregroundStyle(.white, Color("AccentColor"))
@@ -699,6 +690,7 @@ struct PhoneClipCell: View {
                         .padding(4)
                 }
             }
+            .clipShape(RoundedRectangle(cornerRadius: ToolsetStyle.thumbnail))
             // what is in the library steps back, so what is left to send stands out
             .opacity(clip.badge == .uploaded ? 0.6 : 1)
             .contentShape(Rectangle())

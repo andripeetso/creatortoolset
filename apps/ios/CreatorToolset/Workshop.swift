@@ -46,14 +46,14 @@ struct WorkshopSession: Codable, Identifiable, Hashable {
     var toPost: Bool { status == .toPost }
     var editing: Bool { status == .editing }
 
-    /// The one-letter kind tile: R reel, C carousel, Y youtube, A ad, F free.
-    var letter: String {
+    /// The same symbol leads the project list and stands in for an unpublished cover.
+    var kindSymbol: String {
         switch kinds?.first {
-        case "reel": "R"
-        case "carousel": "C"
-        case "youtube": "Y"
-        case "ad": "A"
-        default: "F"
+        case "reel": "play.rectangle.fill"
+        case "carousel": "square.stack.3d.up.fill"
+        case "youtube": "film.fill"
+        case "ad": "megaphone.fill"
+        default: "doc.text.fill"
         }
     }
 

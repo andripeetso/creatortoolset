@@ -58,12 +58,12 @@ struct RowBadge: View {
         switch status {
         case .yourGo: label("Your go", "arrow.right.circle", .orange)
         case .approval: label("Approval", "exclamationmark.shield", .orange)
-        case .review: label("Review", "eye", .blue)
+        case .review: label("Review", "eye", Color("AccentColor"))
         case .failed: label("Failed", "exclamationmark.circle", .red)
         case .done: label("Done", "checkmark.circle", .green)
         case .working(let since):
             TimelineView(.periodic(from: .now, by: 1)) { context in
-                label(since.map { runningFor(context.date.timeIntervalSince($0)) } ?? "Working", "circle.dashed", .cyan)
+                label(since.map { runningFor(context.date.timeIntervalSince($0)) } ?? "Working", "circle.dashed", Color("AccentColor"))
             }
         case .time(let date):
             Text(shortAgo(date)).font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
@@ -75,9 +75,12 @@ struct RowBadge: View {
     private func label(_ text: String, _ symbol: String, _ color: Color) -> some View {
         HStack(spacing: 4) {
             Image(systemName: symbol).font(.caption.weight(.semibold))
-            Text(text).font(.footnote.weight(.bold)).monospacedDigit()
+            Text(text).font(.caption.weight(.semibold)).monospacedDigit()
         }
         .foregroundStyle(color)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(color.opacity(0.11), in: Capsule())
         .lineLimit(1)
         .fixedSize()
     }
@@ -91,21 +94,30 @@ struct ChatListRow<Leading: View>: View {
     let status: RowStatus
     /// Working and finished rows step back, so the ones that wait stand out.
     var quiet = false
-    /// The workspace it is in, named small at the start of the second line.
+    /// Show the workspace beside the conversation when several share this list.
     var workspace: WorkspaceEntry? = nil
     @ViewBuilder var leading: () -> Leading
+    @Environment(\.dynamicTypeSize) private var size
 
     var body: some View {
-        HStack(spacing: 12) {
-            leading()
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.body.weight(quiet ? .regular : .semibold))
-                    .lineLimit(2)
+        ToolRow {
+            if !size.isAccessibilitySize {
+                if let workspace {
+                    WorkspaceMark(entry: workspace, size: 40)
+                } else {
+                    ToolIcon(symbol: "bubble.left.and.text.bubble.right")
+                }
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 5) {
+                    leading()
+                    Text(title)
+                        .font(.body.weight(quiet ? .regular : .semibold))
+                        .lineLimit(size.isAccessibilitySize ? nil : 2)
+                }
                 if workspace != nil || !detail.isEmpty {
                     HStack(spacing: 5) {
                         if let workspace {
-                            WorkspaceMark(entry: workspace, size: 16)
                             Text(workspace.name).font(.footnote.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
                                 .layoutPriority(1)
                         }
@@ -118,7 +130,7 @@ struct ChatListRow<Leading: View>: View {
                     }
                 }
             }
-            Spacer(minLength: 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
             RowBadge(status: status)
         }
         .padding(.vertical, 4)
@@ -166,7 +178,7 @@ struct UserBubble: View {
             .textSelection(.enabled)
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
-            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20))
+            .background(Color("AccentColor").opacity(0.12), in: RoundedRectangle(cornerRadius: 20))
             .frame(maxWidth: .infinity, alignment: .trailing)
             .padding(.leading, 48)
     }
@@ -257,7 +269,7 @@ struct AskCard<Actions: View>: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20))
+        .toolsetCard()
     }
 }
 
@@ -270,6 +282,7 @@ struct WideButton: View {
     var kind: Kind = .main
     var busy = false
     let action: () -> Void
+    @Environment(\.dynamicTypeSize) private var size
 
     var body: some View {
         Button(action: action) {
@@ -282,14 +295,16 @@ struct WideButton: View {
                 Text(title)
             }
             .font(.subheadline.weight(.semibold))
-            // one line, shrunk to fit a narrow phone, never touching the button's edges
-            .lineLimit(1)
-            .minimumScaleFactor(0.6)
+            .lineLimit(size.isAccessibilitySize ? nil : 2)
+            .minimumScaleFactor(size.isAccessibilitySize ? 1 : 0.85)
+            .multilineTextAlignment(.center)
+            .padding(.vertical, 8)
             .allowsTightening(true)
             .padding(.horizontal, 12)
             .frame(maxWidth: .infinity, minHeight: 44)
             .foregroundStyle(kind == .main ? Color.white : kind == .danger ? Color.red : Color.primary)
-            .background(kind == .main ? Color("AccentColor") : Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12))
+            .background(kind == .main ? AnyShapeStyle(ToolsetStyle.action) : AnyShapeStyle(Color(.tertiarySystemFill)),
+                        in: RoundedRectangle(cornerRadius: 14))
         }
         .buttonStyle(.plain)
         .disabled(busy)
@@ -346,7 +361,9 @@ struct ChatComposer<Leading: View>: View {
         }
         .padding(.leading, 14)
         .padding(.trailing, 2)
-        .chatSurface(cornerRadius: 25)
+        .padding(.vertical, 3)
+        .toolsetCard(radius: 25)
+        .shadow(color: ToolsetStyle.violet.opacity(0.09), radius: 12, y: 4)
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
         .onAppear { if autofocus { focused = true } }
@@ -409,7 +426,7 @@ struct ChatComposer<Leading: View>: View {
             }
             .foregroundStyle(.white)
             .frame(width: 32, height: 32)
-            .background(kind.red ? Color.red : kind == .writing || (kind == .send && empty) ? Color(.systemGray3) : Color("AccentColor"), in: Circle())
+            .background(kind.red ? Color.red : kind == .writing || (kind == .send && empty) ? Color(.systemGray3) : ToolsetStyle.violet, in: Circle())
             .frame(width: 44, height: 44)
             .contentShape(Rectangle())
         }

@@ -44,6 +44,7 @@ struct ServersView: View {
                 }
             }
         }
+        .toolsetPage()
         .navigationTitle("Computers")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -61,9 +62,12 @@ struct ServersView: View {
     private func row(_ entry: ServerEntry) -> some View {
         let state = connections.state(entry.serverId)
         return HStack(spacing: 12) {
-            ConnectionDot(state: state)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(entry.label)
+            ToolIcon(symbol: entry.platform == "mac" ? "desktopcomputer" : "server.rack")
+                .overlay(alignment: .bottomTrailing) {
+                    ConnectionDot(state: state).padding(2).background(ToolsetStyle.surface, in: Circle())
+                }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(entry.label).font(.headline)
                 if let kind = entry.kindName { Text(kind).font(.caption).foregroundStyle(.secondary) }
                 Text(ConnectionWords.status(entry, state, account: accountServers.computers.first { $0.id == entry.serverId }))
                     .font(.caption)

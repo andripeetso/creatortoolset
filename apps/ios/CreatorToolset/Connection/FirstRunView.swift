@@ -4,7 +4,6 @@ import SwiftUI
 struct FirstRunView: View {
     @ObservedObject private var account = Account.shared
     @ObservedObject private var servers = AccountServers.shared
-    @Environment(\.colorScheme) private var scheme
     @Environment(\.dynamicTypeSize) private var size
     @State private var showSignIn = false
     @State private var signingOut = false
@@ -66,12 +65,7 @@ struct FirstRunView: View {
             }
             .scrollBounceBehavior(.basedOnSize)
         }
-        .background {
-            LinearGradient(colors: [.indigo.opacity(scheme == .dark ? 0.24 : 0.10), .clear],
-                           startPoint: .top, endPoint: .center)
-                .ignoresSafeArea()
-        }
-        .tint(scheme == .dark ? Color(red: 0.75, green: 0.68, blue: 1) : Color(red: 0.35, green: 0.21, blue: 0.81))
+        .toolsetPage()
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showSignIn) {
             FirstRunSignIn()
@@ -100,7 +94,7 @@ struct FirstRunView: View {
             }
         }
         .buttonStyle(.plain)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20))
+        .toolsetCard()
         .padding(.vertical, 14)
     }
 }
@@ -164,10 +158,7 @@ private struct SetupLink: View {
     var body: some View {
         Link(destination: Account.setupURL) {
             WelcomeRow(icon: "safari", title: "Create a free account", detail: "Set up at creatortoolset.com", primary: true)
-                .background(LinearGradient(colors: [Color(red: 0.42, green: 0.23, blue: 0.87),
-                                                    Color(red: 0.31, green: 0.29, blue: 0.84)],
-                                           startPoint: .leading, endPoint: .trailing),
-                            in: RoundedRectangle(cornerRadius: 20))
+                .background(ToolsetStyle.action, in: RoundedRectangle(cornerRadius: ToolsetStyle.corner))
         }
         .buttonStyle(.plain)
     }
@@ -225,10 +216,8 @@ private struct MacSetup: View {
         Link(destination: Account.setupURL) {
             Label("Get the Mac app", systemImage: "arrow.up.right")
                 .font(.headline)
-                .frame(maxWidth: .infinity, minHeight: 44)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(Color(red: 0.36, green: 0.24, blue: 0.84))
+        .buttonStyle(ToolsetActionStyle())
         SendSetupLink()
         HStack(spacing: 10) {
             ProgressView()

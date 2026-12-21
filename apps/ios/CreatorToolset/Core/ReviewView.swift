@@ -81,6 +81,7 @@ struct ReviewAssetView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .toolsetPage()
         .navigationTitle(asset?.title ?? "")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

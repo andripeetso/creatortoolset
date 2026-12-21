@@ -241,9 +241,9 @@ struct ComposeButton: View {
                 .font(.system(size: 21, weight: .semibold))
                 .foregroundStyle(.white)
                 .frame(width: 56, height: 56)
-                .background(Color("AccentColor"), in: Circle())
+                .background(ToolsetStyle.action, in: Circle())
                 .contentShape(Circle())   // the whole circle takes the tap, not only the pencil
-                .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+                .shadow(color: ToolsetStyle.violet.opacity(0.32), radius: 10, y: 5)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("New chat")

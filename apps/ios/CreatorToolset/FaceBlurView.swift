@@ -46,6 +46,9 @@ struct FaceBlurView: View {
                     PhotosPicker(selection: $picked, matching: .any(of: [.images, .videos]), preferredItemEncoding: .current) {
                         Label("Choose photos and videos", systemImage: "photo.on.rectangle")
                     }
+                    .buttonStyle(ToolsetActionStyle())
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
                 }
             } else if model.error == nil {
                 ProgressView()
@@ -56,6 +59,7 @@ struct FaceBlurView: View {
                 }
             }
         }
+        .toolsetPage()
         .navigationTitle("Face Blur")
         .navigationBarTitleDisplayMode(.inline)
         .task {

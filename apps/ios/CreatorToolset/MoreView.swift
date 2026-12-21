@@ -10,6 +10,8 @@ struct ToolsView: View {
     @ObservedObject private var account = Account.shared
     @AppStorage("wifiOnly") private var wifiOnly = false
     @AppStorage(Appearance.key) private var appearance = Appearance.system.rawValue
+    @Environment(\.dynamicTypeSize) private var size
+    @State private var uploadOpen = false
     /// A debug build opens Computers without a tap: -MoreOpen settings.
     @State private var computersOpen = debugArg("MoreOpen") == "settings"
 
@@ -17,26 +19,50 @@ struct ToolsView: View {
         List {
             if servers.api != nil {
                 Section {
-                    // the same camera roll and upload as Media's Upload button, into the workspace's Media Library
-                    NavigationLink { UploadMediaView() } label: {
-                        Label("Upload media", systemImage: "arrow.up.circle.fill")
-                            .font(.title3.weight(.semibold))
-                            .frame(minHeight: 52)
+                    Button { uploadOpen = true } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "arrow.up.circle.fill").font(.title)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Upload media").font(.headline)
+                                Text("From Photos or Files").font(.footnote)
+                            }
+                            Spacer(minLength: 0)
+                            if size <= .xLarge {
+                                Image("Welcome").resizable().scaledToFit().frame(width: 96)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.vertical, 14)
+                        .padding(.horizontal, 18)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(ToolsetStyle.action, in: RoundedRectangle(cornerRadius: ToolsetStyle.corner))
                     }
+                    .buttonStyle(.plain)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
                 }
             }
-            Section("Tools") {
-                if access.allows("stories") { row("Story Splitter", "scissors") { StorySplitterView() } }
-                if access.allows("captions") { row("Caption Studio", "captions.bubble") { CaptionStudioView() } }
-                if FaceBlurView.shows(plugins: plugins.known.plugins, me: access.me) { row("Face Blur", "face.dashed") { FaceBlurView() } }
+            Section("Video tools") {
+                if access.allows("stories") {
+                    tool("Story Splitter", "scissors", "Split a video into short clips") { StorySplitterView() }
+                }
+                if access.allows("captions") {
+                    tool("Caption Studio", "captions.bubble", "Add and style subtitles") { CaptionStudioView() }
+                }
+                if FaceBlurView.shows(plugins: plugins.known.plugins, me: access.me) {
+                    tool("Face Blur", "face.dashed", "Cover faces in photos and videos") { FaceBlurView() }
+                }
             }
             Section("Settings") {
                 // always shown: Sign out and Delete account must be found however the phone connected (App Store 5.1.1(v))
                 row("Account", "person.crop.circle", value: account.profile?.title) { AccountSettings() }
                 row("Computers", "desktopcomputer", value: servers.current?.name) { ServersView() }
-                row("Notifications", "bell") { Form { NotificationsRow() }.navigationTitle("Notifications").navigationBarTitleDisplayMode(.inline) }
+                row("Notifications", "bell") { Form { NotificationsRow() }.toolsetPage().navigationTitle("Notifications").navigationBarTitleDisplayMode(.inline) }
                 row("Uploads", "arrow.up.circle", value: wifiOnly ? "Wi-Fi only" : "Any network") { UploadSettings() }
                 row("Appearance", "circle.lefthalf.filled", value: Appearance(rawValue: appearance)?.title) { AppearanceSettings() }
+            }
+            Section("About") {
                 LabeledContent {
                     Text(Self.version)
                 } label: {
@@ -47,9 +73,27 @@ struct ToolsView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .listSectionSpacing(16)
+        .toolsetPage()
         .navigationTitle("Tools")
+        .navigationDestination(isPresented: $uploadOpen) { UploadMediaView() }
         .connectionHeader()
         .navigationDestination(isPresented: $computersOpen) { ServersView() }
+    }
+
+    private func tool<Destination: View>(_ title: String, _ symbol: String, _ detail: String,
+                                         @ViewBuilder destination: @escaping () -> Destination) -> some View {
+        NavigationLink(destination: destination) {
+            HStack(spacing: 12) {
+                ToolIcon(symbol: symbol)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.headline)
+                    Text(detail).font(.footnote).foregroundStyle(ToolsetStyle.subtle)
+                }
+            }
+            .padding(.vertical, 6)
+        }
+        .listRowBackground(ToolsetStyle.surface)
     }
 
     private func row<Destination: View>(_ title: String, _ systemImage: String, value: String? = nil,
@@ -59,8 +103,10 @@ struct ToolsView: View {
                 if let value { Text(value).lineLimit(1) }
             } label: {
                 Label(title, systemImage: systemImage)
+                    .padding(.vertical, 4)
             }
         }
+        .listRowBackground(ToolsetStyle.surface)
     }
 
     /// "1.0 (12)": the version and the build, as TestFlight names them.
@@ -129,6 +175,7 @@ private struct AccountSettings: View {
         } message: { entry in
             Text("This phone signs out of \(entry.label) and forgets it.")
         }
+        .toolsetPage()
         .navigationTitle("Account")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -181,6 +228,7 @@ private struct UploadSettings: View {
                 }
             }
         }
+        .toolsetPage()
         .navigationTitle("Uploads")
         .navigationBarTitleDisplayMode(.inline)
         // back from the iPhone's own Settings: what was changed there shows here
@@ -225,6 +273,7 @@ private struct AppearanceSettings: View {
                 .accessibilityAddTraits(option.rawValue == appearance ? .isSelected : [])
             }
         }
+        .toolsetPage()
         .navigationTitle("Appearance")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -312,6 +361,7 @@ struct PasswordSignInView: View {
             Button("Sign in") { Task { await connect() } }
                 .disabled(blocked)
         }
+        .toolsetPage()
         .navigationTitle("Sign in")
         .onAppear {
             if let prefill, address.isEmpty { address = prefill }

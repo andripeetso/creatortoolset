@@ -62,7 +62,7 @@ struct AssistantUserMessage: View {
             .lineLimit(1)
             .padding(.horizontal, 10)
             .frame(height: 30)
-            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 9))
+            .background(ToolsetStyle.wash, in: RoundedRectangle(cornerRadius: 10))
             .padding(.leading, 48)
     }
 }
@@ -174,10 +174,7 @@ struct AssistantWorkCard: View {
             AppNavigator.shared.open(href: work.href)
         } label: {
             HStack(spacing: 12) {
-                Image(systemName: Self.symbol(work.kind))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 36, height: 36)
-                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 9))
+                ToolIcon(symbol: Self.symbol(work.kind), size: 36)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(work.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                     if let detail = work.detail, !detail.isEmpty {
@@ -198,7 +195,7 @@ struct AssistantWorkCard: View {
             }
             .padding(12)
             .frame(minHeight: 60)
-            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+            .toolsetCard()
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -297,8 +294,8 @@ struct AssistantVideoCard: View {
                 .padding(.bottom, 12)
             }
         }
-        .background(Color(.secondarySystemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .clipShape(RoundedRectangle(cornerRadius: ToolsetStyle.corner))
+        .toolsetCard()
         .task(id: media.poster) {
             guard let path = media.poster else { return }
             poster = await ToolsetImages.shared.image(path, maxPixels: 900, api: AssistantModel.shared.chatAPI)
@@ -440,6 +437,7 @@ struct AssistantConfirmCard: View {
                         }
                         .disabled(pressed != nil)
                         .interactiveDismissDisabled(pressed != nil)
+                        .toolsetPage()
                         .navigationTitle("Review skill")
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar {
@@ -591,7 +589,7 @@ struct AssistantVideoChip: View {
         .font(.footnote)
         .padding(.horizontal, 10)
         .frame(height: 30)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 9))
+        .background(ToolsetStyle.wash, in: RoundedRectangle(cornerRadius: 10))
         .padding(.leading, 48)
         .accessibilityElement(children: .combine)
     }

@@ -511,7 +511,7 @@ struct FinalsView: View {
     @State private var openedSession: WorkshopSession?
     @State private var tool: String?
     @State private var launched = false
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 4), count: 3)
+    private let columns = [GridItem(.adaptive(minimum: 102), spacing: 10, alignment: .top)]
 
     private var studio: Bool { FinalsModel.usesStudio(plugins, access) }
 
@@ -532,10 +532,10 @@ struct FinalsView: View {
             if model.loading {
                 ProgressView().padding(.top, 60)
             } else if shown.isEmpty, model.data != nil, !pieces.isEmpty || ready.isEmpty {
-                ContentUnavailableView(pieces.isEmpty ? "Nothing here yet" : "No match", systemImage: "checkmark.seal")
+                ToolIntro(symbol: "paperplane", title: pieces.isEmpty ? "Nothing to publish yet" : "No matching finals")
                     .padding(.top, 40)
             }
-            LazyVGrid(columns: columns, spacing: 4, pinnedViews: [.sectionHeaders]) {
+            LazyVGrid(columns: columns, spacing: 10, pinnedViews: [.sectionHeaders]) {
                 ForEach(months, id: \.title) { month in
                     Section {
                         ForEach(month.pieces) { piece in
@@ -545,19 +545,18 @@ struct FinalsView: View {
                     } header: {
                         if !month.title.isEmpty {
                             Text(month.title)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.secondary)
+                                .font(.headline)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(.bar)
+                                .padding(.vertical, 8)
+                                .background(ToolsetStyle.canvas)
                         }
                     }
                 }
             }
-            .padding(.horizontal, 4)
+            .padding(.horizontal, 16)
             .padding(.bottom, 20)
         }
+        .toolsetPage()
         .navigationTitle("Publish")
         .searchable(text: $query, prompt: "Search Finals")
         .refreshable { await reload() }
@@ -605,7 +604,7 @@ struct FinalsView: View {
 
     private func readyRow(_ ready: [ReadyToPost]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Ready to post").font(.headline).padding(.horizontal)
+            ToolHeading(title: "Ready to post", count: ready.count).padding(.horizontal)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 10) {
                     ForEach(ready) { item in
@@ -686,37 +685,32 @@ struct FinalsView: View {
             } icon: {
                 if let icon { Image(systemName: icon) }
             }
-            .font(.footnote.weight(.medium))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(on ? Color("AccentColor").opacity(0.25) : Color(.secondarySystemBackground), in: Capsule())
-            .foregroundStyle(on ? Color.primary : Color.secondary)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+            .toolsetFilter(selected: on)
         }
         .buttonStyle(.plain)
     }
 }
 
-/// One session that is ready to post: its final's picture (its kind's letter while there is none), the title, and
+/// One session that is ready to post: its final's picture (its kind’s symbol while there is none), the title, and
 /// what it is.
 private struct ReadyCard: View {
     let item: ReadyToPost
     let api: API?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             Color.clear
-                .aspectRatio(4 / 5, contentMode: .fit)
+                .aspectRatio(1.45, contentMode: .fit)
                 .overlay { picture }
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .clipShape(RoundedRectangle(cornerRadius: ToolsetStyle.thumbnail))
             Text(item.session.title).font(.subheadline.weight(.semibold)).lineLimit(2)
             if !item.line.isEmpty {
                 Text(item.line).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
         }
-        .frame(width: 150, alignment: .leading)
-        .contentShape(Rectangle())
+        .frame(width: 154, alignment: .leading)
+        .padding(10)
+        .toolsetCard()
     }
 
     @ViewBuilder private var picture: some View {
@@ -724,8 +718,13 @@ private struct ReadyCard: View {
             ToolsetImage(path: path, maxPixels: 480, api: api)
         } else {
             ZStack {
-                Rectangle().fill(Color("AccentColor").opacity(0.22))
-                Text(item.session.letter).font(.system(size: 44, weight: .semibold, design: .monospaced))
+                ToolsetStyle.action
+                Circle().fill(.white.opacity(0.10)).offset(x: 54, y: 34)
+                Circle().fill(.white.opacity(0.08)).offset(x: -54, y: -44)
+                Image(systemName: item.session.kindSymbol)
+                    .font(.system(size: 35, weight: .medium))
+                    .foregroundStyle(.white)
+                    .accessibilityHidden(true)
             }
         }
     }
@@ -763,8 +762,8 @@ struct FinalCell: View {
                             .padding(5)
                     }
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-            Text(piece.title).font(.caption.weight(.medium)).lineLimit(1)
+                .clipShape(RoundedRectangle(cornerRadius: ToolsetStyle.thumbnail))
+            Text(piece.title).font(.caption.weight(.semibold)).lineLimit(2)
             if !piece.postedLine.isEmpty {
                 Text(piece.postedLine).font(.caption2).foregroundStyle(piece.when.posted ? .green : .secondary).lineLimit(1)
             }
@@ -1020,6 +1019,7 @@ struct FinalDetailView: View {
             }
             .padding(.bottom, 24)
         }
+        .toolsetPage()
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
@@ -1223,7 +1223,7 @@ struct FinalDetailView: View {
             }
         }
         .padding(12)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+        .toolsetCard(radius: 16)
     }
 
     private var buttons: some View {

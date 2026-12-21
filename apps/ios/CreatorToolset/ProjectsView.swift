@@ -43,7 +43,7 @@ struct ProjectsView: View {
                 Section {
                     EditRows(rows: toReview, deleting: $deleting, stopped: $stopped)
                 } header: {
-                    Text("To review (\(toReview.count))").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+                    ToolHeading(title: "To review", count: toReview.count)
                 }
             }
             if !model.sessions.isEmpty {
@@ -52,6 +52,7 @@ struct ProjectsView: View {
                 }
                 .pickerStyle(.segmented)
                 .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
             }
             ForEach(WorkshopSession.grouped(sessions), id: \.group) { part in
                 if part.group == .shelved {
@@ -61,7 +62,7 @@ struct ProjectsView: View {
                     Section {
                         ForEach(part.sessions) { card($0, edits: edits) }
                     } header: {
-                        Text("\(part.group.title) (\(part.sessions.count))").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+                        ToolHeading(title: part.group.title, count: part.sessions.count)
                     }
                 }
             }
@@ -69,16 +70,17 @@ struct ProjectsView: View {
                 Section {
                     EditRows(rows: others, searching: !words.isEmpty, deleting: $deleting, stopped: $stopped)
                 } header: {
-                    Text("Other edits").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+                    ToolHeading(title: "Other edits", count: others.count)
                 }
             }
         }
         .listStyle(.plain)
+        .toolsetPage()
         .overlay {
             if model.loading && model.sessions.isEmpty {
                 ProgressView()
             } else if sessions.isEmpty, others.isEmpty, toReview.isEmpty, model.error == nil, !model.needsSignIn {
-                Text(words.isEmpty && kind.isEmpty ? "No projects yet" : "No match").foregroundStyle(.secondary)
+                ToolIntro(symbol: "folder", title: words.isEmpty && kind.isEmpty ? "No projects yet" : "No matching projects")
             }
         }
         .navigationTitle("Projects")
@@ -86,7 +88,7 @@ struct ProjectsView: View {
         .toolbar {
             if access.allows("editor") {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("New edit") { newEdit = true }
+                    Button("New edit") { newEdit = true }.toolsetToolbarAction()
                 }
             }
             // everything that waits for his review, in one go
@@ -135,36 +137,33 @@ struct ProjectsView: View {
     }
 }
 
-/// A project as a card: its kind letter, its title, its kind, its stage and when it was last worked on; the badge of
+/// A project as a card: its icon, its title, its kind, its stage and when it was last worked on; the badge of
 /// an edit of it that waits on the person.
 struct ProjectCard: View {
     let session: WorkshopSession
     var waits: RowStatus?
+    @Environment(\.dynamicTypeSize) private var size
 
     var body: some View {
-        HStack(spacing: 12) {
-            Text(session.letter)
-                .font(.headline.monospaced())
-                .frame(width: 40, height: 40)
-                .background(Color("AccentColor").opacity(0.22), in: RoundedRectangle(cornerRadius: 10))
+        ToolRow {
+            if !size.isAccessibilitySize { ToolIcon(symbol: session.kindSymbol) }
             VStack(alignment: .leading, spacing: 3) {
-                Text(session.title).font(.body.weight(.semibold)).lineLimit(2)
+                Text(session.title).font(.body.weight(.semibold)).lineLimit(size.isAccessibilitySize ? nil : 2)
                 let line = [session.kindLabel, session.status == .unknown ? nil : session.status.label,
                             session.updatedAt.map { shortAgo(Date(timeIntervalSince1970: $0 / 1000)) }]
                     .compactMap { $0 }.joined(separator: " · ")
-                if !line.isEmpty { Text(line).font(.footnote).foregroundStyle(.secondary).lineLimit(1) }
+                if !line.isEmpty { Text(line).font(.footnote).foregroundStyle(ToolsetStyle.subtle).lineLimit(size.isAccessibilitySize ? nil : 2) }
             }
-            Spacer(minLength: 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
             if let waits {
                 RowBadge(status: waits)
             } else if session.toFilm {
                 Image(systemName: "record.circle").foregroundStyle(.red).accessibilityLabel("Ready to film")
             }
         }
-        .padding(12)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18))
-        .contentShape(RoundedRectangle(cornerRadius: 18))
+        .toolsetCard()
         .opacity(session.status == .shelved ? 0.6 : 1)
     }
 }
@@ -190,10 +189,21 @@ struct ProjectView: View {
         List {
             Section {
                 NavigationLink { ScriptReaderView(session: session) } label: {
-                    Label("Script", systemImage: "doc.text")
+                    HStack(spacing: 14) {
+                        ToolIcon(symbol: "doc.text")
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Script").font(.headline)
+                            Text("Read or film with the prompter").font(.footnote).foregroundStyle(ToolsetStyle.subtle)
+                        }
+                    }
+                    .padding(.vertical, 9)
                 }
+                .listRowBackground(ToolsetStyle.surface.clipShape(RoundedRectangle(cornerRadius: ToolsetStyle.corner)).padding(.horizontal, 16))
+                .listRowInsets(EdgeInsets(top: 6, leading: 30, bottom: 6, trailing: 30))
+                .listRowSeparator(.hidden)
             } header: {
                 Text([session.kindLabel, session.status == .unknown ? nil : session.status.label].compactMap { $0 }.joined(separator: " · "))
+                    .font(.subheadline.weight(.semibold)).foregroundStyle(ToolsetStyle.subtle)
             }
             if !edits.isEmpty {
                 Section("Edits") {
@@ -217,6 +227,7 @@ struct ProjectView: View {
                         }
                         .padding(.horizontal, 16)
                     }
+                    .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                     .listRowSeparator(.hidden)
                 }
@@ -224,6 +235,7 @@ struct ProjectView: View {
         }
         // plain, as on Projects: the edits' cards stand out from it
         .listStyle(.plain)
+        .toolsetPage()
         .navigationTitle(session.title)
         .navigationBarTitleDisplayMode(.inline)
         .editDialogs(deleting: $deleting, stopped: $stopped)
@@ -242,6 +254,8 @@ struct TabNote: View {
     let systemImage: String
 
     var body: some View {
-        ContentUnavailableView(text, systemImage: systemImage)
+        ToolIntro(symbol: systemImage, title: text)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .toolsetPage()
     }
 }

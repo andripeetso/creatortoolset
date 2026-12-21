@@ -110,6 +110,7 @@ struct AccountComputersList: View {
 
     var body: some View {
         ScrollView { AccountComputersRows().padding(.horizontal, 20) }
+            .toolsetPage()
             .navigationTitle("Your computers")
             .refreshable { await accountServers.refresh() }
             .task { await accountServers.refresh() }

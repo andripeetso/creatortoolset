@@ -271,6 +271,7 @@ struct FolderBrowserSheet: View {
                 }
             }
             .disabled(browser.using)
+            .toolsetPage()
             .navigationTitle(browser.listing?.deviceName ?? "Choose a folder")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

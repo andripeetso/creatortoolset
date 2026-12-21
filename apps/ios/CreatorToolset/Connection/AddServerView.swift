@@ -101,6 +101,7 @@ struct AddServerView: View {
                 }
             }
         }
+        .toolsetPage()
         .navigationTitle(routeFor == nil ? (first ? "Other ways to connect" : "Add a computer") : "Add route")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -192,7 +193,7 @@ struct ScanCard: View {
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 26)
-                .fill(RadialGradient(colors: [Color("AccentColor").opacity(0.25), Color(.secondarySystemGroupedBackground)],
+                .fill(RadialGradient(colors: [ToolsetStyle.wash, ToolsetStyle.surface],
                                      center: .center, startRadius: 10, endRadius: 220))
             if scanning, CodeScanner.supported, !paused {
                 CodeScanner { text in
@@ -207,11 +208,11 @@ struct ScanCard: View {
             } else {
                 VStack(spacing: 14) {
                     RoundedRectangle(cornerRadius: 30)
-                        .strokeBorder(Color.primary.opacity(0.25), lineWidth: 2)
+                        .strokeBorder(Color("AccentColor").opacity(0.3), lineWidth: 2)
                         .frame(width: 150, height: 150)
                         .overlay {
                             VStack(spacing: 8) {
-                                Image(systemName: "qrcode.viewfinder").font(.system(size: 44, weight: .light))
+                                Image(systemName: "qrcode.viewfinder").font(.system(size: 44, weight: .medium)).foregroundStyle(.tint)
                                 Text("Tap to scan").font(.headline)
                             }
                         }

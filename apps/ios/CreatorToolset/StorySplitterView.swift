@@ -17,6 +17,7 @@ struct StorySplitterView: View {
 
     var body: some View {
         content
+            .toolsetPage()
             .navigationTitle("Story Splitter")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -72,15 +73,19 @@ struct StorySplitterView: View {
         } else if model.loading {
             ProgressView("Getting the video…")
         } else {
-            ContentUnavailableView {
-                Label("Story Splitter", systemImage: "scissors")
-            } description: {
-                Text("Pick a video to split it into stories of about 20 seconds. It cuts on the edit's own cuts, in pauses and on the beat. Nothing is uploaded.")
-                if let error = model.error { Text(error).foregroundStyle(.red) }
-            } actions: {
-                PhotosPicker("Choose a video", selection: $item, matching: .videos, preferredItemEncoding: .current)
-                    .buttonStyle(.borderedProminent)
+            ScrollView {
+                VStack(spacing: 12) {
+                    ToolIntro(symbol: "scissors", title: "Split a video into stories",
+                              detail: "Make clips of about 20 seconds. Cuts follow scene changes, pauses and the beat. Your video stays on your iPhone.")
+                    if let error = model.error { Problem(text: error) }
+                    PhotosPicker("Choose a video", selection: $item, matching: .videos, preferredItemEncoding: .current)
+                        .buttonStyle(ToolsetActionStyle())
+                }
+                .frame(maxWidth: 390)
+                .padding(24)
+                .frame(maxWidth: .infinity)
             }
+            .scrollBounceBehavior(.basedOnSize)
         }
     }
 
@@ -152,7 +157,7 @@ struct StorySplitterView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ToolsetActionStyle())
                 .disabled(model.saving != nil)
             }
         }

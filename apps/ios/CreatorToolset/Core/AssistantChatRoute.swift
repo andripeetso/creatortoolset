@@ -24,6 +24,7 @@ struct AssistantChatRoute: View {
                 }
                 .padding(16)
                 .frame(maxHeight: .infinity, alignment: .top)
+                .toolsetPage()
                 .navigationTitle("Assistant")
                 .navigationBarTitleDisplayMode(.inline)
             case nil:

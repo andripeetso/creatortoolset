@@ -279,7 +279,14 @@ final class Workspaces: ObservableObject {
         guard let ws = entry.workspace else { return .secondary }
         let name = Self.colorName(of: ws, in: lists[entry.server.id] ?? [ws])
         let rgb = Self.palette.first { $0.name == name }!.rgb
-        return Color(red: rgb.0 / 255, green: rgb.1 / 255, blue: rgb.2 / 255)
+        // Keep the workspace hue, with enough contrast for initials on a tinted tile.
+        return Color(uiColor: UIColor { traits in
+            func ink(_ channel: Double) -> CGFloat {
+                let value = channel / 255
+                return traits.userInterfaceStyle == .dark ? 0.52 + value * 0.48 : value * 0.73
+            }
+            return UIColor(red: ink(rgb.0), green: ink(rgb.1), blue: ink(rgb.2), alpha: 1)
+        })
     }
 }
 
@@ -317,7 +324,7 @@ struct WorkspaceMark: View {
             .font(.system(size: size * 0.48, weight: .bold))
             .foregroundStyle(tint)
             .frame(width: size, height: size)
-            .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: size * 0.27))
+            .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: size * 0.27))
             .accessibilityHidden(true)
     }
 }
@@ -342,7 +349,8 @@ struct WorkspaceSwitcherButton: View {
             }
             .padding(.horizontal, 12)
             .frame(height: 44)
-            .background(Color(.tertiarySystemFill), in: Capsule())
+            .background(ToolsetStyle.surface, in: Capsule())
+            .overlay { Capsule().strokeBorder(ToolsetStyle.line) }
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -399,6 +407,7 @@ struct WorkspaceSwitcher: View {
                 .accessibilityAddTraits(current ? .isSelected : [])
             }
             .listStyle(.insetGrouped)
+            .toolsetPage()
             .navigationTitle("Workspaces")
             .navigationBarTitleDisplayMode(.inline)
         }

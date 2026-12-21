@@ -31,6 +31,7 @@ struct AssistantChatView: View {
     var body: some View {
         content
             .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
+            .toolsetPage()
             .navigationTitle("Assistant")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -193,11 +194,13 @@ struct AssistantChatView: View {
                     NewChatWorkspace()
                     ForEach(Self.starters, id: \.self) { starter in
                         Button { say(starter) } label: {
-                            Text(starter)
-                                .font(.subheadline)
-                                .padding(.horizontal, 16)
-                                .frame(minHeight: 44)
-                                .chatSurface(cornerRadius: 22)
+                            HStack(spacing: 8) {
+                                Image(systemName: "arrow.up.right").foregroundStyle(.tint)
+                                Text(starter).font(.subheadline.weight(.medium))
+                            }
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                            .toolsetCard(radius: 18)
                         }
                         .buttonStyle(.plain)
                     }
@@ -327,11 +330,12 @@ private struct EarlierChats: View {
                     Button("Delete") { deleting = chat }.tint(.red)
                 }
             }
-            .listStyle(.plain)
+            .listStyle(.insetGrouped)
             .disabled(model.unsent)
             .overlay {
                 if past.isEmpty { Text("No earlier chats").foregroundStyle(.secondary) }
             }
+            .toolsetPage()
             .navigationTitle("Earlier chats")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

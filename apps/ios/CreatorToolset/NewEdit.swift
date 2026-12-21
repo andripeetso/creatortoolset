@@ -279,12 +279,17 @@ struct NewEditView: View {
                 if copying > 0 {
                     Label("Copying \(copying) from Photos…", systemImage: "hourglass").foregroundStyle(.secondary)
                 }
-            }
-            .overlay {
                 if clips.isEmpty && copying == 0 {
-                    Button("Pick clips", systemImage: "photo.on.rectangle") { picking = true }
-                        .buttonStyle(.bordered)
-                        .controlSize(.large)
+                    VStack(spacing: 12) {
+                        ToolIntro(symbol: "film.stack", title: "Start with your footage",
+                                  detail: "Choose the clips you want to use in this edit.")
+                        Button("Pick clips", systemImage: "photo.on.rectangle") { picking = true }
+                            .buttonStyle(ToolsetActionStyle())
+                    }
+                    .frame(maxWidth: 390)
+                    .frame(maxWidth: .infinity)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets())
                 }
             }
             .safeAreaInset(edge: .bottom) {
@@ -292,14 +297,14 @@ struct NewEditView: View {
                     VStack(spacing: 12) {
                         BlurFacesToggle(on: $blur, edit: true)
                         Button(action: start) { Text("Start").frame(maxWidth: .infinity) }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.large)
+                            .buttonStyle(ToolsetActionStyle())
                             .disabled(copying > 0)
                     }
                     .padding()
                     .background(.bar)
                 }
             }
+            .toolsetPage()
             .navigationTitle("New edit")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -426,7 +431,7 @@ struct PhoneEditRow: View {
             if case .stuck(let why) = state { Text(why).font(.caption).foregroundStyle(.orange).lineLimit(2) }
         }
         .padding(12)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+        .toolsetCard(radius: 16)
         .contextMenu { Button("Remove", systemImage: "trash", role: .destructive) { edits.forget(edit.id) } }
     }
 

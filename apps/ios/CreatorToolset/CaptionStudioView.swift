@@ -20,15 +20,24 @@ struct CaptionStudioView: View {
             }
             Section {
                 PhotosPicker(selection: $item, matching: .videos, preferredItemEncoding: .current) {
-                    HStack {
-                        Label("New from a video", systemImage: "plus.circle.fill")
-                        Spacer()
+                    HStack(spacing: 10) {
                         if importing { ProgressView() }
+                        Label("New from a video", systemImage: "plus.circle.fill")
                     }
                 }
+                .buttonStyle(ToolsetActionStyle())
                 .disabled(importing)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
             }
-            if model.loading { ProgressView().frame(maxWidth: .infinity) }
+            if model.loading {
+                ProgressView().frame(maxWidth: .infinity)
+            } else if model.projects.isEmpty, model.error == nil, !model.needsSignIn {
+                ToolIntro(symbol: "captions.bubble", title: "Caption your first video",
+                          detail: "Choose a video from Photos to edit its captions and style.")
+                    .frame(maxWidth: .infinity)
+                    .listRowBackground(Color.clear)
+            }
             if !model.projects.isEmpty {
                 Section {
                     ForEach(model.projects) { project in
@@ -41,6 +50,7 @@ struct CaptionStudioView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .toolsetPage()
         .navigationTitle("Caption Studio")
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await model.load() }
@@ -141,6 +151,7 @@ struct CaptionEditorView: View {
             case .style: CaptionStylePanel(editor: editor)
             }
         }
+        .toolsetPage()
         .navigationTitle(editor.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -366,10 +377,7 @@ private struct CaptionStylePanel: View {
                                 Text("Aa").font(Font(fonts.font(preset.style.fontFamily, size: 15)))
                                 Text(preset.name).font(.subheadline)
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(chosen ? Color("AccentColor").opacity(0.25) : Color(.tertiarySystemFill), in: Capsule())
-                            .overlay { if chosen { Capsule().strokeBorder(Color("AccentColor"), lineWidth: 1.5) } }
+                            .toolsetFilter(selected: chosen)
                         }
                         .buttonStyle(.plain)
                         .contextMenu {
@@ -590,6 +598,7 @@ private struct TranscriptEditor: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal)
                 }
+                .toolsetPage()
                 .navigationTitle("Captions")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {

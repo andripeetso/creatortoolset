@@ -187,7 +187,6 @@ struct CatalogBrowse: View {
     @State private var api: API?
 
     private var media: CatalogMedia { CatalogMedia(rawValue: mediaChoice) ?? .all }
-    private let columns = [GridItem(.adaptive(minimum: 110), spacing: 2)]
 
     var body: some View {
         ScrollView {
@@ -216,10 +215,9 @@ struct CatalogBrowse: View {
             if loading && clips.isEmpty {
                 ProgressView().padding(.top, 60)
             } else if clips.isEmpty && error == nil && !loading {
-                Text(submitted.isEmpty ? "Nothing here yet" : "Nothing for “\(submitted)”")
-                    .font(.subheadline).foregroundStyle(.secondary).padding(.top, 60)
+                ToolIntro(symbol: "photo.on.rectangle", title: submitted.isEmpty ? "No footage yet" : "Nothing for “\(submitted)”")
             }
-            LazyVGrid(columns: columns, spacing: 2) {
+            MediaGrid {
                 ForEach(clips) { clip in
                     Button { opened = clip } label: { CatalogCell(clip: clip, api: api) }.buttonStyle(.plain)
                 }
@@ -268,7 +266,7 @@ struct CatalogBrowse: View {
         }
         .padding(.horizontal, 14)
         .frame(height: 44)
-        .background(Color(.secondarySystemBackground), in: Capsule())
+        .background(ToolsetStyle.surface, in: Capsule())
     }
 
     private var recentSearches: some View {
@@ -351,13 +349,10 @@ struct CatalogCell: View {
             .clipped()
             .overlay(alignment: .bottomLeading) {
                 if clip.isVideo {
-                    Text(clock(clip.duration))
-                        .font(.caption2.monospacedDigit().bold())
-                        .foregroundStyle(.white)
-                        .shadow(radius: 2)
-                        .padding(4)
+                    Text(clock(clip.duration)).mediaOverlay()
                 }
             }
+            .clipShape(RoundedRectangle(cornerRadius: ToolsetStyle.thumbnail))
             .contentShape(Rectangle())
             .accessibilityLabel(clip.title)
     }
@@ -401,6 +396,7 @@ struct CatalogDetailView: View {
             .padding()
         }
         // the clip's own name; one the catalog never named is just a video or a photo
+        .toolsetPage()
         .navigationTitle(clip.filename == "clip \(clip.id)" ? (clip.isVideo ? "Video" : "Photo") : clip.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
@@ -450,7 +446,7 @@ struct CatalogDetailView: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 6)
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(ToolsetActionStyle())
         .disabled(progress.fraction != nil || saved)
     }
 
@@ -623,7 +619,6 @@ struct ServerLibraryGrid: View {
     @State private var api: API?
     @Environment(\.libraryQuery) private var query
 
-    private let columns = [GridItem(.adaptive(minimum: 110), spacing: 2)]
     private var openFolder: LibraryFolder? { folders?.first { $0.id == openId } }
     private var searching: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty || openFolder?.query?.q?.isEmpty == false }
 
@@ -636,29 +631,28 @@ struct ServerLibraryGrid: View {
                 ForEach(LibraryListing.foldersAt(folders ?? [], open: openId, search: query)) { folder in
                     Button { openId = folder.id } label: {
                         HStack {
-                            Image(systemName: folder.kind == "smart" ? "magnifyingglass" : "folder").foregroundStyle(.tint).frame(width: 24)
+                            ToolIcon(symbol: folder.kind == "smart" ? "magnifyingglass" : "folder.fill", size: 34)
                             Text(folder.name).foregroundStyle(.primary).lineLimit(1)
                             Spacer()
                             if let count = folder.count { Text("\(count)").foregroundStyle(.secondary) }
                             Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
                         }
-                        .padding(.vertical, 8)
-                        .contentShape(Rectangle())
+                        .padding(10)
+                        .toolsetCard(radius: 16)
                     }
                     .buttonStyle(.plain)
-                    Divider()
                 }
             }
             .padding(.horizontal)
             .padding(.bottom, 6)
             if loaded && assets.isEmpty && error == nil {
                 // the website's own lines (LibraryPage.tsx)
-                Text(searching ? "No clips found" : openId != nil ? "No clips in this folder" : "No clips")
-                    .font(.subheadline).foregroundStyle(.secondary).padding(.top, 60)
+                ToolIntro(symbol: "photo.on.rectangle",
+                          title: searching ? "No clips found" : openId != nil ? "No clips in this folder" : "No clips yet")
             } else if !loaded {
                 ProgressView().padding(.top, 60)
             }
-            LazyVGrid(columns: columns, spacing: 2) {
+            MediaGrid {
                 ForEach(assets) { asset in
                     Button { open = asset } label: {
                         Color.clear
@@ -669,9 +663,11 @@ struct ServerLibraryGrid: View {
                                 if asset.state == "processing" {
                                     ProgressView().padding(4)
                                 } else if asset.kind == "video" {
-                                    Image(systemName: "play.fill").font(.caption).foregroundStyle(.white).padding(4).shadow(radius: 2)
+                                    Image(systemName: "play.fill").mediaOverlay()
                                 }
                             }
+                            .clipShape(RoundedRectangle(cornerRadius: ToolsetStyle.thumbnail))
+                            .accessibilityLabel(asset.title)
                     }
                     .buttonStyle(.plain)
                     .onAppear { if asset == assets.last, next != nil { Task { await load(more: true) } } }
@@ -752,6 +748,7 @@ private struct AssetView: View {
                 }
                 if let problem { Problem(text: problem).padding(.horizontal) }
             }
+            .toolsetPage()
             .navigationTitle(asset.title)
             .navigationBarTitleDisplayMode(.inline)
         }

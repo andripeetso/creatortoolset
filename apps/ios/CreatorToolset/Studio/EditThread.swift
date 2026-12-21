@@ -432,6 +432,7 @@ struct EditThreadView: View {
 
     var body: some View {
         content
+            .toolsetPage()
             .safeAreaInset(edge: .bottom) { bottom }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

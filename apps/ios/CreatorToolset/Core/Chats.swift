@@ -864,8 +864,18 @@ struct ChatsView: View {
                 }
             }
         }
-        .listStyle(.plain)
-        .environment(\.defaultMinListRowHeight, 36)
+        .listStyle(.insetGrouped)
+        .toolsetPage()
+        .overlay {
+            if model.loaded, model.link == .ok, shown.isEmpty {
+                if query.trimmingCharacters(in: .whitespaces).isEmpty {
+                    ToolIntro(symbol: "square.and.pencil", title: "Start a chat",
+                              detail: "Tap the pencil to ask a question or start a new edit.")
+                } else {
+                    ToolIntro(symbol: "magnifyingglass", title: "No matching chats")
+                }
+            }
+        }
         .searchable(text: $query, prompt: "Search")
         .refreshable { await model.load() }
         // the round New chat button sits over the end of the list
@@ -967,7 +977,8 @@ struct ChatsView: View {
             }
         }
         .buttonStyle(.plain)
-        .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+        .listRowInsets(EdgeInsets(top: 12, leading: 14, bottom: 12, trailing: 14))
+        .listRowBackground(ToolsetStyle.surface)
         .swipeActions(edge: .trailing, allowsFullSwipe: !working) {
             if row.settled {
                 Button("Un-settle", systemImage: "arrow.uturn.backward") { act(.settle(false), row) }.tint(.blue)
@@ -1213,9 +1224,10 @@ extension View {
 /// its name, where it is, and the badge.
 private struct WorkCard: View {
     let row: ChatRow
+    @Environment(\.dynamicTypeSize) private var size
 
     var body: some View {
-        HStack(spacing: 12) {
+        ToolRow {
             Group {
                 if let picture = row.picture {
                     ToolsetImage(path: picture, maxPixels: 240, api: API.current(in: row.workspace))
@@ -1230,20 +1242,19 @@ private struct WorkCard: View {
             .frame(width: 54, height: 72)
             .clipShape(RoundedRectangle(cornerRadius: 10))
             VStack(alignment: .leading, spacing: 3) {
-                Text(row.title).font(.body.weight(.semibold)).lineLimit(2)
+                Text(row.title).font(.body.weight(.semibold)).lineLimit(size.isAccessibilitySize ? nil : 2)
                 if !row.detail.isEmpty {
                     Text(row.detail)
                         .font(.footnote)
-                        .foregroundStyle(row.detailIsError ? Color.red : Color.secondary)
-                        .lineLimit(2)
+                        .foregroundStyle(row.detailIsError ? Color.red : ToolsetStyle.subtle)
+                        .lineLimit(size.isAccessibilitySize ? nil : 2)
                 }
             }
-            Spacer(minLength: 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
             RowBadge(status: row.status)
         }
         .padding(10)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18))
-        .contentShape(RoundedRectangle(cornerRadius: 18))
+        .toolsetCard()
     }
 }
 

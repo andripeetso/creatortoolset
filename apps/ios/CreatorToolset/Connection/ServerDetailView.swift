@@ -89,6 +89,7 @@ struct ServerDetailView: View {
                 }
             }
         }
+        .toolsetPage()
         .navigationTitle(entry.label)
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $addingRoute) { NavigationStack { AddServerView(routeFor: entry) } }
