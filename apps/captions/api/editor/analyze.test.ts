@@ -83,7 +83,7 @@ describe("AI Editor analyze", () => {
     expect(transcribeJob("ver_late")).toEqual({ state: "queued", actor: "mem-a" });
     expect(transcribeJob("ver_new")).toBeUndefined();
     const j = job() as { state: string; attempts: number; run_after: number };
-    expect(j).toMatchObject({ state: "queued", attempts: 0 });
+    expect(j).toMatchObject({ state: "queued", attempts: 0, error: "Waiting for the Media Library: 0 of 2 files" });
     expect(j.run_after).toBeGreaterThanOrEqual(now + 30_000);
     expect(j.run_after).toBeLessThanOrEqual(Date.now() + 30_000);
   });
@@ -109,7 +109,11 @@ describe("AI Editor analyze", () => {
       libraryDb().prepare("UPDATE jobs SET state = 'needs_key', error = 'Add a key' WHERE version_id = 'ver_late' AND kind = 'transcribe'").run();
       const first = await analyze(["ver_late"], Date.now());
       expect(transcribeJob("ver_late")).toEqual({ state: "queued", actor: "mem-a" });
-      expect(first.job()).toMatchObject({ state: "queued", error: null });
+      expect(first.job()).toMatchObject({ state: "queued", error: "Waiting for the Media Library: 0 of 1 files" });
+      // a queued one that says why it waits: the step says it too
+      libraryDb().prepare("UPDATE jobs SET error = 'Waiting for the speech model to download' WHERE version_id = 'ver_late' AND kind = 'transcribe'").run();
+      const waits = await analyze(["ver_late"], Date.now());
+      expect(waits.job()).toMatchObject({ state: "queued", error: "Waiting for the Media Library: 0 of 1 files. Waiting for the speech model to download" });
       // the library's worker is on it: a stand-in model that listens until it is let go
       jobs("running");
       const samples = path.join(dir, "speech.f32");

@@ -305,14 +305,17 @@ export async function analyzeGate({ edit, job }: Pick<StepContext, "edit" | "job
         : !!edit.plan || allBroll(edit);
   const ready: { row: SourceRow; probe: ProbeSummary; words: TimedWord[] }[] = [];
   const visual: VisualSource[] = [];
-  let wait = false;
+  let pending = 0; // the sources the Media Library still works on
   let waitingOn: string | undefined;
+  let said: string | undefined;
   const transcribeState = db.prepare("SELECT state, error, actor FROM jobs WHERE version_id = ? AND kind = 'transcribe'");
   const waitTranscribe = (row: SourceRow, alwaysQueue: boolean): boolean => {
     const t = transcribeState.get(row.id) as { state: string; error: string | null; actor: string | null } | undefined;
     if (t?.state === "queued" || t?.state === "running") {
-      wait = true;
+      pending++;
       waitingOn = deviceStatus(row.id) ?? waitingOn;
+      // a queued one's own line: the speech model still downloading, a computer that is off, what its last try failed on
+      if (t.state === "queued") said ??= t.error ?? undefined;
       return true;
     }
     if (t?.state === "failed") throw new Error(`Could not transcribe “${row.title}” (${t.error ?? "no reason given"}): retry it in the Media Library`);
@@ -321,7 +324,7 @@ export async function analyzeGate({ edit, job }: Pick<StepContext, "edit" | "job
       if (t?.state === "needs_key" && t.actor === asker) versionRoute(asker, row.id);
       enqueueJob(db, row.library_id, row.id, "transcribe", asker, true);
       prepareFirst(row.id);
-      wait = true;
+      pending++;
       return true;
     }
     return false;
@@ -343,7 +346,7 @@ export async function analyzeGate({ edit, job }: Pick<StepContext, "edit" | "job
       // a file the library could not read is left out and named; the cut is made from the rest
       if (row.state === "failed") notes.push(`“${row.title}” could not be read by the Media Library: left out`);
       // the library probes it first, then queues its transcript; a planned edit told to cut now goes without it
-      else if (!(planned && edit.now)) wait = true;
+      else if (!(planned && edit.now)) pending++;
       continue;
     }
     // a song is what the edit is cut to, not words (plan.ts)
@@ -378,7 +381,7 @@ export async function analyzeGate({ edit, job }: Pick<StepContext, "edit" | "job
         askedAgain.add(again);
         enqueueJob(db, row.library_id, row.id, "transcribe", asker, true);
         prepareFirst(row.id);
-        wait = true;
+        pending++;
         continue;
       }
       if (waitTranscribe(row, false)) continue;
@@ -391,7 +394,7 @@ export async function analyzeGate({ edit, job }: Pick<StepContext, "edit" | "job
         heardForEditor.add(redo);
         enqueueJob(db, row.library_id, row.id, "transcribe", asker, true);
         prepareFirst(row.id);
-        wait = true;
+        pending++;
         continue;
       }
       if (waitTranscribe(row, false)) continue;
@@ -404,9 +407,9 @@ export async function analyzeGate({ edit, job }: Pick<StepContext, "edit" | "job
     prepareFirst(row.id); // the edit waits on its transcript: before the library's other clips
     waitTranscribe(row, true);
   }
-  // a transcript being made on this computer: the step says what it is doing while it waits (the worker clears it when the step is done)
-  if (wait && waitingOn) db.prepare("UPDATE edit_jobs SET error = ? WHERE id = ?").run(waitingOn, job.id);
-  if (wait) throw new Waiting();
+  // the step says what it waits for (the worker writes the line and clears it when the step is done): what a transcript
+  // being made on this computer is doing, else how many files the library still works on, with the library's own line
+  if (pending) throw new Waiting(30, waitingOn ?? `Waiting for the Media Library: ${rows.length - pending} of ${rows.length} files${said ? `. ${said.replace(/\.$/, "")}` : ""}`);
   return { planned, notes, ready, ...(visual.length ? { visual } : {}) };
 }
 
