@@ -208,7 +208,7 @@ describe("finals_piece_update", () => {
       [{ name: "No piece" }, "Give piece: the piece's id (finals_pieces lists them)."],
       [{ piece: TUMBLES, version_name: "Wide" }, "Give version: the id of the version whose name or post description this is."],
       [{ piece: TUMBLES, name: "  " }, "A piece needs a name."],
-      [{ piece: TUMBLES, kind: "poster" }, 'kind must be one of reel, carousel, ad, other (or "auto").'],
+      [{ piece: TUMBLES, kind: "poster" }, 'kind must be one of reel, youtube, carousel, ad, other (or "auto").'],
       [{ piece: TUMBLES, order: A }, "order is a list of version ids."],
       [{ piece: TUMBLES, order: [B, B] }, "order names a version twice."],
       // a refusal comes before the first write: the name given with it is not saved either

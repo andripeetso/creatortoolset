@@ -155,6 +155,11 @@ describe("Finals pieces: merge, split, trash", () => {
     expect(created.label).toBe("Promo Ad");
     expect(created.kind).toBe("ad");
 
+    const url = `/api/library/lib_a/pieces/${created.id}`;
+    expect(await data(call("owner-a", "PATCH", url, { kind: "youtube" }))).toMatchObject({ kind: "youtube" });
+    expect(await data(call("owner-a", "GET", url))).toMatchObject({ kind: "youtube" });
+    expect(await data(call("owner-a", "PATCH", url, { kind: null }))).toMatchObject({ kind: null });
+
     const bad = await call("owner-a", "POST", "/api/library/lib_a/pieces", { label: "Bad", kind: "invalid" });
     expect(bad.status).toBe(400);
   });

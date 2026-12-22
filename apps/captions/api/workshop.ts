@@ -3774,7 +3774,7 @@ async function describeFinalsStandalone(
   for (const it of piece.items) {
     if (it.postDescription?.trim()) written.set(it.id, it.postDescription.trim());
   }
-  const kind: DocKind = piece.kind === "carousel" ? "carousel" : piece.kind === "ad" ? "ad" : "reel";
+  const kind: DocKind = piece.kind === "carousel" || piece.kind === "ad" || piece.kind === "youtube" ? piece.kind : "reel";
   const captionExamples = captionExamplesFor(own?.posts ?? [], [], kind);
 
   for (const item of targets) {
@@ -4226,9 +4226,9 @@ export interface SessionFinals {
   pieces: SessionFinalPiece[];
 }
 
-/** The Finals piece kind for a Workshop doc kind: carousel, ad and reel are kept explicitly; other doc kinds stay automatic. */
+/** The Finals piece kind for a Workshop doc kind: carousel, ad, YouTube and reel are kept explicitly; other doc kinds stay automatic. */
 const finalsKindOf = (kind?: DocKind | null): LibraryPieceKind | null =>
-  kind === "carousel" || kind === "ad" || kind === "reel" ? kind : null;
+  kind === "carousel" || kind === "ad" || kind === "reel" || kind === "youtube" ? kind : null;
 
 /**
  * Whether a final is in Finals for this session yet (a library piece, or one a plug-in keeps, or a file in its

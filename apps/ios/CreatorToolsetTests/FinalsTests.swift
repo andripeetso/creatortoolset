@@ -67,6 +67,12 @@ final class FinalsTests: XCTestCase {
         WorkshopSession(id: id, title: title, status: status, kinds: kinds, projectName: nil, updatedAt: 0, posted: nil)
     }
 
+    func testYouTubeHasItsOwnBadgeAndFilter() throws {
+        let kind = try XCTUnwrap(FinalsData.Piece.Kind(rawValue: "youtube"))
+        XCTAssertEqual(kind.label, "YouTube")
+        XCTAssertEqual(kind.plural, "YouTube")
+    }
+
     func testTheFinalsListReadsAndSurvivesTheSavedCopy() throws {
         let data = try ToolsetAPI.snake.decode(FinalsData.self, from: finals)
         XCTAssertEqual(data.stacks.map(\.id), ["1256809450198422", "1169117380430094"])   // above 2^50, whole

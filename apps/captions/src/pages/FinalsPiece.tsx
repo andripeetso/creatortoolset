@@ -88,7 +88,7 @@ import {
 } from "@/lib/library";
 import { useCachedLoad } from "@/lib/local-cache";
 import { createSession, listSessions, sessionPath, type SessionRow } from "@/lib/workshop";
-import { finalsTiles, KIND_BADGE, KIND_LABEL, TYPE_CHOICES, typeOf } from "./FinalsPage";
+import { finalsTiles, KIND_BADGE, KIND_LABEL, TYPE_CHOICES, typeOf, wideVideo } from "./FinalsPage";
 import { confirmDialog } from "@/lib/dialogs";
 import { undoable } from "@/lib/undo";
 import { localOf } from "@/lib/here";
@@ -258,7 +258,9 @@ export function PieceEditor({
   // the version on show (the player, its post): the one picked in the list, else the winner
   const pick = piece.items.find((i) => i.id === pickId) ?? cover;
   const pickVersion = pick?.versionId ?? null;
-  const pickIsVideo = pickVersion ? byVersion.get(pickVersion)?.kind !== "image" : false;
+  const pickCard = pickVersion ? byVersion.get(pickVersion) : undefined;
+  const pickIsVideo = !!pickVersion && pickCard?.kind !== "image";
+  const wide = pickIsVideo && wideVideo(pickCard, kind);
   // a video this computer has plays from it (lib/play-here.ts): its original or cached proxy, as the library's player
   const play = usePlayFrom(`/api/library/media/${pickVersion}/play`, pickVersion ? () => localOf(libraryId, pickVersion) : undefined);
 
@@ -672,7 +674,7 @@ export function PieceEditor({
         </DropdownMenu>
       </header>
 
-      <div className="grid min-h-0 flex-1 overflow-y-auto md:grid-cols-[minmax(0,300px)_1fr]">
+      <div className={cn("grid min-h-0 flex-1 overflow-y-auto", wide ? "md:grid-cols-[48%_1fr]" : "md:grid-cols-[minmax(0,300px)_1fr]")}>
         <section aria-label="Cover" className="flex flex-col gap-3 border-b border-zinc-500/25 p-4 sm:p-5 md:border-b-0 md:border-r">
           {kind === "carousel" ? (
             <Carousel
@@ -692,7 +694,7 @@ export function PieceEditor({
                 controls
                 playsInline
                 preload="metadata"
-                className="mx-auto aspect-[9/16] max-h-[55dvh] w-full rounded-lg bg-black object-contain"
+                className={cn("mx-auto max-h-[55dvh] w-full rounded-lg bg-black object-contain", wide ? "aspect-video" : "aspect-[9/16]")}
               />
             ) : (
               <img key={pickVersion} src={play.src} onError={play.onError} alt="" className="mx-auto aspect-[9/16] max-h-[55dvh] w-full rounded-lg bg-black object-contain" />

@@ -1,6 +1,6 @@
 import { memo, useCallback, useContext, useMemo, useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
 import { Link, UNSAFE_NavigationContext, useParams, useSearchParams } from "react-router";
-import { Clapperboard, Folder, GalleryHorizontalEnd, ImageOff, Layers, LayoutGrid, Megaphone, RotateCcw, Trash2, Upload, UploadCloud } from "lucide-react";
+import { Clapperboard, Folder, GalleryHorizontalEnd, ImageOff, Layers, LayoutGrid, Megaphone, RotateCcw, SquarePlay, Trash2, Upload, UploadCloud } from "lucide-react";
 import {
   DropdownMenuItem,
   DropdownMenuRadioGroup,
@@ -59,7 +59,7 @@ import { matches, persistSort, storedSort, useBrowseView } from "@/components/br
 import { SortPick } from "./library/SortControls";
 
 /**
- * Finals (/finals): the library's Finals collection shown as pieces. A piece is one reel, carousel or other item made
+ * Finals (/finals): the library's Finals collection shown as pieces. A piece is one reel, YouTube video, carousel or other item made
  * of library versions with one winner. This page reads the same library tables as /library (pieces, assets, shares)
  * and keeps no store of its own; the plug-in facets and badges of the Media Library apply here too.
  */
@@ -69,20 +69,22 @@ export type FinalsKind = PieceKind;
 export interface FinalsTile {
   piece: Piece;
   kind: FinalsKind;
+  wide: boolean;
   /** the winner's card; absent when its version is not in the list (an old version, or a source with no card) */
   card?: AssetCard;
   cover?: string;
   posted: boolean;
 }
 
-export const KIND_LABEL: Record<FinalsKind, string> = { reel: "Reel", carousel: "Carousel", ad: "Ad", other: "Other" };
+export const KIND_LABEL: Record<FinalsKind, string> = { reel: "Reel", youtube: "YouTube", carousel: "Carousel", ad: "Ad", other: "Other" };
 /** The Type menu's choices: Automatic (from the files) or one set by hand. */
 export const TYPE_CHOICES: { value: string; label: string }[] = [{ value: "auto", label: "Automatic" }, ...PIECE_KINDS.map((k) => ({ value: k, label: KIND_LABEL[k] }))];
 export const typeOf = (value: string): PieceKind | null => PIECE_KINDS.find((k) => k === value) ?? null;
-const KIND_ICON = { reel: Clapperboard, carousel: GalleryHorizontalEnd, ad: Megaphone, other: Layers } as const;
+const KIND_ICON = { reel: Clapperboard, youtube: SquarePlay, carousel: GalleryHorizontalEnd, ad: Megaphone, other: Layers } as const;
 /** One color per kind, the same as the Media Library's Finals list. */
 export const KIND_BADGE: Record<FinalsKind, string> = {
   reel: "bg-red-600/90 text-white",
+  youtube: "bg-indigo-600/90 text-white",
   carousel: "bg-sky-600/90 text-white",
   ad: "bg-emerald-600/90 text-white",
   other: "bg-zinc-600/90 text-white",
@@ -106,9 +108,15 @@ export const FROM_LIST = { fromList: true };
 const clock = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/** The card dimensions already account for rotation. A chosen type only supplies a fallback until the probe arrives. */
+export function wideVideo(card: AssetCard | undefined, kind?: PieceKind | null): boolean {
+  if (kind === "carousel" || (card && card.kind !== "video")) return false;
+  return card?.width && card.height ? card.width > card.height : kind === "youtube";
+}
+
 /**
  * The tiles for the pieces. A piece's kind: one its Workshop project or the user marked, else two or more images is a
- * carousel, a video winner is a reel, and anything else is other. With `faceted` (a plug-in facet is picked) a piece is
+ * carousel, a landscape video is YouTube, other videos are reels, and anything else is other. With `faceted` (a plug-in facet is picked) a piece is
  * kept only when one of its versions is among `cards`, the facet's result.
  */
 export function finalsTiles(pieces: Piece[], cards: AssetCard[], faceted: boolean): FinalsTile[] {
@@ -120,11 +128,13 @@ export function finalsTiles(pieces: Piece[], cards: AssetCard[], faceted: boolea
     const win = piece.items.find((i) => i.winner) ?? piece.items[0];
     const card = win?.versionId ? byVersion.get(win.versionId) : undefined;
     // a type set by hand (or by its Workshop project) wins; else told by the files
-    const kind: FinalsKind =
-      piece.kind ?? (piece.items.length > 1 && inCards.every((c) => c?.kind === "image") ? "carousel" : card?.kind === "video" ? "reel" : "other");
+    const wide = wideVideo(card, piece.kind);
+    const automatic = card?.kind === "video" ? (wide ? "youtube" : "reel")
+      : piece.items.length > 1 && inCards.every((c) => c?.kind === "image") ? "carousel" : "other";
     out.push({
       piece,
-      kind,
+      kind: piece.kind ?? automatic,
+      wide,
       card,
       cover: piece.coverUrl ?? card?.thumbUrl ?? (win?.versionId ? `/api/library/media/${win.versionId}/thumb` : undefined),
       posted: piece.items.some((i) => i.postings.length > 0),
@@ -195,7 +205,7 @@ export function FinalsView({
   }, [here, kind, find, byName, sort, open, filtering, folderIds]);
 
   const counts = useMemo(() => {
-    const map: Record<FinalsKind, number> = { reel: 0, carousel: 0, ad: 0, other: 0 };
+    const map: Record<FinalsKind, number> = { reel: 0, youtube: 0, carousel: 0, ad: 0, other: 0 };
     for (const t of here) map[t.kind]++;
     return map;
   }, [here]);
@@ -220,7 +230,7 @@ export function FinalsView({
 
   if (!hasFinals) return <p className="py-16 text-center text-sm text-zinc-500">No pieces</p>;
 
-  const kinds: (FinalsKind | null)[] = [null, "reel", "carousel", "ad", "other"];
+  const kinds: (FinalsKind | null)[] = [null, ...PIECE_KINDS];
   const onMenu = actions ? openMenu : undefined;
   const folderCards = open || filtering ? [] : folders;
   const move = actions && "onMove" in actions ? actions : undefined;
@@ -246,7 +256,7 @@ export function FinalsView({
 
   return (
     <>
-      <div role="group" aria-label="Kind" className="flex gap-1.5 overflow-x-auto sm:grid sm:max-w-2xl sm:grid-cols-5 sm:gap-3 sm:overflow-visible">
+      <div role="group" aria-label="Kind" className="flex gap-1.5 overflow-x-auto sm:gap-3 lg:grid lg:max-w-3xl lg:grid-cols-6 lg:overflow-visible">
         {kinds.map((k) => {
           const Icon = k ? KIND_ICON[k] : LayoutGrid;
           const n = k ? counts[k] : all.length;
@@ -262,7 +272,7 @@ export function FinalsView({
               )}
             >
               <span className="flex items-center gap-1.5 text-xs font-medium sm:text-sm">
-                <Icon className="h-4 w-4 shrink-0" /> <span className="truncate">{k ? `${KIND_LABEL[k]}s` : "All"}</span>
+                <Icon className="h-4 w-4 shrink-0" /> <span className="truncate">{k === "youtube" ? KIND_LABEL[k] : k ? `${KIND_LABEL[k]}s` : "All"}</span>
               </span>
               <span className="text-xs font-semibold tabular-nums sm:text-2xl">{n}</span>
             </button>
@@ -306,7 +316,9 @@ export function FinalsView({
           ))}
         </div>
       ) : (
-        <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 sm:gap-3 lg:grid-cols-5">
+        <div className={cn("grid gap-2 sm:gap-3", folderCards.length === 0 && shown.every((t) => t.wide)
+          ? "grid-cols-2 sm:grid-cols-4"
+          : "grid-cols-3 sm:grid-cols-4 lg:grid-cols-5")}>
           {folderCards.map((f) => (
             <FolderCard key={f.id} {...folderProps(f)} aspect="portrait" />
           ))}
@@ -539,7 +551,7 @@ const PieceRow = memo(function PieceRow({
         dragged && "opacity-40",
       )}
     >
-      <span className="relative block h-12 w-10 shrink-0 overflow-hidden rounded bg-black">
+      <span className={cn("relative block h-12 shrink-0 overflow-hidden rounded bg-black", tile.wide ? "aspect-video" : "w-10")}>
         <ImageOff className="absolute inset-0 m-auto h-4 w-4 text-zinc-800" />
         {cover && (
           <img
@@ -550,7 +562,7 @@ const PieceRow = memo(function PieceRow({
             decoding="async"
             onError={(e) => (e.currentTarget.style.visibility = "hidden")}
             onLoad={(e) => (e.currentTarget.style.visibility = "")}
-            className="relative h-full w-full object-cover"
+            className={cn("relative h-full w-full", tile.wide ? "object-contain" : "object-cover")}
           />
         )}
       </span>
@@ -599,12 +611,13 @@ const PieceCard = memo(function PieceCard({
       }
       drag={drag}
       className={cn(
+        tile.wide && "col-span-2",
         "block overflow-hidden rounded-xl border bg-zinc-500/5 transition-colors [content-visibility:auto] [contain-intrinsic-size:auto_260px] hover:border-zinc-400/60",
         over ? "border-violet-500 ring-2 ring-violet-500/40" : "border-zinc-500/25",
         dragged && "opacity-40",
       )}
     >
-      <div className="relative aspect-[4/5] overflow-hidden bg-black">
+      <div className={cn("relative overflow-hidden bg-black", tile.wide ? "aspect-video" : "aspect-[4/5]")}>
         <ImageOff className="absolute inset-0 m-auto h-8 w-8 text-zinc-800" />
         {cover && (
           <img
@@ -615,7 +628,7 @@ const PieceCard = memo(function PieceCard({
             decoding="async"
             onError={(e) => (e.currentTarget.style.visibility = "hidden")}
             onLoad={(e) => (e.currentTarget.style.visibility = "")}
-            className="relative h-full w-full object-cover"
+            className={cn("relative h-full w-full", tile.wide ? "object-contain" : "object-cover")}
           />
         )}
         <div className="absolute left-1.5 top-1.5 flex flex-wrap gap-1 sm:left-2 sm:top-2">

@@ -228,10 +228,10 @@ struct FlexBool: Codable, Hashable {
 
 extension FinalsData.Piece {
     enum Kind: String, CaseIterable, Identifiable {
-        case reel, carousel, story
+        case reel, youtube, carousel, story
         var id: String { rawValue }
-        var label: String { rawValue.capitalized }
-        var plural: String { rawValue == "story" ? "Stories" : rawValue.capitalized + "s" }
+        var label: String { self == .youtube ? "YouTube" : rawValue.capitalized }
+        var plural: String { self == .youtube ? label : self == .story ? "Stories" : label + "s" }
     }
 
     var type: Kind? { kind.flatMap(Kind.init(rawValue:)) }
