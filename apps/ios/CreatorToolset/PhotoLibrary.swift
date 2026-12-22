@@ -329,6 +329,8 @@ final class LibraryIndex: ObservableObject {
     private var queued: Set<String> = []
     private var done = 0
     private let url: URL
+    private var pendingSave: Task<Void, Never>?
+    static let disk = DispatchQueue(label: "library-index.json", qos: .utility)
 
     init(url: URL = AppFiles.root.appendingPathComponent("library-index.json")) {
         self.url = url
@@ -431,9 +433,25 @@ final class LibraryIndex: ObservableObject {
         }
     }
 
+    /// Combine a burst of completed uploads into one snapshot. Background transfers can finish after
+    /// the app has already left the foreground, so dispatch those writes immediately.
     private func save() {
-        guard let data = try? JSONEncoder().encode(marks) else { return }
-        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        guard pendingSave == nil else { return }
+        pendingSave = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            if !Task.isCancelled { self?.flush() }
+        }
+        if UIApplication.shared.applicationState == .background { flush() }
+    }
+
+    func flush() {
+        guard let pendingSave else { return }
+        pendingSave.cancel()
+        self.pendingSave = nil
+        Self.disk.async { [marks, url] in
+            guard let data = try? JSONEncoder().encode(marks) else { return }
+            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
     }
 }
 

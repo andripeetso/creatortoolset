@@ -157,6 +157,22 @@ final class LibraryHereUploadTests: XCTestCase {
         try assertAllInA(ids, engine)
     }
 
+    func testBlurSwitchOnlyAppliesToTheDisplayedWorkspace() async throws {
+        let engine = engine()
+        let first = try queue(engine, in: "ws-a")
+        let second = try queue(engine, in: "ws-b")
+        engine.uploadAll(blur: false, server: server.id)
+        await engine.reconcile()
+        try await wait("both batches landed") { (first + second).allSatisfy { engine.store.item($0)?.state == .done } }
+        let starts = LibraryServer.asked.filter { $0.path == "/api/library/here/uploads" }
+        let a = starts.filter { $0.workspace == "ws-a" }
+        let b = starts.filter { $0.workspace == "ws-b" }
+        XCTAssertEqual(a.count, 3)
+        XCTAssertEqual(b.count, 3)
+        XCTAssertTrue(a.allSatisfy { $0.body["blur"] == nil })
+        XCTAssertTrue(b.allSatisfy { $0.body["blur"] as? Bool == false })
+    }
+
     /// Blur faces turned off on the Upload tab sends `blur: false` with each start of that server's clips, not with a
     /// clip queued on another server (its switch was never on screen); left on, the field is not sent.
     func testBlurOffIsSentOnlyWhenTurnedOff() async throws {
@@ -363,6 +379,32 @@ final class LibraryListingTests: XCTestCase {
         XCTAssertEqual(LibraryListing.trail(all, to: "f3").map(\.name), ["b-roll", "Beach"])
         XCTAssertEqual(LibraryServer.asked.map(\.path), ["/api/library", "/api/library/lib_a/collections"])
         XCTAssertEqual(LibraryServer.asked.map(\.workspace), ["ws-a", "ws-a"], "in the screen's own workspace")
+    }
+
+    @MainActor
+    func testMediaUsesTheVerifiedConnectionWithoutChangingWorkspace() throws {
+        let home = URL(string: "http://127.0.0.1:43127/")!
+        let route = Route.paired(home)
+        var entry = ServerEntry(serverId: "test-library", label: "Studio", routes: [route], username: "tiny", home: home)
+        var initial = API.connected(entry)
+        initial.workspace = "ws-a"
+        XCTAssertTrue(initial.unrouted)
+        entry.activeRouteId = route.id
+        var verified = API.connected(entry)
+        verified.workspace = "ws-a"
+        let api = try XCTUnwrap(LibraryBrowse.client(for: initial, current: verified))
+        XCTAssertFalse(api.unrouted)
+        XCTAssertEqual(api.url("/api/library").host, home.host)
+        XCTAssertEqual(api.request("/api/library").value(forHTTPHeaderField: WorkspacePick.header), "ws-a")
+        var other = verified
+        other.workspace = "ws-b"
+        XCTAssertNil(LibraryBrowse.client(for: initial, current: other))
+        other = verified
+        other.key = "another"
+        XCTAssertNil(LibraryBrowse.client(for: initial, current: other))
+        other = verified
+        other.username = "other"
+        XCTAssertNil(LibraryBrowse.client(for: initial, current: other))
     }
 
     func testClipsAndSearchAskTheServer() async throws {

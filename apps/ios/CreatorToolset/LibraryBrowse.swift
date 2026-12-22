@@ -2,18 +2,34 @@ import AVKit
 import Photos
 import SwiftUI
 
-/// The Media Library side of the Upload tab. On a server whose library is a plug-in's catalog: its finished footage,
-/// searched like the website, each clip playable and savable to Photos. Elsewhere: the server's own library.
+/// The workspace's Media Library, either the server's or a plug-in's.
 struct LibraryBrowse: View {
     @ObservedObject private var plugins = ServerPlugins.shared
     @ObservedObject private var access = ToolsetAccess.shared
 
+    @State private var route = Connections.shared.current?.activeRoute
+
     var body: some View {
-        if Self.catalog(plugins, access) {
-            CatalogBrowse()
-        } else {
-            ServerLibraryGrid()
+        Group {
+            if Self.catalog(plugins, access) {
+                CatalogBrowse(route: route)
+            } else {
+                ServerLibraryGrid(route: route)
+            }
         }
+        .onReceive(Connections.shared.$saved.map { $0.current?.activeRoute }.removeDuplicates()) {
+            if route != $0 { route = $0 }
+        }
+    }
+
+    /// A verified route or a new sign-in can arrive after this screen opens. Keep its destination fixed.
+    static func client(for previous: API?, current: API?) -> API? {
+        guard let current else { return nil }
+        if let previous {
+            guard previous.key == current.key, previous.username == current.username,
+                  previous.workspace == current.workspace else { return nil }
+        }
+        return current
     }
 
     /// The catalog's footage sits behind the account's kids-footage switch on the server.
@@ -169,6 +185,7 @@ final class BrowseCache {
 /// The catalog's finished footage, searched like the website (keywords and meaning), newest first when the field is
 /// empty.
 struct CatalogBrowse: View {
+    let route: Route?
     @EnvironmentObject private var servers: Servers
     @State private var query = ""
     @State private var submitted = ""
@@ -227,6 +244,7 @@ struct CatalogBrowse: View {
         .onSubmit(of: .search) { load() }
         .scrollDismissesKeyboard(.immediately)
         .onChange(of: query) { _, new in if new.isEmpty && !submitted.isEmpty { load() } }
+        .onChange(of: route) { _, _ in load() }
         .onChange(of: mediaChoice) { _, _ in load() }
         .refreshable {
             load(force: true)
@@ -289,8 +307,8 @@ struct CatalogBrowse: View {
     }
 
     private func fetch(_ words: String, media: CatalogMedia, force: Bool) async {
-        if api == nil { api = servers.api }
-        guard let api else { return }
+        guard let api = LibraryBrowse.client(for: api, current: servers.api) else { return }
+        self.api = api
         let cache = BrowseCache.shared
         // the newest-first list is one list for all three chips, filtered here
         let key = words.isEmpty ? BrowseCache.latestKey : BrowseCache.searchKey(words, media)
@@ -306,6 +324,7 @@ struct CatalogBrowse: View {
         }
         defer { if !Task.isCancelled { loading = false } }
         do {
+            guard !api.unrouted else { throw APIError.offline }
             let answer = try await CatalogAPI(api: api).clips(search: words, media: words.isEmpty ? .all : media, etag: cached?.etag)
             guard !Task.isCancelled else { return }
             if let answer {
@@ -594,6 +613,7 @@ enum LibraryListing {
 /// The server's own Media Library: its folders (open one, back up the trail) and its clips, newest first, 60 at a
 /// time; the search box asks the server's search, as the website's page does.
 struct ServerLibraryGrid: View {
+    let route: Route?
     @EnvironmentObject private var servers: Servers
     @State private var library: (id: String, name: String)?
     /// nil until read (an empty list is a library with no folders)
@@ -604,6 +624,10 @@ struct ServerLibraryGrid: View {
     private struct Search: Equatable {
         let words: String
         let folder: String?
+    }
+    private struct Request: Equatable {
+        let search: Search
+        let route: Route?
     }
     @State private var loaded: Search?
     @State private var request = 0
@@ -677,7 +701,7 @@ struct ServerLibraryGrid: View {
         }
         .searchable(text: $query, prompt: "Search clips and transcripts")
         .scrollDismissesKeyboard(.interactively)
-        .task(id: search) { await load() }
+        .task(id: Request(search: search, route: route)) { await load() }
         .refreshable { await load(refresh: true) }
         .sheet(item: $open) { AssetView(asset: $0, api: api) }
     }
@@ -711,13 +735,14 @@ struct ServerLibraryGrid: View {
                 guard wanted() else { return }
             }
         }
-        if api == nil { api = servers.api }
-        guard let api else { return }
+        guard let api = LibraryBrowse.client(for: api, current: servers.api) else { return }
+        self.api = api
         defer { if wanted() { loaded = target } }
         #if DEBUG
         if PhoneDemo.on { return assets = PhoneDemo.assets(target.words) }
         #endif
         do {
+            guard !api.unrouted else { throw APIError.offline }
             if library == nil {
                 let answer = try await LibraryListing.library(api)
                 guard wanted() else { return }

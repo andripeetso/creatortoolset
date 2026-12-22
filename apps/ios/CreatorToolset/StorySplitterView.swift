@@ -108,9 +108,12 @@ struct StorySplitterView: View {
                 Button { model.autoSplit() } label: { Label("Auto split", systemImage: "wand.and.stars") }
             }
             .buttonStyle(.borderless)
+            .disabled(model.saving != nil)
             HStack(spacing: 12) {
                 Text("About \(Int(model.target)) s").monospacedDigit().frame(width: 84, alignment: .leading)
-                Slider(value: $model.target, in: 8...45, step: 1).accessibilityLabel("Story length")
+                Slider(value: Binding(get: { model.target }, set: model.setTarget), in: 8...45, step: 1)
+                    .accessibilityLabel("Story length")
+                    .disabled(model.saving != nil)
             }
         } footer: {
             Text("\(plural(analysis.shots, "cut")) in the edit · \(plural(analysis.pauses, "pause")) · "
@@ -124,7 +127,7 @@ struct StorySplitterView: View {
                 Button { model.play(story) } label: { StoryRow(story: story) }
                     .listRowBackground(model.isCurrent(story) ? Color(.systemGray5) : nil)
                     .swipeActions {
-                        if story.cut != nil {
+                        if story.cut != nil, model.saving == nil {
                             Button("Join with next") { model.removeCut(after: story) }.tint(.orange)
                         }
                     }
@@ -136,7 +139,7 @@ struct StorySplitterView: View {
     }
 
     private var saveBar: some View {
-        let n = model.cuts.count + 1
+        let n = model.saving?.total ?? (model.cuts.count + 1)
         return VStack(spacing: 8) {
             if let saving = model.saving {
                 ProgressView(value: min(1, (Double(saving.story) + saving.p) / Double(max(1, n)))) {
@@ -331,11 +334,9 @@ final class StorySplitterModel: ObservableObject {
             movePlayhead(to: playhead.seconds)
         }
     }
-    @Published var target = 20.0 {
-        didSet { if target != oldValue { autoSplit() } }
-    }
+    @Published private(set) var target = 20.0
     let playhead = StoryPlayhead()
-    @Published private(set) var saving: (story: Int, p: Double)?
+    @Published private(set) var saving: (story: Int, p: Double, total: Int)?
     @Published private(set) var done: String?
     @Published private(set) var error: String?
 
@@ -368,6 +369,7 @@ final class StorySplitterModel: ObservableObject {
 
     /// A new video: `load` fetches it (from Photos: a copy on disk).
     func open(_ load: @escaping () async throws -> PickedVideo?) {
+        guard saving == nil else { return }
         run += 1
         let run = self.run
         setPlayer(nil)
@@ -406,9 +408,15 @@ final class StorySplitterModel: ObservableObject {
         }
     }
 
+    func setTarget(_ seconds: Double) {
+        guard saving == nil, seconds != target else { return }
+        target = seconds
+        autoSplit()
+    }
+
     /// Places the cuts again, keeping the ones added by hand.
     func autoSplit() {
-        guard let analysis else { return }
+        guard saving == nil, let analysis else { return }
         cuts = plan(analysis, pinned: cuts.filter(\.mine).map(\.t))
     }
 
@@ -418,14 +426,14 @@ final class StorySplitterModel: ObservableObject {
 
     /// A cut about here: the best moment within 2.5 s of the playhead.
     func cutHere() {
-        guard let analysis, let player else { return }
+        guard saving == nil, let analysis, let player else { return }
         let at = StorySplit.snapCut(analysis, player.currentTime().seconds)
         guard at > 0.3, at < analysis.duration - 0.3, !cuts.contains(where: { abs($0.t - at) < 0.5 }) else { return }
         cuts = (cuts + [Cut(t: at, mine: true)]).sorted { $0.t < $1.t }
     }
 
     func removeCut(after story: Story) {
-        guard story.index < cuts.count else { return }
+        guard saving == nil, story.index < cuts.count else { return }
         cuts.remove(at: story.index)
     }
 
@@ -475,35 +483,35 @@ final class StorySplitterModel: ObservableObject {
 
     /// Each story as its own MP4 (re-encoded, so every cut is frame exact),
     /// then all of them into Photos.
-    func save() async {
+    func save(addToPhotos: @MainActor ([URL]) async throws -> Void = SaveToPhotos.add) async {
         guard let source, let analysis, saving == nil else { return }
         player?.pause()
         error = nil
         let bounds = [0] + cuts.map(\.t) + [analysis.duration]
         let folder = Self.folder.appendingPathComponent("out-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        saving = (0, 0)
+        let total = bounds.count - 1
+        saving = (0, 0, total)
+        defer { saving = nil }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let asset = AVURLAsset(url: source.url)
             let base = baseName(source.name)
             var files: [URL] = []
-            for i in 0..<(bounds.count - 1) {
+            for i in 0..<total {
                 let file = folder.appendingPathComponent(String(format: "%@-%02d.mp4", base, i + 1))
                 try await export(asset, from: bounds[i], to: bounds[i + 1], into: file) { [weak self] p in
-                    self?.saving = (i, p)
+                    guard self?.saving?.story == i else { return }
+                    self?.saving = (i, p, total)
                 }
                 files.append(file)
-                saving = (i + 1, 0)
+                saving = (i + 1, 0, total)
             }
-            try await SaveToPhotos.add(files)
-            if bounds == [0] + cuts.map(\.t) + [analysis.duration] {
-                done = "Saved \(plural(files.count, "story", "stories")) to Photos"
-            }
+            try await addToPhotos(files)
+            done = "Saved \(plural(files.count, "story", "stories")) to Photos"
         } catch {
             self.error = error.localizedDescription
         }
-        saving = nil
     }
 
     private func export(_ asset: AVAsset, from: Double, to: Double, into file: URL,

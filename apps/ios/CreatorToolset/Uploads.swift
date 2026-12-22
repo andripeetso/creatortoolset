@@ -250,11 +250,11 @@ final class UploadStore: ObservableObject {
     }
 
     /// Publish, reindex and save once for the whole selection, including any failed clips.
-    func prepareUploads(blur: Bool?, server: String?) -> Bool {
+    func prepareUploads(blur: Bool?, server: String?, workspace: String?) -> Bool {
         var batch = items
         var changed = false
         for i in batch.indices where batch[i].edit == nil && (batch[i].state == .picked || batch[i].state == .failed) {
-            let applyBlur = batch[i].state == .picked && batch[i].server == server
+            let applyBlur = batch[i].state == .picked && batch[i].server == server && batch[i].workspace == workspace
             if Self.move(&batch[i], to: .preparing, { item in
                 if applyBlur { item.blur = blur }
                 Self.resetRetry(&item)

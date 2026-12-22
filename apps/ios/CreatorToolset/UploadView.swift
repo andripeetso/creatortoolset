@@ -53,13 +53,13 @@ enum UploadSums {
         return picked.count >= open.count && open.allSatisfy(picked.contains) ? .clear : .pick(open)
     }
 
-    /// What one press of Upload sends: the picked clips that can still be picked (`fresh`), and with them every upload
-    /// added earlier and never sent and every one that failed (a press tries those again). `count` is the number on
-    /// the button. `uploads` are the Upload tab's own (no New edit clips).
-    static func toSend(picked: Set<String>, uploads: [UploadItem],
-                       badge: (String) -> StatusBadge.Kind) -> (fresh: [String], count: Int) {
-        let fresh = picked.filter { badge($0) == .none }.sorted()
-        return (fresh, fresh.count + uploads.filter { $0.state == .picked || $0.state == .failed }.count)
+    /// Waiting or failed uploads are counted once per queue change. Only collect and sort picks on Upload.
+    static func pending(_ uploads: [UploadItem]) -> Int {
+        uploads.reduce(0) { $0 + ($1.state == .picked || $1.state == .failed ? 1 : 0) }
+    }
+
+    static func fresh(_ picked: Set<String>, badge: @escaping (String) -> StatusBadge.Kind) -> LazyFilterSequence<Set<String>> {
+        picked.lazy.filter { badge($0) == .none }
     }
 
     /// "Uploading 5 · 2 left" and how far along, while clips are on their way; nil otherwise. `since` is when these
@@ -178,20 +178,33 @@ final class RollMemo {
     private var key = ""
     private var clips: [PhoneClip] = []
     private var filter: PhoneFilter?
+    struct Album {
+        let id: String
+        let revision: Int
+        let ids: Set<String>
+    }
     private var album: Set<String> = []
     private var shown: [PhoneClip] = []
     private var available: [String] = []
     private(set) var notUploaded = 0
 
     /// Picking a clip changes the button, never which clips the filter lists.
-    func listing(filter: PhoneFilter, album: Set<String>, picked: Set<String>) -> (clips: [PhoneClip], action: UploadSums.SelectAll?) {
+    func listing(filter: PhoneFilter, album loaded: Album?, revision: Int, picked: Set<String>)
+        -> (clips: [PhoneClip], action: UploadSums.SelectAll?, loading: Bool) {
+        let album: Set<String>
+        if case .album(let id) = filter {
+            guard let loaded, loaded.id == id, loaded.revision == revision else { return ([], nil, true) }
+            album = loaded.ids
+        } else {
+            album = []
+        }
         if filter != self.filter || album != self.album {
             self.filter = filter
             self.album = album
             shown = UploadSums.listed(clips, filter: filter, album: album)
             available = shown.compactMap { $0.canPick ? $0.id : nil }
         }
-        return (shown, UploadSums.selectAll(available: available, picked: picked))
+        return (shown, UploadSums.selectAll(available: available, picked: picked), false)
     }
 
     /// What each upload was doing at the last look (`UploadSums.states`).
@@ -227,11 +240,12 @@ struct UploadView: View {
     @State private var memo = RollMemo()
     @State private var filter: PhoneFilter = debugArg("UploadFilter") == "all" ? .all : .notUploaded
     @State private var picked: Set<String> = []
-    @State private var album: Set<String> = []
+    @State private var album: RollMemo.Album?
     /// When the clips now on their way began, so the strip can say "5 · 2 left".
     @State private var runStart: Date?
     @State private var showingActivity = debugArg("UploadShow") == "activity"
     @State private var importing = false
+    @State private var selection: [URL] = []
     @State private var copying: String?
     @State private var pending = 0
     @State private var files: [UploadItem] = []
@@ -256,10 +270,27 @@ struct UploadView: View {
                       allowsMultipleSelection: true) { result in
             switch result {
             case .success(let urls):
-                Task { await keep(urls) }
+                selection = urls
             case .failure(let error):
                 if (error as? CocoaError)?.code != .userCancelled { problem = error.localizedDescription }
             }
+        }
+        .task(id: selection) {
+            guard !selection.isEmpty, let server = servers.current else { return }
+            let urls = selection
+            problem = nil
+            let issue = await engine.importFiles(urls, server: server) { number in
+                copying = "Copying \(number) of \(urls.count)"
+            }
+            guard !Task.isCancelled else { return }
+            problem = issue
+            copying = nil
+            selection = []
+        }
+        .onDisappear {
+            // Returning to a tab must not restart a cancelled import.
+            selection = []
+            copying = nil
         }
         .onReceive(library.$assets) { _ in stale += 1 }
         .onReceive(library.$cameraMarks) { _ in stale += 1 }
@@ -271,11 +302,11 @@ struct UploadView: View {
 
     /// The store changed its uploads. Bytes going up, a note or a retry count change nothing here.
     private func uploadsChanged(_ items: [UploadItem]) {
-        let list = uploads(items).list
+        let list = uploads(items)
         let states = UploadSums.states(list)
         if states != memo.states {
             memo.states = states
-            pending = list.filter { $0.state == .picked || $0.state == .failed }.count
+            pending = UploadSums.pending(list)
             files = list.filter { $0.state == .picked && $0.assetId == nil }
             stale += 1
         }
@@ -288,8 +319,8 @@ struct UploadView: View {
     @ViewBuilder private var roll: some View {
         let _ = UploadTrace.drew()
         let clips = self.clips
-        let (shown, action) = memo.listing(filter: filter, album: album, picked: picked)
-        let send = picked.isEmpty ? pending : toSend().count
+        let (shown, action, loading) = memo.listing(filter: filter, album: album, revision: library.revision, picked: picked)
+        let send = picked.isEmpty ? pending : pending + fresh.count
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
                 chips(notUploaded: memo.notUploaded)
@@ -298,7 +329,7 @@ struct UploadView: View {
             }
             .padding(.horizontal)
             .padding(.bottom, 6)
-            if library.reading {
+            if library.reading || loading {
                 ProgressView("Loading Photos…").padding(.top, 40)
             } else if shown.isEmpty {
                 ToolIntro(symbol: "photo.on.rectangle", title: emptyLine(clips))
@@ -322,10 +353,11 @@ struct UploadView: View {
             }
         }
         .task(id: "\(filter) \(library.revision)") {
-            guard case .album(let id) = filter else { return album = [] }
+            guard case .album(let id) = filter else { return album = nil }
+            let revision = library.revision
             let ids = await Self.albumAssets(id)
-            guard !Task.isCancelled, filter == .album(id) else { return }
-            if let ids { album = ids } else { filter = .notUploaded }
+            guard !Task.isCancelled, filter == .album(id), revision == library.revision else { return }
+            if let ids { album = RollMemo.Album(id: id, revision: revision, ids: ids) } else { filter = .notUploaded }
         }
         .task { await debugRun() }
     }
@@ -340,17 +372,18 @@ struct UploadView: View {
         if presses != nil { UploadTrace.start(engine.store) }
         try? await Task.sleep(for: .seconds(3))
         for count in counts {
-            let now = UploadSums.listed(self.clips, filter: filter, album: album)
+            _ = self.clips
+            let now = memo.listing(filter: filter, album: album, revision: library.revision, picked: picked).clips
             for clip in now.filter(\.canPick).prefix(count) { tap(clip) }
             guard presses != nil else { return }
-            UploadTrace.line("picked=\(picked.count) button=\(toSend().count) press", uploads().list)
+            UploadTrace.line("picked=\(picked.count) button=\(pending + fresh.count) press", uploads())
             upload()
             try? await Task.sleep(for: .seconds(2))
         }
         while !Task.isCancelled {
-            let items = uploads().list
+            let items = uploads()
             let strip = UploadSums.sending(items, since: runStart) { engine.store.sentBytes($0) }
-            UploadTrace.line("button=\(toSend().count) strip=\"\(strip?.text ?? "")\" "
+            UploadTrace.line("button=\(pending + fresh.count) strip=\"\(strip?.text ?? "")\" "
                              + String(format: "progress=%.2f", strip?.progress ?? 0)
                              + " failed=\"\(UploadSums.failed(items) ?? "")\"", items)
             try? await Task.sleep(for: .milliseconds(500))
@@ -358,12 +391,13 @@ struct UploadView: View {
         #endif
     }
 
-    /// The tab's uploads, as a list and by clip.
-    private func uploads(_ items: [UploadItem]? = nil) -> (list: [UploadItem], byAsset: [String: UploadItem]) {
-        if let fakes = UploadFakes.items(over: library.assets, server: servers.currentId) {
-            return (fakes, UploadStore.byAsset(fakes))
-        }
-        return (UploadSums.tab(items ?? engine.store.items, server: servers.currentId), engine.store.byAsset)
+    private func uploads(_ items: [UploadItem]? = nil) -> [UploadItem] {
+        UploadFakes.items(over: library.assets, server: servers.currentId)
+            ?? UploadSums.tab(items ?? engine.store.items, server: servers.currentId)
+    }
+
+    private var byAsset: [String: UploadItem] {
+        UploadFakes.items(over: library.assets, server: servers.currentId).map(UploadStore.byAsset) ?? engine.store.byAsset
     }
 
     /// A clip this phone sent shows its upload's state; any other shows the check when the library has it already
@@ -379,7 +413,7 @@ struct UploadView: View {
         memo.clips("\(stale) \(cameraOnly) \(servers.currentId ?? "")") {
             let began = CFAbsoluteTimeGetCurrent()
             defer { UploadTrace.walked(library.assets.count, since: began) }
-            let byAsset = uploads().byAsset
+            let byAsset = self.byAsset
             return library.assets.compactMap { asset in
                 guard !cameraOnly || library.isFromCamera(asset) else { return nil }
                 let id = asset.localIdentifier
@@ -446,7 +480,7 @@ struct UploadView: View {
             }
             Toggle(library.kind == .photos ? "Only camera photos" : "Hide screen recordings", isOn: $cameraOnly)
             Divider()
-            Button("From Files", systemImage: "folder") { importing = true }.disabled(copying != nil)
+            Button("From Files", systemImage: "folder") { importing = true }.disabled(!selection.isEmpty)
             Button("Activity", systemImage: "list.bullet") { showingActivity = true }
         } label: {
             Image(systemName: "line.3.horizontal.decrease")
@@ -467,7 +501,7 @@ struct UploadView: View {
                     }
                     if count > 0 {
                         WideButton(title: "Upload \(count)", systemImage: "arrow.up") { upload() }
-                            .disabled(copying != nil)
+                            .disabled(!selection.isEmpty)
                     } else {
                         Spacer(minLength: 0)
                     }
@@ -499,15 +533,14 @@ struct UploadView: View {
         }
     }
 
-    private func toSend() -> (fresh: [String], count: Int) {
-        let uploads = uploads()
-        return UploadSums.toSend(picked: library.canRead ? picked : [], uploads: uploads.list) { badge($0, uploads.byAsset) }
+    private var fresh: LazyFilterSequence<Set<String>> {
+        UploadSums.fresh(library.canRead ? picked : []) { [byAsset] in badge($0, byAsset) }
     }
 
     /// One press: the picked clips join the uploads and everything waiting starts, the clips that failed with it.
     private func upload() {
-        guard copying == nil, let server = servers.currentId else { return }
-        let fresh = toSend().fresh
+        guard selection.isEmpty, let server = servers.currentId else { return }
+        let fresh = self.fresh.sorted()
         if !fresh.isEmpty {
             var chosen: [PHAsset] = []
             PHAsset.fetchAssets(withLocalIdentifiers: fresh, options: nil).enumerateObjects { asset, _, _ in chosen.append(asset) }
@@ -542,38 +575,15 @@ struct UploadView: View {
         if let problem { Problem(text: problem) }
     }
 
-    /// Copy one file at a time without tying up scrolling or requiring Photos access.
-    private func keep(_ urls: [URL]) async {
-        guard copying == nil, let server = servers.current else { return }
-        let workspace = engine.workspace(on: server.id)
-        problem = nil
-        defer { copying = nil }
-        for (offset, url) in urls.enumerated() {
-            copying = "Copying \(offset + 1) of \(urls.count)"
-            let id = UUID()
-            do {
-                let size = try await Task.detached(priority: .userInitiated) {
-                    try AppFiles.copySelection(url, id: id)
-                }.value
-                guard !Task.isCancelled, servers.currentId == server.id, engine.workspace(on: server.id) == workspace else {
-                    try? FileManager.default.removeItem(at: AppFiles.upload(id))
-                    problem = "The upload destination changed. Choose the file again."
-                    return
-                }
-                engine.add(id: id, filename: url.lastPathComponent, size: size, server: server)
-            } catch {
-                problem = "Couldn’t copy \(url.lastPathComponent). \(error.localizedDescription)"
-            }
-        }
-    }
-
     /// Which clips the picked album holds. An album deleted in Photos goes back to Not uploaded.
     nonisolated private static func albumAssets(_ id: String) async -> Set<String>? {
         guard let collection = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject else {
             return nil
         }
         var ids = Set<String>()
-        PHAsset.fetchAssets(in: collection, options: nil).enumerateObjects { asset, _, _ in ids.insert(asset.localIdentifier) }
+        PHAsset.fetchAssets(in: collection, options: nil).enumerateObjects { asset, _, stop in
+            if Task.isCancelled { stop.pointee = true } else { ids.insert(asset.localIdentifier) }
+        }
         return ids
     }
 
@@ -597,7 +607,7 @@ struct UploadView: View {
                 }
                 Button("Choose from Files", systemImage: "folder") { importing = true }
                     .frame(minHeight: 44)
-                    .disabled(copying != nil)
+                    .disabled(!selection.isEmpty)
                 uploadStatus
             }
             .padding(.horizontal)

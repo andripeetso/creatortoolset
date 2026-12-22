@@ -20,7 +20,7 @@ final class StorySplitTests: XCTestCase {
     }
 
     @MainActor
-    func testOpeningAShortVideoBuildsOnePlayableStory() async throws {
+    private func openShortVideo() async throws -> StorySplitterModel {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "tiny", withExtension: "mp4"))
         let model = StorySplitterModel()
         model.open { PickedVideo(url: url, name: url.lastPathComponent) }
@@ -29,12 +29,40 @@ final class StorySplitTests: XCTestCase {
         }
         XCTAssertNil(model.error)
         XCTAssertNotNil(model.player)
+        return model
+    }
+
+    @MainActor
+    func testOpeningAShortVideoBuildsOnePlayableStory() async throws {
+        let model = try await openShortVideo()
         XCTAssertEqual(model.stories.count, 1)
         let story = try XCTUnwrap(model.stories.first)
         model.seek(story.end / 2)
         XCTAssertTrue(model.isCurrent(story))
         model.seek(story.end)
         XCTAssertFalse(model.isCurrent(story))
+    }
+
+    @MainActor
+    func testSavingFreezesCutsAndReportsTheExportedStories() async throws {
+        let model = try await openShortVideo()
+        let count = model.stories.count
+        await model.save { files in
+            XCTAssertEqual(model.saving?.total, count)
+            XCTAssertEqual(files.count, count)
+            XCTAssertTrue(files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+            model.setTarget(35)
+            model.open { nil }
+            XCTAssertEqual(model.target, 20)
+            XCTAssertEqual(model.stories.count, count)
+            XCTAssertNotNil(model.player)
+        }
+        XCTAssertNil(model.error)
+        XCTAssertNotNil(model.done)
+        XCTAssertNil(model.saving)
+        model.setTarget(35)
+        XCTAssertEqual(model.target, 35)
+        XCTAssertNil(model.done)
     }
 
     @MainActor

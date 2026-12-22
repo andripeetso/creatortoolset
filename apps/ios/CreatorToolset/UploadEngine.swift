@@ -75,6 +75,39 @@ final class UploadEngine: ObservableObject {
         store.add(item)
     }
 
+    /// Keep successful copies together so Upload never starts half a Files selection.
+    func importFiles(_ urls: [URL], server: Server, progress: (Int) -> Void) async -> String? {
+        let destination = workspace(on: server.id)
+        var copies: [UploadItem] = []
+        var problem: String?
+        defer {
+            for copy in copies { try? FileManager.default.removeItem(at: AppFiles.upload(copy.id)) }
+        }
+        for (offset, url) in urls.enumerated() {
+            guard !Task.isCancelled else { return nil }
+            progress(offset + 1)
+            let id = UUID()
+            do {
+                let size = try await Task.detached(priority: .userInitiated) {
+                    try AppFiles.copySelection(url, id: id)
+                }.value
+                var item = UploadItem(id: id, filename: url.lastPathComponent, size: size, server: server.id)
+                item.workspace = destination
+                copies.append(item)
+            } catch {
+                problem = "Couldn’t copy \(url.lastPathComponent). \(error.localizedDescription)"
+            }
+            guard !Task.isCancelled else { return nil }
+            guard let current = Servers.shared.current, current.id == server.id, current.username == server.username,
+                  workspace(on: server.id) == destination else {
+                return "The upload destination changed. Choose the files again."
+            }
+        }
+        store.add(copies)
+        copies.removeAll()
+        return problem
+    }
+
     /// Camera-roll clips, waiting for Upload. A clip already waiting or on its way to that server is not added twice.
     func add(_ assets: [PHAsset], server: String) {
         let workspace = workspace(on: server)
@@ -89,14 +122,14 @@ final class UploadEngine: ObservableObject {
 
     /// The workspace picked on that server now (`WorkspacePick`): stamped on a clip as it is queued.
     func workspace(on server: String) -> String? {
-        Servers.shared.list.first { $0.id == server }.flatMap(API.connected)?.workspace
+        guard let saved = Servers.shared.list.first(where: { $0.id == server }) else { return nil }
+        return WorkspacePick.get(server: server, username: saved.username)
     }
 
     /// Upload everything picked, and everything that failed before (a New edit's clips go with their edit). `blur`
-    /// (false: Blur faces turned off) is stamped on the picked ones of `server`, the one whose switch was on screen;
-    /// one that failed, or is queued on another server, keeps what it has.
+    /// (false: Blur faces turned off) applies only to picks in the workspace whose switch was on screen.
     func uploadAll(blur: Bool? = nil, server: String? = nil) {
-        if store.prepareUploads(blur: blur, server: server) { kick() }
+        if store.prepareUploads(blur: blur, server: server, workspace: server.flatMap(workspace(on:))) { kick() }
     }
 
     /// One clip again from the start of its way: the copy on the phone, then the server's own count.

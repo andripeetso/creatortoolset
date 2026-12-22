@@ -164,7 +164,7 @@ final class WorkshopModel: ObservableObject {
     @Published private(set) var needsSignIn = false
     @Published private(set) var loading = false
     private var checkedAt: Date?
-    private var request = 0
+    private let refresh = SharedRefresh<String>()
     /// The server and account the sessions are of.
     private var key: String?
 
@@ -190,13 +190,15 @@ final class WorkshopModel: ObservableObject {
         if PhoneDemo.on { return sessions = PhoneDemo.sessions }
         #endif
         if !force, let checkedAt, Date().timeIntervalSince(checkedAt) < 60 { return }
-        request += 1
-        let current = request
+        await refresh.run(for: api.cacheKey, replace: force) { await self.readSessions(api) }
+    }
+
+    private func readSessions(_ api: API) async {
         if loading != sessions.isEmpty { loading = sessions.isEmpty }
-        defer { if request == current, loading { loading = false } }
+        defer { if !Task.isCancelled, loading { loading = false } }
         do {
             let fresh: Lossy<WorkshopSession> = try await api.get("/api/workshop/sessions")
-            guard request == current, api.cacheKey == key, !Task.isCancelled else { return }
+            guard !Task.isCancelled, api.cacheKey == key, API.current?.cacheKey == key else { return }
             if sessions != fresh.wrappedValue {
                 sessions = fresh.wrappedValue
                 DiskCache.writeLater("workshop-\(api.cacheKey)", sessions)
@@ -205,7 +207,7 @@ final class WorkshopModel: ObservableObject {
             if error != nil { error = nil }
             if needsSignIn { needsSignIn = false }
         } catch {
-            guard request == current, api.cacheKey == key, !Task.isCancelled else { return }
+            guard !Task.isCancelled, api.cacheKey == key, API.current?.cacheKey == key else { return }
             needsSignIn = error.needsToolsetSignIn
             self.error = needsSignIn ? nil : error.localizedDescription
         }

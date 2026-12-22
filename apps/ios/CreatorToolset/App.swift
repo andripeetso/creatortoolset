@@ -26,6 +26,7 @@ struct CreatorToolsetApp: App {
             UploadEngine.shared.setActive(phase == .active)
             if phase == .background {
                 UploadEngine.shared.store.flush()
+                LibraryIndex.shared.flush()
                 BackgroundRefresh.schedule()
             }
             if phase == .active {

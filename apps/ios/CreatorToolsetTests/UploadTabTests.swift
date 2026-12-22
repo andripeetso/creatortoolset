@@ -54,14 +54,30 @@ final class UploadTabTests: XCTestCase {
     func testSelectAllPicksWhatCanStillBePicked() {
         let memo = RollMemo()
         _ = memo.clips("initial") { roll }
-        XCTAssertEqual(memo.listing(filter: .all, album: [], picked: []).action, .pick(["new", "new2"]))
-        XCTAssertEqual(memo.listing(filter: .all, album: [], picked: ["new", "new2"]).action, .clear)
-        XCTAssertEqual(memo.listing(filter: .favourites, album: [], picked: []).action, .pick(["new"]))
-        XCTAssertEqual(memo.listing(filter: .album("a"), album: ["new2"], picked: []).action, .pick(["new2"]))
-        XCTAssertNil(memo.listing(filter: .album("a"), album: [], picked: []).action)
+        XCTAssertEqual(memo.listing(filter: .all, album: nil, revision: 1, picked: []).action, .pick(["new", "new2"]))
+        XCTAssertEqual(memo.listing(filter: .all, album: nil, revision: 1, picked: ["new", "new2"]).action, .clear)
+        XCTAssertEqual(memo.listing(filter: .favourites, album: nil, revision: 1, picked: []).action, .pick(["new"]))
         _ = memo.clips("changed") { [] }
-        XCTAssertNil(memo.listing(filter: .all, album: [], picked: []).action)
-        XCTAssertEqual(memo.listing(filter: .all, album: [], picked: ["new"]).action, .clear)
+        XCTAssertNil(memo.listing(filter: .all, album: nil, revision: 2, picked: []).action)
+        XCTAssertEqual(memo.listing(filter: .all, album: nil, revision: 2, picked: ["new"]).action, .clear)
+    }
+
+    func testAlbumSwitchHidesOldClipsAndSelectAllUntilPhotosAnswers() {
+        let memo = RollMemo()
+        _ = memo.clips("roll") { roll }
+        let a = RollMemo.Album(id: "a", revision: 1, ids: ["new2"])
+        let b = RollMemo.Album(id: "b", revision: 1, ids: ["new"])
+        XCTAssertEqual(memo.listing(filter: .album("a"), album: a, revision: 1, picked: []).action, .pick(["new2"]))
+        let loading = memo.listing(filter: .album("b"), album: a, revision: 1, picked: [])
+        XCTAssertTrue(loading.loading)
+        XCTAssertTrue(loading.clips.isEmpty)
+        XCTAssertNil(loading.action)
+        let ready = memo.listing(filter: .album("b"), album: b, revision: 1, picked: ["new2"])
+        XCTAssertFalse(ready.loading)
+        XCTAssertEqual(ready.action, .pick(["new"]))
+        XCTAssertNil(memo.listing(filter: .album("b"), album: b, revision: 2, picked: []).action)
+        let empty = RollMemo.Album(id: "b", revision: 2, ids: [])
+        XCTAssertFalse(memo.listing(filter: .album("b"), album: empty, revision: 2, picked: []).loading)
     }
 
     func testUploadCountsPickedAndAddedEarlierOnce() {
@@ -69,21 +85,17 @@ final class UploadTabTests: XCTestCase {
                        upload("sending", .sending), upload("there", .done)]
         let byAsset = Dictionary(uniqueKeysWithValues: uploads.map { ($0.assetId!, $0) })
         let badge: (String) -> StatusBadge.Kind = { StatusBadge.kind(for: byAsset[$0], sent: 0, inLibrary: $0 == "elsewhere") }
-        var send = UploadSums.toSend(picked: [], uploads: uploads, badge: badge)
-        XCTAssertEqual(send.fresh, [])
-        XCTAssertEqual(send.count, 3)
-        send = UploadSums.toSend(picked: ["new", "new2"], uploads: uploads, badge: badge)
-        XCTAssertEqual(send.fresh, ["new", "new2"])
-        XCTAssertEqual(send.count, 5)
-        // a pick already added, on its way, failed, or found in the library since is not counted twice
-        send = UploadSums.toSend(picked: ["new", "old1", "sending", "failed", "there", "elsewhere"], uploads: uploads, badge: badge)
-        XCTAssertEqual(send.fresh, ["new"])
-        XCTAssertEqual(send.count, 4)
-        XCTAssertEqual(UploadSums.toSend(picked: [], uploads: [upload("failed", .failed)], badge: badge).count, 1)
-        XCTAssertEqual(UploadSums.toSend(picked: [], uploads: [upload("there", .done)], badge: badge).count, 0)
+        let pending = UploadSums.pending(uploads)
+        XCTAssertEqual(pending, 3)
+        let fresh = UploadSums.fresh(["new", "new2"], badge: badge)
+        XCTAssertEqual(fresh.sorted(), ["new", "new2"])
+        XCTAssertEqual(pending + fresh.count, 5)
+        let mixed = UploadSums.fresh(["new", "old1", "sending", "failed", "there", "elsewhere"], badge: badge)
+        XCTAssertEqual(mixed.sorted(), ["new"])
+        XCTAssertEqual(pending + mixed.count, 4)
     }
 
-    /// A New edit's clips and another server's uploads are not the tab's: not counted, listed or tried again by Upload.
+    /// A New edit's clips and another server's uploads are not counted or listed on this tab.
     func testTheTabLeavesNewEditClipsAndOtherServersAlone() {
         var editClip = UploadItem(id: UUID(), filename: "a.mp4", size: 10, server: "s", state: .failed)
         editClip.edit = UUID()
@@ -169,15 +181,18 @@ final class UploadTabTests: XCTestCase {
         }
         var clips: [PhoneClip] = []
         let walk = median { clips = ids.enumerated().map { n, id in PhoneClip(id: id, badge: badge(id), favourite: n % 7 == 0, duration: 12) } }
+        let selected = Set(ids)
         var picks = 0
+        var count = 0
         let redraw = median {
             let shown = UploadSums.listed(clips, filter: .notUploaded)
             if case .pick(let open) = UploadSums.selectAll(available: shown.compactMap { $0.canPick ? $0.id : nil }, picked: []) { picks = open.count }
-            _ = UploadSums.toSend(picked: ["asset-4000", "asset-4001"], uploads: uploads, badge: badge)
+            count = UploadSums.fresh(selected, badge: badge).count
         }
         print(String(format: "UPLOAD-TAB-TIMING 5000 clips: walk %.2f ms, one redraw's sums %.2f ms", walk, redraw))
         XCTAssertEqual(UploadSums.listed(clips, filter: .notUploaded).count, 2_503)
         XCTAssertEqual(picks, 2_500)
+        XCTAssertEqual(count, 2_500)
         XCTAssertLessThan(walk + redraw, 500)
     }
 
@@ -560,7 +575,26 @@ final class PhotosTests: XCTestCase {
         XCTAssertTrue(index.isInLibrary("a", server: "s"))
         XCTAssertFalse(index.isInLibrary("a", server: "t"))
         XCTAssertFalse(index.isInLibrary("a", server: nil))
-        XCTAssertTrue(LibraryIndex(url: folder.appendingPathComponent("index.json")).isInLibrary("a", server: "s"))
+        index.markInLibrary(["b"], server: "t")
+        index.flush()
+        LibraryIndex.disk.sync {}
+        let reloaded = LibraryIndex(url: folder.appendingPathComponent("index.json"))
+        XCTAssertTrue(reloaded.isInLibrary("a", server: "s"))
+        XCTAssertTrue(reloaded.isInLibrary("b", server: "t"))
+    }
+
+    @MainActor
+    func testLibraryIndexPersistsTheLastSnapshotOfABurst() async throws {
+        let url = folder.appendingPathComponent("burst.json")
+        let index = LibraryIndex(url: url)
+        for n in 0..<100 { index.markInLibrary(["clip-\(n)"], server: "s") }
+        LibraryIndex.disk.sync {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        for _ in 0..<50 where !FileManager.default.fileExists(atPath: url.path) {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let reloaded = LibraryIndex(url: url)
+        XCTAssertEqual(reloaded.marks["s"]?.count, 100)
     }
 
     @MainActor

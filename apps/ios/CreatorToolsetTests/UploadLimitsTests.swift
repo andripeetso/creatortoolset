@@ -88,6 +88,57 @@ final class UploadLimitsTests: XCTestCase {
         XCTAssertFalse(hasCopy(empty))
     }
 
+    func testFilesImportAddsOnlyGoodCopiesInOneWrite() async throws {
+        let engine = engine()
+        let good = folder.appendingPathComponent("clip.mov")
+        let empty = folder.appendingPathComponent("empty.mov")
+        try Data("clip".utf8).write(to: good)
+        try Data().write(to: empty)
+        let start = engine.store.writes
+        var progress: [Int] = []
+        let problem = await engine.importFiles([good, empty, good], server: server) {
+            XCTAssertTrue(engine.store.items.isEmpty)
+            progress.append($0)
+        }
+        made += engine.store.items.map(\.id)
+        XCTAssertEqual(progress, [1, 2, 3])
+        XCTAssertTrue(problem?.contains("empty.mov") == true)
+        XCTAssertEqual(engine.store.writes, start + 1)
+        XCTAssertEqual(engine.store.items.map(\.size), [4, 4])
+        XCTAssertEqual(copies(), 2)
+        XCTAssertEqual(try saved(), engine.store.items)
+    }
+
+    func testCancelledFilesImportDoesNotQueuePartOfTheSelection() async throws {
+        let engine = engine()
+        let source = folder.appendingPathComponent("clip.mov")
+        try Data("clip".utf8).write(to: source)
+        let before = try Set(FileManager.default.contentsOfDirectory(atPath: AppFiles.uploads.path))
+        let task = Task {
+            await engine.importFiles([source, source], server: server) { n in
+                if n == 2 { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        _ = await task.value
+        XCTAssertTrue(engine.store.items.isEmpty)
+        XCTAssertEqual(try Set(FileManager.default.contentsOfDirectory(atPath: AppFiles.uploads.path)), before)
+    }
+
+    func testSwitchingWorkspaceDiscardsAnUnfinishedImport() async throws {
+        let engine = engine()
+        let source = folder.appendingPathComponent("clip.mov")
+        try Data("clip".utf8).write(to: source)
+        let original = engine.workspace(on: server.id)
+        defer { WorkspacePick.set(original, server: server.id, username: server.username) }
+        let before = try Set(FileManager.default.contentsOfDirectory(atPath: AppFiles.uploads.path))
+        let problem = await engine.importFiles([source, source], server: server) { n in
+            if n == 2 { WorkspacePick.set("ws-b", server: server.id, username: server.username) }
+        }
+        XCTAssertNotNil(problem)
+        XCTAssertTrue(engine.store.items.isEmpty)
+        XCTAssertEqual(try Set(FileManager.default.contentsOfDirectory(atPath: AppFiles.uploads.path)), before)
+    }
+
     func testOneQueueSaveForAnEntireSelection() throws {
         let store = UploadStore(file: file)
         let picked = clips(100)
@@ -99,8 +150,8 @@ final class UploadLimitsTests: XCTestCase {
         let active = clips(1, state: .sending)[0]
         store.add(picked + [failed, edit, active])
         let start = store.writes
-        XCTAssertTrue(store.prepareUploads(blur: false, server: server.id))
-        XCTAssertFalse(store.prepareUploads(blur: false, server: server.id))
+        XCTAssertTrue(store.prepareUploads(blur: false, server: server.id, workspace: nil))
+        XCTAssertFalse(store.prepareUploads(blur: false, server: server.id, workspace: nil))
         XCTAssertEqual(store.writes, start + 1)
         XCTAssertTrue(store.items.prefix(100).allSatisfy { $0.state == .preparing && $0.blur == false })
         let retry = try XCTUnwrap(store.item(failed.id))

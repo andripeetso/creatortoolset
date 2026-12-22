@@ -45,6 +45,28 @@ struct WorkspaceWaiting: Codable, Equatable {
     }
 }
 
+/// The model owns a refresh, so leaving one of the screens awaiting it cannot cancel the others.
+@MainActor
+final class SharedRefresh<Key: Equatable> {
+    private var current: (key: Key, task: Task<Void, Never>)?
+
+    func run(for key: Key, replace: Bool = false, _ work: @escaping @MainActor () async -> Void) async {
+        guard !Task.isCancelled else { return }
+        if let current, current.key == key, !replace {
+            await current.task.value
+            return
+        }
+        current?.task.cancel()
+        let task = Task { @MainActor in
+            guard !Task.isCancelled else { return }
+            await work()
+            if !Task.isCancelled { current = nil }
+        }
+        current = (key, task)
+        await task.value
+    }
+}
+
 /// The workspaces of every server saved on the phone, and the one the phone works in. It scopes the whole app: every
 /// request names it (`API.workspace`), every list and picture is kept per workspace (`API.cacheKey`). Picking one on
 /// another server makes that server the one in use; the person never picks a computer. The pick is the phone's own
@@ -66,8 +88,8 @@ final class Workspaces: ObservableObject {
 
     private static let listsKey = "workspaces.lists"
     private var lookedAt = Date.distantPast
-    private var listRequest = 0
-    private var waitingRequest = 0
+    private let listRefresh = SharedRefresh<[Server]>()
+    private let waitingRefresh = SharedRefresh<[WorkspaceEntry]>()
     private var bag = Set<AnyCancellable>()
 
     private init() {
@@ -122,13 +144,15 @@ final class Workspaces: ObservableObject {
         #if DEBUG
         if PhoneDemo.on { return }
         #endif
+        let servers = self.servers
+        await listRefresh.run(for: servers) { await self.readLists(servers) }
+    }
+
+    private func readLists(_ servers: [Server]) async {
         struct Answer: Decodable {
             var currentProjectId: String?
             var projects: Tolerant<Workspace>
         }
-        listRequest += 1
-        let request = listRequest
-        let servers = self.servers
         let answers = await withTaskGroup(of: (Server, Answer?).self) { group in
             for server in servers {
                 group.addTask { (server, try? await API.connected(server)?.get("/api/workshop/workspace")) }
@@ -137,11 +161,12 @@ final class Workspaces: ObservableObject {
             for await answer in group { all.append(answer) }
             return all
         }
-        guard request == listRequest, !Task.isCancelled else { return }
-        let ids = Set(servers.map(\.id))
+        guard !Task.isCancelled else { return }
+        let saved = self.servers
+        let ids = Set(saved.map(\.id))
         var fresh = lists.filter { id, _ in ids.contains(id) }
         for (server, answer) in answers {
-            guard let answer else { continue }   // not reached: what it said last time stays
+            guard let answer, saved.contains(where: { $0.id == server.id && $0.username == server.username }) else { continue }
             let list = answer.projects.items
             fresh[server.id] = list
             let kept = WorkspacePick.get(server: server.id, username: server.username)
@@ -162,10 +187,11 @@ final class Workspaces: ObservableObject {
         if PhoneDemo.on { return waiting = PhoneDemo.waiting }
         #endif
         guard force || Date().timeIntervalSince(lookedAt) > 20 else { return }
-        waitingRequest += 1
-        let request = waitingRequest
-        lookedAt = Date()
         let entries = self.entries
+        await waitingRefresh.run(for: entries) { await self.readWaiting(entries) }
+    }
+
+    private func readWaiting(_ entries: [WorkspaceEntry]) async {
         let fresh = await withTaskGroup(of: [(String, WorkspaceWaiting)].self) { group in
             for server in servers {
                 guard let api = API.connected(server) else { continue }
@@ -187,7 +213,8 @@ final class Workspaces: ObservableObject {
             for await part in group { for (id, w) in part { all[id] = w } }
             return all
         }
-        guard request == waitingRequest, !Task.isCancelled else { return }
+        guard !Task.isCancelled, self.entries == entries else { return }
+        lookedAt = Date()
         if fresh != waiting { waiting = fresh }
     }
 

@@ -137,7 +137,7 @@ final class ToolsetImages {
             if let saved = await Task.detached(priority: .userInitiated, operation: {
                 UIImage(contentsOfFile: file.path)?.preparingForDisplay()
             }).value { return saved }
-            guard let data = try? await api.data(api.request(path), session: session) else { return nil }
+            guard !api.unrouted, let data = try? await api.data(api.request(path), session: session) else { return nil }
             return await Task.detached(priority: .userInitiated) {
                 let image = Self.decode(data, maxPixels: maxPixels)
                 if let jpeg = image?.jpegData(compressionQuality: 0.8) {
@@ -178,7 +178,7 @@ struct ToolsetImage: View {
     @State private var loadedKey: String?
 
     var body: some View {
-        let key = "\(api?.cacheKey ?? "")|\(maxPixels)|\(path ?? "")"
+        let key = "\(api?.cacheKey ?? "")|\(api?.unrouted == true)|\(maxPixels)|\(path ?? "")"
         ZStack {
             Rectangle().fill(Color(.secondarySystemBackground))
             if let image, loadedKey == key {

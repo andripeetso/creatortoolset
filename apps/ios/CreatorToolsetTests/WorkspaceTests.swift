@@ -14,6 +14,57 @@ final class WorkspaceTests: XCTestCase {
         WorkspacePick.set(nil, server: one.id, username: "other")
     }
 
+    @MainActor
+    func testDismissingTheSwitcherKeepsTheSharedRefreshAlive() async {
+        let refresh = SharedRefresh<String>()
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let started = expectation(description: "startup requested workspaces")
+        var starts = 0
+        var applied = false
+        func load() async {
+            await refresh.run(for: "ws-a") {
+                starts += 1
+                started.fulfill()
+                for await _ in gate {}
+                applied = !Task.isCancelled
+            }
+        }
+        let startup = Task { await load() }
+        await fulfillment(of: [started], timeout: 2)
+        let joined = expectation(description: "switcher joined")
+        let switcher = Task {
+            joined.fulfill()
+            await load()
+        }
+        await fulfillment(of: [joined], timeout: 2)
+        switcher.cancel()
+        release.finish()
+        await startup.value
+        await switcher.value
+        XCTAssertEqual(starts, 1)
+        XCTAssertTrue(applied)
+    }
+
+    @MainActor
+    func testChangingWorkspaceSupersedesAnEarlierRefresh() async {
+        let refresh = SharedRefresh<String>()
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let started = expectation(description: "first workspace started")
+        var applied: [String] = []
+        let first = Task {
+            await refresh.run(for: "ws-a") {
+                started.fulfill()
+                for await _ in gate {}
+                if !Task.isCancelled { applied.append("ws-a") }
+            }
+        }
+        await fulfillment(of: [started], timeout: 2)
+        await refresh.run(for: "ws-b") { applied.append("ws-b") }
+        release.finish()
+        await first.value
+        XCTAssertEqual(applied, ["ws-b"])
+    }
+
     func testEveryRequestSaysItsWorkspace() throws {
         let api = API(server: one.url, cookie: "c", username: "tiny", workspace: "ws-b")
         XCTAssertEqual(api.request("/api/library").value(forHTTPHeaderField: "X-CT-Workspace"), "ws-b")
