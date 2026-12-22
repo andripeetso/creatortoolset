@@ -103,7 +103,7 @@ import { type EditPair, chatPairs, editsFile, mergeLog, pairsOf, renderPairs } f
 import { buildLinesPrompt, parseLines } from "./lib/workshop/lines";
 import { buildAsidePrompt } from "./lib/workshop/aside";
 import { clipContext, externalLibraryRef, libraryRef } from "./library/attach";
-import { addToFinals, checkFinalsPiece, finalsCollectionId, finalsLinkedTo, finalsPieceForDescribe, inCarousel, isCarousel, joinPieces, linkFinalsPiece, notifyFinalsChanged, syncFinalsItemDescription, type FinalsPieceDescribeTarget } from "./library/finals";
+import { addToFinals, checkFinalsPiece, finalsCollectionId, finalsLinkedTo, finalsPieceForDescribe, inCarousel, joinPieces, linkFinalsPiece, notifyFinalsChanged, syncFinalsItemDescription, type FinalsPieceDescribeTarget } from "./library/finals";
 import { listEditsFromIndex } from "./editor/store-index";
 import { finalsUpload, libraryDb } from "./library/db";
 import { addRole, ensureLibrary, libraryRole } from "./library/access";
@@ -3928,11 +3928,12 @@ workshopLibraryApp.post("/finals/:pieceId/describe", async (c) => {
   if (piece) {
     if (!piece.items.length) return c.json({ error: "This piece has no versions yet" }, 400);
     // a carousel is one post: its description is the linked piece's main one (else its first slide's), written once
-    const carousel = isCarousel(piece.kind, piece.items);
+    const carousel = piece.kind === "carousel";
     const rawLinked = (await canWriteWorkshop(user)) ? await findWorkshopForFinals(piece, user, hintSessionId) : null;
     const linked = rawLinked && (await canWriteWorkshop(user, rawLinked.meta.projectId)) ? rawLinked : null;
     if (linked && !piece.workshopSession) {
-      await linkFinalsPiece(piece.id, linked.meta.id, linked.doc.id, user.username, finalsKindOf(linked.doc.kind));
+      // A description match only links the project. Keep the user's type, including Automatic.
+      await linkFinalsPiece(piece.id, linked.meta.id, linked.doc.id, user.username);
     }
     const existingText = (item: FinalsPieceDescribeTarget["items"][number]) =>
       item.postDescription?.trim() || (carousel ? linked?.doc.caption : linked?.doc.captions?.[item.id])?.text?.trim() || "";

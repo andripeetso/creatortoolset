@@ -148,6 +148,30 @@ describe("Finals pieces: merge, split, trash", () => {
     expect(inCarousel("pc_link-i0")).toBe(false);
   });
 
+  it("derives the type from the visible winner without saving over Automatic or a manual choice", async () => {
+    seedVideo("tall");
+    seedVideo("film");
+    seedPiece("pc_film", "Film", ["tall", "film"]);
+    const d = libraryDb();
+    const probe = d.prepare("UPDATE asset_versions SET probe = ? WHERE id = ?");
+    probe.run(JSON.stringify({ width: 1080, height: 1920 }), "tall-v1");
+    probe.run(JSON.stringify({ width: 1080, height: 1920, rotation: 90 }), "film-v1");
+    const url = "/api/library/lib_a/pieces/pc_film";
+    const read = () => data(call("owner-a", "GET", url));
+    expect(await read()).toMatchObject({ kind: null, automaticKind: "reel", landscape: false });
+    await call("owner-a", "PATCH", url + "/items/pc_film-i1", { winner: true });
+    const list = await data(call("owner-a", "GET", "/api/library/lib_a/pieces"));
+    expect(list.pieces.find((p: { id: string }) => p.id === "pc_film")).toMatchObject({ kind: null, automaticKind: "youtube", landscape: true });
+    for (const width of [1079, 1080, 1081]) {
+      probe.run(JSON.stringify({ width, height: 1080 }), "film-v1");
+      expect(await read()).toMatchObject({ kind: null, automaticKind: width > 1080 ? "youtube" : "reel", landscape: width > 1080 });
+    }
+    await call("owner-a", "PATCH", url, { kind: "other" });
+    expect(await read()).toMatchObject({ kind: "other", automaticKind: "youtube", landscape: true });
+    d.prepare("UPDATE assets SET left_hidden_at = 1 WHERE id = 'film'").run();
+    expect(await read()).toMatchObject({ kind: "other", automaticKind: "reel", landscape: false });
+  });
+
   it("creates a piece with an optional kind and rejects an invalid kind", async () => {
     const ok = await call("owner-a", "POST", "/api/library/lib_a/pieces", { label: "Promo Ad", kind: "ad" });
     expect(ok.status).toBe(201);

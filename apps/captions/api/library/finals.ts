@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { parseProbeMeta } from "./query";
 import type { PieceKind } from "../../contracts/library";
 import { addRole, homeOf, libraryChanged, libraryRole, mayWrite, READ_ONLY } from "./access";
 import { assetRef, canSee } from "./sources";
@@ -354,6 +355,19 @@ export async function linkFinalsPiece(pieceId: string, sessionId: string, docId:
 export const isCarousel = (kind: string | null, items: Array<{ kind: string | null }>) =>
   kind ? kind === "carousel" : items.length > 1 && items.every((it) => it.kind === "image");
 
+/** Read the winner only after removing items the viewer cannot see. A filter never changes the winner. */
+export function pieceFormat(items: Array<{ winner: number; kind: string | null; probe: string | null }>): {
+  automaticKind: PieceKind;
+  landscape?: boolean;
+} {
+  const winner = items.find((i) => i.winner) ?? items[0];
+  if (winner?.kind !== "video") return { automaticKind: isCarousel(null, items) ? "carousel" : "other" };
+  const orientation = parseProbeMeta(winner.probe)?.orientation;
+  if (!orientation) return { automaticKind: "reel" };
+  const landscape = orientation === "landscape";
+  return { automaticKind: landscape ? "youtube" : "reel", landscape };
+}
+
 /** Whether this Finals item is a slide of a carousel piece. */
 export function inCarousel(itemId: string): boolean {
   const rows = libraryDb()
@@ -424,7 +438,7 @@ export interface FinalsPieceDescribeTarget {
   id: string;
   libraryId: string;
   label: string;
-  kind: string | null;
+  kind: PieceKind;
   workshopSession: string | null;
   workshopDoc: string | null;
   items: Array<{
@@ -445,14 +459,14 @@ export async function finalsPieceForDescribe(pieceId: string, owner: string): Pr
   const row = d
     .prepare("SELECT id, library_id, label, kind, created_by, workshop_session, workshop_doc FROM pieces WHERE id = ? AND trashed_at IS NULL")
     .get(pieceId) as
-    | { id: string; library_id: string; label: string; kind: string | null; created_by: string | null; workshop_session: string | null; workshop_doc: string | null }
+    | { id: string; library_id: string; label: string; kind: PieceKind | null; created_by: string | null; workshop_session: string | null; workshop_doc: string | null }
     | undefined;
   if (!row) return null;
   const as = await addRole(owner, row.library_id);
   if (as !== "owner" && !(as === "member" && row.created_by === owner)) return null;
   const items = d
     .prepare(
-      `SELECT i.id, i.label, i.version_id, a.id AS asset_id, a.title, a.kind, v.n, i.post_description
+      `SELECT i.id, i.label, i.version_id, a.id AS asset_id, a.title, a.kind, v.n, i.post_description, i.winner, v.probe
          FROM piece_items i
          LEFT JOIN delivery_versions v ON v.id = i.version_id
          LEFT JOIN delivery_items a ON a.id = v.asset_id
@@ -467,13 +481,15 @@ export async function finalsPieceForDescribe(pieceId: string, owner: string): Pr
     title: string | null;
     kind: string | null;
     n: number | null;
+    winner: number;
+    probe: string | null;
     post_description: string | null;
   }>;
   return {
     id: row.id,
     libraryId: row.library_id,
     label: row.label,
-    kind: row.kind,
+    kind: row.kind ?? pieceFormat(items).automaticKind,
     workshopSession: row.workshop_session,
     workshopDoc: row.workshop_doc,
     items: items.map((it) => ({

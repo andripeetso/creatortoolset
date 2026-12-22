@@ -128,12 +128,12 @@ export function finalsTiles(pieces: Piece[], cards: AssetCard[], faceted: boolea
     const win = piece.items.find((i) => i.winner) ?? piece.items[0];
     const card = win?.versionId ? byVersion.get(win.versionId) : undefined;
     // a type set by hand (or by its Workshop project) wins; else told by the files
-    const wide = wideVideo(card, piece.kind);
+    const wide = piece.kind !== "carousel" && (piece.landscape ?? wideVideo(card, piece.kind));
     const automatic = card?.kind === "video" ? (wide ? "youtube" : "reel")
       : piece.items.length > 1 && inCards.every((c) => c?.kind === "image") ? "carousel" : "other";
     out.push({
       piece,
-      kind: piece.kind ?? automatic,
+      kind: piece.kind ?? piece.automaticKind ?? automatic,
       wide,
       card,
       cover: piece.coverUrl ?? card?.thumbUrl ?? (win?.versionId ? `/api/library/media/${win.versionId}/thumb` : undefined),

@@ -295,6 +295,20 @@ describe("Finals & Workshop multi-version describe routes", () => {
     expect((await waitForDescribeDone(bob, "11")).status).toBe("done");
   });
 
+  it("uses the wide winner for a standalone YouTube description even when the first cut is vertical", async () => {
+    await seedCorePiece({ owner: "alice", pieceId: "pce_film", label: "Standalone film",
+      items: [{ id: "pci_short", label: "Trailer" }, { id: "pci_movie", label: "Feature" }] });
+    const d = libraryDb();
+    d.prepare("UPDATE piece_items SET winner = 1 WHERE id = 'pci_movie'").run();
+    const probe = d.prepare("UPDATE asset_versions SET probe = ? WHERE id = ?");
+    probe.run(JSON.stringify({ width: 1080, height: 1920 }), "ver_pci_short");
+    probe.run(JSON.stringify({ width: 1920, height: 1080 }), "ver_pci_movie");
+    const res = await call(alice, "POST", "/api/library/finals/pce_film/describe", { versionKey: "pci_movie" });
+    expect(res.status).toBe(202);
+    expect((await waitForDescribeDone(alice, "pce_film")).status).toBe("done");
+    expect(mockedComplete.mock.calls[0]?.[1]).toContain("Deliverable: YouTube video script");
+  });
+
   it("defaults to only the first version when all is false and no versionKey is given", async () => {
     await seedCorePiece({
       owner: "alice",
@@ -347,11 +361,15 @@ describe("Finals & Workshop multi-version describe routes", () => {
       label: "Töö_ja_rõõm_v1",
       items: [{ id: "pci_uni_1", label: "Töö_ja_rõõm_v1" }],
     });
+    // A title match with a Reel must not reset the type chosen in Finals.
+    libraryDb().prepare("UPDATE pieces SET kind = 'youtube' WHERE id = 'pce_uni'").run();
     const res = await call(alice, "POST", "/api/library/finals/pce_uni/describe", { versionKey: "pci_uni_1" });
     expect(res.status).toBe(202);
     const body = (await res.json()) as { sessionId?: string };
     expect(body.sessionId).toBe(s.sessionId);
 
+    expect(libraryDb().prepare("SELECT kind, workshop_session FROM pieces WHERE id = 'pce_uni'").get())
+      .toEqual({ kind: "youtube", workshop_session: s.sessionId });
     const done = await waitForDescribeDone(alice, "pce_uni");
     expect(done.status).toBe("done");
     const doc = JSON.parse(readFileSync(s.docPath, "utf8")) as { captions?: Record<string, { text: string }> };

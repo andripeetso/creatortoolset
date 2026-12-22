@@ -831,6 +831,10 @@ export interface Piece {
   /** Set by hand (Type), or from the Workshop project it is linked to (a carousel whatever its slides are); null: Finals
    *  tells it by its files. */
   kind?: PieceKind | null;
+  /** Derived from the visible winner (or first item). Never written back as the user's choice. */
+  automaticKind?: PieceKind;
+  /** The winning video's shape after rotation. Absent until its dimensions are known. */
+  landscape?: boolean;
   /** The owner's picked frame (`?v=` stamped); absent or null = the automatic cover (the winner's thumbnail). */
   coverUrl?: string | null;
   /** A picked frame that waits for one of the owner's computers to make it: the line it waits with. */

@@ -12,7 +12,7 @@ import { removeWhenDone, storedZip } from "../lib/workshop/deliveries";
 import { NOT_HERE } from "./helpers";
 import { emitEvent, notifyLibraryChanges } from "../lib/events";
 import { sweepPlayCopies } from "../lib/play-copies";
-import { finalsCollectionId, isFinal, joinPieces } from "./finals";
+import { finalsCollectionId, isFinal, joinPieces, pieceFormat } from "./finals";
 import { pushFinalCopy, serveBlob } from "./routes";
 import { mayChange } from "../users";
 import { saveMoment, type Moment } from "./documentary";
@@ -890,40 +890,48 @@ async function dropCover(piece: PieceRow): Promise<PieceRow> {
 
 /** A piece as the API returns it: its live items in position order, each with its postings. */
 function pieceOf(p: PieceRow): Piece {
-  return piecesOf([p]).pieces[0]!;
+  const { pieces, mediaByItem } = piecesOf([p]);
+  const piece = pieces[0]!;
+  return { ...piece, ...formatOf(piece.items, mediaByItem) };
+}
+
+type PieceMedia = ItemRow & { asset_id: string | null; kind: string | null; probe: string | null };
+
+function formatOf(items: PieceItem[], mediaByItem: Map<string, PieceMedia>) {
+  return pieceFormat(items.map((item) => mediaByItem.get(item.id)!));
 }
 
 const SQL_IN_CHUNK = 500;
 
 /**
- * Batch-hydrates a list of pieces with all their live items, postings, merged labels, and version->asset_id lookup
+ * Batch-hydrates a list of pieces with all their live items, postings, merged labels, and media
  * in a constant number of SQL queries (eliminating N+1 queries on GET /:id/pieces).
  */
-function piecesOf(rows: PieceRow[]): { pieces: Piece[]; assetByVersion: Map<string, string> } {
-  const assetByVersion = new Map<string, string>();
-  if (!rows.length) return { pieces: [], assetByVersion };
+function piecesOf(rows: PieceRow[]): { pieces: Piece[]; mediaByItem: Map<string, PieceMedia> } {
+  const mediaByItem = new Map<string, PieceMedia>();
+  if (!rows.length) return { pieces: [], mediaByItem };
 
   const pieceIds = rows.map((r) => r.id);
-  const itemsByPiece = new Map<string, (ItemRow & { piece_id: string; asset_id: string | null })[]>();
+  const itemsByPiece = new Map<string, PieceMedia[]>();
   const allItemIds: string[] = [];
 
   for (let i = 0; i < pieceIds.length; i += SQL_IN_CHUNK) {
     const batch = pieceIds.slice(i, i + SQL_IN_CHUNK);
     const items = db()
       .prepare(
-        `SELECT i.*, v.asset_id AS asset_id FROM piece_items i
+        `SELECT i.*, v.asset_id, a.kind, v.probe FROM piece_items i
            LEFT JOIN delivery_versions v ON v.id = i.version_id
            LEFT JOIN delivery_items a ON a.id = v.asset_id
          WHERE i.piece_id IN (${batch.map(() => "?").join(",")}) AND (a.trashed_at IS NULL AND a.left_hidden_at IS NULL OR a.id IS NULL)
          ORDER BY i.position, i.id`,
       )
-      .all(...batch) as unknown as (ItemRow & { piece_id: string; asset_id: string | null })[];
+      .all(...batch) as unknown as PieceMedia[];
     for (const item of items) {
       const list = itemsByPiece.get(item.piece_id) ?? [];
       list.push(item);
       itemsByPiece.set(item.piece_id, list);
       allItemIds.push(item.id);
-      if (item.version_id && item.asset_id) assetByVersion.set(item.version_id, item.asset_id);
+      mediaByItem.set(item.id, item);
     }
   }
 
@@ -990,7 +998,7 @@ function piecesOf(rows: PieceRow[]): { pieces: Piece[]; assetByVersion: Map<stri
       ...(m ? { merged: { into: targetLabels.get(m.into) ?? "", versions: m.items.length } } : {}),
     };
   });
-  return { pieces, assetByVersion };
+  return { pieces, mediaByItem };
 }
 
 /**
@@ -1001,7 +1009,7 @@ async function visibleItems(
   viewer: LibraryViewer,
   libraryId: string,
   p: Piece,
-  assetByVersion?: Map<string, string>,
+  mediaByItem: Map<string, PieceMedia>,
 ): Promise<Piece> {
   const items: PieceItem[] = [];
   for (const i of p.items) {
@@ -1010,13 +1018,17 @@ async function visibleItems(
       if (ref && (await externalCanSee(viewer, ref, libraryId))) items.push(i);
       continue;
     }
-    const assetId = i.versionId
-      ? assetByVersion?.get(i.versionId) ??
-        (db().prepare("SELECT a.id AS id FROM delivery_versions v JOIN delivery_items a ON a.id = v.asset_id WHERE v.id = ?").get(i.versionId) as { id: string } | undefined)?.id
-      : undefined;
+    const assetId = mediaByItem.get(i.id)?.asset_id;
     if (assetId && i.versionId && (await canSee(viewer, assetRef(libraryId, assetId, i.versionId)))) items.push(i);
   }
-  return { ...p, items };
+  return { ...p, items, ...formatOf(items, mediaByItem) };
+}
+
+async function visiblePiece(viewer: LibraryViewer, row: PieceRow): Promise<Piece | null> {
+  const { pieces, mediaByItem } = piecesOf([row]);
+  const all = pieces[0]!;
+  const seen = await visibleItems(viewer, row.library_id, all, mediaByItem);
+  return seen.items.length || !all.items.length ? seen : null;
 }
 
 // GET /api/library/:id/pieces[?collectionId=] → the library's pieces, or one collection's (Finals is one of these). A piece
@@ -1030,10 +1042,10 @@ collectionApp.get("/:id/pieces", async (c) => {
     .prepare("SELECT * FROM pieces WHERE library_id = ? AND (? IS NULL OR collection_id = ?) AND ((trashed_at IS NOT NULL) = ?) ORDER BY created_at, id")
     .all(libraryId, cid, cid, c.req.query("trash") === "1" ? 1 : 0) as unknown as PieceRow[];
   const visibleRows = viewer.role === "owner" ? rows : rows.filter((r) => !r.merged);
-  const { pieces: hydrated, assetByVersion } = piecesOf(visibleRows);
+  const { pieces: hydrated, mediaByItem } = piecesOf(visibleRows);
   const pieces: Piece[] = [];
   for (const p of hydrated) {
-    const seen = await visibleItems(viewer, libraryId, p, assetByVersion);
+    const seen = await visibleItems(viewer, libraryId, p, mediaByItem);
     if (seen.items.length || !p.items.length) pieces.push(seen);
   }
   return c.json({ pieces });
@@ -1428,9 +1440,8 @@ collectionApp.get("/:id/pieces/:pid", async (c) => {
   const viewer = await readerOf(user.username, libraryId);
   const row = viewer ? pieceIn(libraryId, c.req.param("pid")) : undefined;
   if (!viewer || !row) return notFound(c);
-  const all = pieceOf(row);
-  const seen = await visibleItems(viewer, libraryId, all);
-  if (!seen.items.length && all.items.length) return notFound(c);
+  const seen = await visiblePiece(viewer, row);
+  if (!seen) return notFound(c);
   const waits = frameWaits(`cover:${row.id}`);
   return c.json({ ...seen, writable: !!(await writablePiece(user.username, libraryId, row.id)), ...(waits ? { coverWaits: waits } : {}) });
 });
@@ -1461,9 +1472,8 @@ collectionApp.get("/:id/pieces/:pid/zip", async (c) => {
   const viewer = await readerOf(user.username, libraryId);
   const row = viewer ? pieceIn(libraryId, c.req.param("pid")) : undefined;
   if (!viewer || !row) return notFound(c);
-  const all = pieceOf(row);
-  const seen = await visibleItems(viewer, libraryId, all);
-  if (!seen.items.length && all.items.length) return notFound(c);
+  const seen = await visiblePiece(viewer, row);
+  if (!seen) return notFound(c);
   // ?check: the page asks before it saves (src/lib/library.ts saveChecked), so a refusal is said there and never saved as
   // a file. It answers what the zip would hold, and nothing is copied or zipped for it
   const check = c.req.query("check") !== undefined;

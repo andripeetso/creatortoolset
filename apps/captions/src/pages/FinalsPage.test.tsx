@@ -77,6 +77,14 @@ describe("Finals pieces", () => {
     ]);
   });
 
+  it("keeps the wide winner when only the portrait alternative matches a filter", () => {
+    const movie: Piece = { ...piece("movie", [item("v-short"), item("v-wide", { winner: true })]), automaticKind: "youtube", landscape: true };
+    const matched = [card("short", { width: 1080, height: 1920 })];
+    const tiles = finalsTiles([movie, { ...movie, kind: "other" }, reel], matched, true);
+    expect(tiles.map(({ kind, wide }) => [kind, wide])).toEqual([["youtube", true], ["other", true]]);
+    expect(tiles[0]?.cover).toBe("/api/library/media/v-wide/thumb");
+  });
+
   it("shows a YouTube filter and an uncropped two-column preview alongside a reel", () => {
     const html = renderToStaticMarkup(
       <MemoryRouter>
