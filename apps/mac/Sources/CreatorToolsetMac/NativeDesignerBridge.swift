@@ -633,8 +633,11 @@ final class NativeDesignerBridge {
     private func open(designId: String, script: DesignerScript?, fonts: [String], source: Double?, scope: String?) async -> [String: Any] {
         generation &+= 1
         let gen = generation
+        let began = Date()
         func progress(_ stage: String, _ n: Int = 0, _ of: Int = 0) {
             guard generation == gen else { return }
+            // one line a stage: the log then says where a slow opening waited
+            if n <= 1 { AppLog.write("[native-designer] opening \(designId): \(stage)") }
             openingProgress(stage, designId: designId, scope: scope, n: n, of: of)
         }
         do {
@@ -792,6 +795,7 @@ final class NativeDesignerBridge {
             if let view, !view.isHidden { view.window?.makeFirstResponder(view) }
             startPolling()
             if isDirty { emit(["type": "dirty", "designId": designId, "dirty": true]) }
+            AppLog.write("[native-designer] opened \(designId) in \(Int(Date().timeIntervalSince(began))) s")
             return ["ok": true]
         } catch {
             if generation == gen, webView?.editorView === view { webView?.editorOpen = activeDesignId != nil }
