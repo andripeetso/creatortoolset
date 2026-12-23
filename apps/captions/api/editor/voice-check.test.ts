@@ -29,3 +29,15 @@ it("uses trimmed handles at joins and keeps internal pause cues on the source cl
   expect(joinTimings([a, b], [-0.1], 1)[0]).toMatchObject({ review: true, total_s: -0.05 });
   expect(voiceTiming(wave, null, [], 1.2, 0.3, { in_s: 0, out_s: 2 })).toBeNull();
 });
+
+it("flags a range that cuts into a sound, and the join beside it, only where a waveform shows it", () => {
+  const wave = { perSecond: 10, peaks: [0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0] };
+  const at = (in_s: number, out_s: number) => voiceTiming(wave, null, [], 1.2, 0.85, { in_s, out_s });
+  const clean = at(0.1, 0.6), late = at(0.1, 0.85), early = at(0.35, 0.6);
+  expect(clean).not.toHaveProperty("cuts_into_sound");
+  expect(at(0.2, 0.4)).toMatchObject({ cuts_into_sound: ["in", "out"] });
+  expect(late).toMatchObject({ cuts_into_sound: ["out"] });
+  expect(early).toMatchObject({ cuts_into_sound: ["in"] });
+  expect(joinTimings([clean, clean, late, clean, early], [0.2, 0.2, 0.2, 0.2], 0.85).map(j => j.review)).toEqual([false, false, true, true]);
+  expect(voiceTiming(null, [{ w: "hello", s: 0, e: 1 }], [], 1, 0.85, { in_s: 0.5, out_s: 0.8 })).not.toHaveProperty("cuts_into_sound");
+});

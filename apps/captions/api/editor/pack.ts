@@ -8,7 +8,7 @@ import { timelineEdges } from "./cut-boundaries";
 import { serverKind } from "../lib/env";
 import { libraryDb } from "../library/db";
 import { checkRender, detectVideoAnomalies, probe, type ProbeSummary, type RenderCheck, type VideoAnomalyReport } from "../library/media/probe";
-import { comparePictures, formatStillSummary, sampleArgs } from "../../public/helper/film-check.mjs";
+import { comparePictures, formatStillSummary, listed, sampleArgs } from "../../public/helper/film-check.mjs";
 import { runMediaBuffer } from "../library/media/run";
 import { editingComputer, editingLocations } from "../library/places";
 import { parseProbeMeta } from "../library/query";
@@ -655,7 +655,7 @@ export async function runRenderCheck(
 
   if (!pictures) issues.push("Picture repetition could not be checked. Inspect the master before delivery.");
   else {
-    if (pictures.matches.length) issues.push(`Possible replay at ${pictures.matches[0]!.at_s}s. Compare with ${pictures.matches[0]!.from_s}s and check all matches before filing.`);
+    if (pictures.matches.length) issues.push(`Possible replay(s), ${listed(pictures.matches, m => `${m.at_s}s repeats ${m.from_s}s`)}. Compare each pair before filing.`);
     const stillNote = formatStillSummary(pictures);
     if (stillNote) notes.push(stillNote);
   }

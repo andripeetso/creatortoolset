@@ -156,23 +156,27 @@ export function parseAudioMetrics(stderr, durationS = 0) {
   };
 }
 
+// Say how many there are: a short list alone reads as the whole problem.
+export function listed(items, line, most = 12) {
+  const more = items.length - most;
+  return `${items.length} in total: ${items.slice(0, most).map(line).join(", ")}${more > 0 ? ` and ${more} more` : ""}`;
+}
+
 export function formatStillSummary(pictures) {
   if (!pictures || typeof pictures !== "object" || !pictures.still?.length) return null;
   const pct = Math.round((pictures.still_ratio || 0) * 100);
-  const sample = pictures.still.slice(0, 4).map(s => `${s.at_s}s for ${s.duration_s}s (${s.kind})`).join(", ");
-  return `Frozen/near-static stretch(es) (${pct}% of video): ${sample}. Inspect multiple frames to confirm intentional hold vs lifeless static slide.`;
+  const sample = listed(pictures.still, s => `${s.at_s}s for ${s.duration_s}s (${s.kind})`);
+  return `Frozen/near-static stretch(es) (${pct}% of video), ${sample}. Inspect multiple frames to confirm intentional hold vs lifeless static slide.`;
 }
 
 export function summarizeIssues({ pictures, audioMetrics, durationS = 0 }) {
   const issues = [];
   if (pictures && typeof pictures === "object") {
     if (pictures.black?.length) {
-      const sample = pictures.black.slice(0, 4).map(b => `${b.at_s}s (${b.duration_s}s)`).join(", ");
-      issues.push(`Black segment(s): ${sample}.`);
+      issues.push(`Black segment(s), ${listed(pictures.black, b => `${b.at_s}s (${b.duration_s}s)`)}.`);
     }
     if (pictures.matches?.length) {
-      const sample = pictures.matches.slice(0, 4).map(m => `${m.at_s}s repeats ${m.from_s}s (${m.duration_s}s)`).join(", ");
-      issues.push(`Possible replay(s): ${sample}. Compare both times with sound.`);
+      issues.push(`Possible replay(s), ${listed(pictures.matches, m => `${m.at_s}s repeats ${m.from_s}s (${m.duration_s}s)`)}. Compare both times with sound.`);
     }
     const stillNote = formatStillSummary(pictures);
     if (stillNote) issues.push(stillNote);
@@ -184,8 +188,7 @@ export function summarizeIssues({ pictures, audioMetrics, durationS = 0 }) {
       return atEdge ? s.duration_s >= 1.5 : s.duration_s >= 0.55;
     });
     if (notableSilences.length) {
-      const sample = notableSilences.slice(0, 4).map(s => `${s.start_s}s–${s.end_s}s (${s.duration_s}s)`).join(", ");
-      issues.push(`Silence gap(s): ${sample}. Listen for accidental dead air or muted intro/outro.`);
+      issues.push(`Silence gap(s), ${listed(notableSilences, s => `${s.start_s}s–${s.end_s}s (${s.duration_s}s)`)}. Listen for accidental dead air or muted intro/outro.`);
     }
     if (audioMetrics.true_peak_dbfs !== null && audioMetrics.true_peak_dbfs > -1.0) {
       issues.push(`Audio true peak (${audioMetrics.true_peak_dbfs} dBFS) is close to or above 0 dBFS.`);

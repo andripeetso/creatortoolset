@@ -7,6 +7,8 @@ type Timing = {
   resolution_s?: number;
   leading_s: number;
   trailing_s: number | null;
+  /** The chosen range starts or ends while the voice is sounding: a clipped word or a sliver of the next one. */
+  cuts_into_sound?: ("in" | "out")[];
   pauses: Gap[];
 };
 const seconds = (n: number) => Math.round(n * 1000) / 1000;
@@ -51,11 +53,18 @@ export function voiceTiming(wave: unknown, words: TimedWord[] | null, segments: 
   }
   if (first === undefined) return null;
   if (range) duration = range.out_s;
+  // Only a measured waveform can say this. Word times drift by more than the sliver that is heard.
+  const loud = (bin: number) => measured && (wave.peaks[bin] ?? 0) > 0.009;
+  const cuts = range ? [
+    ...(range.in_s > 0 && loud(Math.floor(range.in_s * perSecond + 1e-6)) ? ["in" as const] : []),
+    ...(loud(Math.ceil(range.out_s * perSecond - 1e-6) - 1) ? ["out" as const] : []),
+  ] : [];
   return {
     basis: measured ? "waveform" : words?.length ? "words" : "segments",
     ...(measured ? { resolution_s: seconds(1 / perSecond) } : {}),
     leading_s: seconds(first - (range?.in_s ?? 0)),
     trailing_s: duration && duration >= end - (measured ? 1 / perSecond : 0) ? seconds(Math.max(0, duration - end)) : null,
+    ...(cuts.length ? { cuts_into_sound: cuts } : {}),
     pauses,
   };
 }
@@ -67,6 +76,7 @@ export function joinTimings(takes: (Timing | null)[], padding: number[], minimum
     const head = take?.leading_s;
     const extra = padding[i] ?? 0;
     const gap = tail == null || head == null ? null : seconds(tail + extra + head);
-    return { after_part: i + 1, padding_s: extra, total_s: gap, review: gap == null || gap < 0 || gap >= minimum };
+    const clipped = takes[i]?.cuts_into_sound?.includes("out") || take?.cuts_into_sound?.includes("in");
+    return { after_part: i + 1, padding_s: extra, total_s: gap, review: !!clipped || gap == null || gap < 0 || gap >= minimum };
   });
 }

@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
-import { comparePictures, parseAudioMetrics, summarizeIssues } from "../../public/helper/film-check.mjs";
+import { comparePictures, listed, parseAudioMetrics, summarizeIssues } from "../../public/helper/film-check.mjs";
 import { ffmpegCommand } from "../ffmpeg-runtime";
 
 // Two passes over the same moving patterns. A contrast shift keeps their
@@ -134,4 +134,12 @@ it("emits structured audio_metrics and issues from film-check.mjs CLI on a stati
   expect(report.audio_metrics.silences.some(s => s.start_s >= 0.9 && s.duration_s >= 0.9)).toBe(true);
   expect(report.issues.some(i => i.includes("Frozen/near-static"))).toBe(true);
   expect(report.issues.some(i => i.includes("Silence gap(s)"))).toBe(true);
+});
+
+it("says how many repeats there are when it lists only some", () => {
+  const matches = Array.from({ length: 14 }, (_, i) => ({ from_s: i, at_s: i + 60, duration_s: 1 }));
+  const [issue] = summarizeIssues({ pictures: { samples: 1, fps: 6, matches, black: [], still: [], still_ratio: 0 } });
+  expect(issue).toContain("14 in total: 60s repeats 0s");
+  expect(issue).toContain("and 2 more");
+  expect(listed([1], String)).toBe("1 in total: 1");
 });

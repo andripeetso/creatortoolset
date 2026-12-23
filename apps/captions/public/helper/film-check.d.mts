@@ -19,6 +19,7 @@ export function comparePictures(bytes: Uint8Array): {
   still_ratio: number;
 };
 export function parseAudioMetrics(stderr: string, durationS?: number): AudioMetrics;
+export function listed<T>(items: T[], line: (item: T) => string, most?: number): string;
 export function formatStillSummary(pictures?: ReturnType<typeof comparePictures> | string): string | null;
 export function summarizeIssues(input: {
   pictures?: ReturnType<typeof comparePictures> | string;

@@ -274,7 +274,7 @@ export const libraryTools: ToolModule = {
     },
     {
       name: "voice_check",
-      description: "Check dry narration, including trimmed takes, in playback order. Find long pauses and total gaps at joins using existing waveforms or transcript estimates. No generation, edits or charges.",
+      description: "Check dry narration, including trimmed takes, in playback order. Find long pauses, total gaps at joins and ranges that cut into a sound, using existing waveforms or transcript estimates. No generation, edits or charges.",
       inputSchema: {
         type: "object",
         properties: {
@@ -484,7 +484,7 @@ export const libraryTools: ToolModule = {
           ...(timing ? { ...timing, pauses: timing.pauses.map(g => ({ ...g, ...difference(g.duration_s) })) } : { unavailable: true }),
         })),
         joins: joinTimings(takes, padding, minimum).map(j => ({ ...j, ...difference(j.total_s) })),
-        note: "Listen at these points before changing the cut. Waveform estimates use quiet peaks near -41 dBFS. Words and segments only estimate gaps in speech. Unavailable means missing access, timing or audible signal. For missing waveforms, run voice_prepare with those version_ids and check again after processing. Pause times are in the source file. Handles reflect the selected range. A negative join means speech may overlap. Check intentional holds against the actual edit.",
+        note: "Listen at these points before changing the cut. Waveform estimates use quiet peaks near -41 dBFS. Words and segments only estimate gaps in speech. Unavailable means missing access, timing or audible signal. For missing waveforms, run voice_prepare with those version_ids and check again after processing. Pause times are in the source file. Handles reflect the selected range. cuts_into_sound marks a range that starts or ends while the voice is sounding, within resolution_s. Move that edge into the nearest quiet unless the two takes run on. A negative join means speech may overlap. Check intentional holds against the actual edit.",
       };
     },
     media_inspect: async (a, ctx) => {
