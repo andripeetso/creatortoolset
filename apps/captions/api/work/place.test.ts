@@ -13,6 +13,7 @@ const { createPlacementMemo, resetPlacementTickMemo, serverMayTake } = await imp
 const { writeServerWork } = await import("./server-work");
 const { writeBalance } = await import("../lib/balance");
 const { saveEdit } = await import("../editor/store");
+const { libraryDb } = await import("../library/db");
 
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -99,5 +100,39 @@ describe("work/place per-tick placement memoization", () => {
     expect(serverMayTake(job)).toBe(true);
     resetPlacementTickMemo();
     expect(serverMayTake(job)).toBe(false);
+  });
+});
+
+describe("work/place on This Mac", () => {
+  it("the server takes a video step itself while only the Mac's own app is online (no worker runs for This Mac), and leaves it to another computer", async () => {
+    const { hostname } = await import("node:os");
+    const { deviceOf, pairDevice, saveReport, setDeviceWork, touchDevice } = await import("../lib/devices");
+    const { workWaits } = await import("./place");
+    const editId = "33333333-3333-4333-8333-333333333333";
+    await saveEdit({ id: editId, name: "Tiny Acrobatics 3", createdBy: "tinyacrobatics", workspaceId: "ws1", sources: [], createdAt: 1, updatedAt: 1, status: "draft" } as never);
+    const online = (name: string, hw: string, host: string) => {
+      const d = pairDevice("tinyacrobatics", name, "0.87.1", hw).device;
+      saveReport(d.id, { drivers: [], machine: { host } } as never);
+      setDeviceWork(d.id, { v: 1, steps: [] }); // what its long poll says (devices.ts), before any claim
+      touchDevice(d.id);
+      return deviceOf(d.id)!;
+    };
+    const own = online("Tiny Mac", "hw-own", hostname());
+    const job = makeJob(60, editId, "preview");
+    process.env.CT_SERVER = "mac";
+    try {
+      resetPlacementTickMemo();
+      expect(serverMayTake(job)).toBe(true);
+      // and its long poll is not told a step waits for a worker it never starts
+      libraryDb().prepare("INSERT INTO edit_jobs (library_id, version_id, kind, state, attempts, run_after, actor) VALUES ('ws1', ?, 'preview', 'queued', 0, 0, 'tinyacrobatics')").run(job.version_id);
+      expect(await workWaits(own)).toBe(false);
+      const other = online("Tiny Laptop", "hw-other", "tiny-laptop");
+      resetPlacementTickMemo();
+      expect(serverMayTake(job)).toBe(false);
+      expect(await workWaits(other)).toBe(true);
+    } finally {
+      process.env.CT_SERVER = "server";
+      resetPlacementTickMemo();
+    }
   });
 });
