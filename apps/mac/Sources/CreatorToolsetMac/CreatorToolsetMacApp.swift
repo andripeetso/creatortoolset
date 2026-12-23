@@ -336,6 +336,26 @@ final class UpdateWhenIdle: NSObject, ObservableObject, SPUUpdaterDelegate {
     }
 }
 
+/// How long a quit waits for the Designer to save before it asks.
+let quitWaitsForDesigner: TimeInterval = 10
+
+/// `work`'s answer, or nil once `seconds` pass without one. The work itself goes on.
+@MainActor func answer<T: Sendable>(within seconds: TimeInterval, _ work: @escaping @MainActor () async -> T) async -> T? {
+    await withCheckedContinuation { (done: CheckedContinuation<T?, Never>) in
+        var waiting = true
+        let finish: @MainActor (T?) -> Void = { value in
+            guard waiting else { return }
+            waiting = false
+            done.resume(returning: value)
+        }
+        Task { @MainActor in finish(await work()) }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(seconds))
+            finish(nil)
+        }
+    }
+}
+
 /// Whether a downloaded update may quit and relaunch the app now: the app is in the background, nothing runs in it,
 /// and nobody has touched the keyboard or the mouse for 5 minutes. In the background alone was not enough: a minute
 /// in another app (the owner, 11-11, with a release about every hour) closed this one while he was working with it,
@@ -419,11 +439,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if let designer = Self.shell?.nativeDesigner, designer.isRunning {
             Task { @MainActor in
-                if !(await designer.readyToQuit()) {
+                // nil: no answer yet (a design still opening, a slow save). The app takes no clicks or keys while
+                // a quit waits, so it asks instead of looking frozen until the Designer is done.
+                let ready = await answer(within: quitWaitsForDesigner) { await designer.readyToQuit() }
+                if ready != true {
                     NSApp.activate(ignoringOtherApps: true)
                     let alert = NSAlert()
-                    alert.messageText = "The Designer has unsaved changes."
-                    alert.informativeText = "Cancel to save your work. Quitting now may lose changes in an open tab."
+                    alert.messageText = ready == nil ? "The Designer is still working." : "The Designer has unsaved changes."
+                    alert.informativeText = (ready == nil ? "Cancel to let it finish." : "Cancel to save your work.")
+                        + " Quitting now may lose changes in an open tab."
                     alert.addButton(withTitle: "Cancel")
                     alert.addButton(withTitle: "Quit Anyway")
                     guard alert.runModal() == .alertSecondButtonReturn else {
