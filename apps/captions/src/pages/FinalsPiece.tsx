@@ -381,25 +381,32 @@ export function PieceEditor({
       setBusy(false);
     }
   };
-  // changes shown before their answer: only the newest one's answer is drawn, so an older one never takes it back
-  const newest = useRef(0);
+  // the piece as the server last had it, and the changes still on their way: when the last one is answered, that is drawn
+  const saved = useRef({ piece, at: 0 });
+  const sent = useRef({ last: 0, waiting: 0, failed: false });
   /** Runs the calls in order; whether all went through. With `next` it shows at once and nothing waits for it. */
   const run = async (calls: (() => Promise<Piece>)[], next?: Piece): Promise<boolean> => {
-    const mine = ++newest.current;
+    const mine = ++sent.current.last;
+    if (!sent.current.waiting++) saved.current = { piece, at: 0 };
     if (next) onPiece(next);
     else setBusy(true);
     setError(null);
     try {
-      let last: Piece | undefined;
-      for (const call of calls) last = await call();
-      if (last && mine === newest.current) onPiece(last);
+      for (const call of calls) {
+        const got = await call();
+        if (mine >= saved.current.at) saved.current = { piece: got, at: mine }; // an older change's late answer is dropped
+      }
       return true;
     } catch (e) {
       setError(message(e));
-      if (next && mine === newest.current) onPiece(piece);
-      else if (next) onReload();
+      sent.current.failed = true;
       return false;
     } finally {
+      if (!--sent.current.waiting) {
+        onPiece(saved.current.piece);
+        if (sent.current.failed) onReload();
+        sent.current.failed = false;
+      }
       if (!next) setBusy(false);
     }
   };
@@ -1061,7 +1068,8 @@ export function PieceEditor({
                     value={effDesc}
                     label={carousel ? "Post description" : `Post description for version ${selIndex + 1}`}
                     disabled={locked}
-                    onSave={(text) => void run([itemCall(descItem, { postDescription: text.trim() })], withItem(descItem.id, { postDescription: text.trim() }))}
+                    // not shown before the answer: taking it back would erase what was written
+                    onSave={(text) => void run([itemCall(descItem, { postDescription: text.trim() })])}
                   />
                 </div>
               {workshopLink}

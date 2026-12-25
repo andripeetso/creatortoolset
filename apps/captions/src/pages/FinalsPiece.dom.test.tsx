@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router";
 import type { AssetCard, Piece, PieceItem } from "@contracts/library";
-import { addPieceItem, describeFinalsPiece, getAsset, reorderPieceItems, uploadFile } from "@/lib/library";
+import { addPieceItem, describeFinalsPiece, getAsset, patchPieceItem, renamePiece, reorderPieceItems, uploadFile } from "@/lib/library";
 import { PieceEditor } from "./FinalsPiece";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -15,6 +15,8 @@ vi.mock("@/lib/library", async (real) => ({
   getAsset: vi.fn(),
   addPieceItem: vi.fn(),
   reorderPieceItems: vi.fn(),
+  patchPieceItem: vi.fn(),
+  renamePiece: vi.fn(),
   describeFinalsPiece: vi.fn(),
   getFinalsDescribeStatus: vi.fn(async () => ({ status: "idle", targets: [], completed: [] })),
   postHints: vi.fn(async () => []), // the Posts card's suggestions have their own test (FinalsPosts.dom.test.tsx)
@@ -422,5 +424,55 @@ describe("PieceEditor interactions", () => {
     await act(async () => writeAllBtnAfter.click());
     expect(describeFinalsPiece).toHaveBeenLastCalledWith("pce_desc", { all: true, rewrite: false, sessionId: "ses_1" });
     expect(describeFinalsPiece).toHaveBeenCalledTimes(2);
+  });
+
+  describe("a refused save", () => {
+    const initial: Piece = { id: "pce_1", label: "Promo", collectionId: "col_f", createdBy: "owner", items: [item("i1", "v1", 1, "First")] };
+    const field = (label: string) => host.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[aria-label^="${label}"]`)!;
+    const write = async (label: string, text: string) => {
+      const el = field(label);
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value")!.set!.call(el, text);
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => void el.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
+    };
+    const open = async () => {
+      function Harness() {
+        const [p, setP] = useState(initial);
+        return <PieceEditor libraryId="lib_tiny" piece={p} cards={[card("v1", "First")]} onPiece={setP} onGone={() => {}} />;
+      }
+      activeRoot = createRoot(host);
+      await act(async () => activeRoot!.render(<Harness />));
+    };
+
+    it("keeps the post description that was written", async () => {
+      vi.mocked(patchPieceItem).mockRejectedValueOnce(new Error("Network down"));
+      await open();
+      await write("Post description", "A long new caption");
+      expect(host.textContent).toContain("Network down");
+      expect(field("Post description").value).toBe("A long new caption");
+    });
+
+    it("of two changes in a row leaves neither on screen, and one that went through stays", async () => {
+      const first = deferred<Piece>();
+      const second = deferred<Piece>();
+      vi.mocked(renamePiece).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+      await open();
+      await write("Piece name", "One");
+      await write("Piece name", "Two");
+      await act(async () => first.reject(new Error("Network down")));
+      await act(async () => second.reject(new Error("Network down")));
+      expect(field("Piece name").value).toBe("Promo");
+
+      const saved = deferred<Piece>();
+      const refused = deferred<Piece>();
+      vi.mocked(renamePiece).mockReturnValueOnce(saved.promise).mockReturnValueOnce(refused.promise);
+      await write("Piece name", "One");
+      await write("Piece name", "Two");
+      await act(async () => refused.reject(new Error("Network down")));
+      await act(async () => saved.resolve({ ...initial, label: "One" }));
+      expect(field("Piece name").value).toBe("One");
+    });
   });
 });

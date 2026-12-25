@@ -823,13 +823,14 @@ export default function FinalsPage() {
     { own: true },
   );
   const refreshShown = shown.refresh;
+  const readAgain = shown.refreshAfterWrite; // never joins a read from before the refusal, whose answer is dropped
   // a refusal is said over the page, wherever it is scrolled to; the list then shows what the server has
   const refused = useCallback(
     (e: unknown) => {
       toast.error(message(e));
-      void refreshShown().catch(() => {});
+      void readAgain().catch(() => {});
     },
-    [refreshShown],
+    [readAgain],
   );
   // a posting on the piece's winner (else its first version); Undo takes it out again
   const post = useCallback(
@@ -881,18 +882,24 @@ export default function FinalsPage() {
       onStack: (into, from) => {
         const before = savedPieces(lib);
         const ids = from.map((p) => p.id);
-        const all = [into.id, ...ids];
-        void changeFinals(lib, all, stacked(into.id, ids), async () => {
-          for (const id of ids) await mergePiece(lib, into.id, id);
-        }).then(
-          () =>
-            undoable("pieces stacked", () =>
-              changeFinals(lib, all, restored(before, all), async () => {
-                for (const id of [...ids].reverse()) await restorePiece(lib, id);
-              }).catch(refused),
-            ),
-          refused,
-        );
+        const done: string[] = []; // a refusal part way leaves these stacked: Undo is for them
+        const undo = () => {
+          const all = [into.id, ...done];
+          undoable("pieces stacked", () =>
+            changeFinals(lib, all, restored(before, all), async () => {
+              for (const id of [...done].reverse()) await restorePiece(lib, id);
+            }).catch(refused),
+          );
+        };
+        void changeFinals(lib, [into.id, ...ids], stacked(into.id, ids), async () => {
+          for (const id of ids) {
+            await mergePiece(lib, into.id, id);
+            done.push(id);
+          }
+        }).then(undo, (e: unknown) => {
+          refused(e);
+          if (done.length) undo();
+        });
       },
       onMove: (going, folderId) => {
         const was = new Map(going.map((p) => [p.id, p.folderId ?? null]));
