@@ -103,3 +103,22 @@ it("the email and the join page name the workspaces the invite gives and the ser
   await call("POST", "/api/workspace/invites", cookie, { email: "di@example.com" });
   expect(sent[1]!.text).toContain("work in tools.example.com.");
 });
+
+it("a used link says so: a member who opens it again is in, anyone else can't join with it, and it leaves the pending list", async () => {
+  const cookie = await login();
+  const { invite, token } = (await (await call("POST", "/api/workspace/invites", cookie, {})).json()) as { invite: { id: string }; token: string };
+  const url = `/api/auth/invite/${token}`;
+  const pending = async () => ((await (await call("GET", "/api/workspace", cookie)).json()) as { invites: { id: string }[] }).invites.some((i) => i.id === invite.id);
+  // the owner trying their own link does not use it up
+  expect((await call("POST", url, cookie, {})).status).toBe(200);
+  expect(await pending()).toBe(true);
+
+  const joined = await call("POST", url, undefined, { name: "Ed", username: "ed", password: "ed-secret-123" });
+  const ed = (joined.headers.get("set-cookie") ?? "").split(";")[0];
+  expect(await (await call("GET", url, ed)).json()).toMatchObject({ used: true, member: true, signedInAs: "ed" });
+  expect(await (await call("GET", url)).json()).toMatchObject({ used: true, member: false });
+  expect((await call("POST", url, ed, {})).status).toBe(200);
+  expect((await call("POST", url, undefined, { name: "Flo", username: "flo", password: "flo-secret-12" })).status).toBe(410);
+  expect((await import("./users")).findUser("flo")).toBeNull();
+  expect(await pending()).toBe(false);
+});

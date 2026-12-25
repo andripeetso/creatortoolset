@@ -652,7 +652,7 @@ function InviteDialog({
       <SettingsDialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle>New invite</DialogTitle>
-          <DialogDescription>{!link ? "The link works for 7 days." : sentTo ? `Emailed to ${sentTo}.` : "The link is shown only once."}</DialogDescription>
+          <DialogDescription>{!link ? "For one person. The link works for 7 days." : sentTo ? `Emailed to ${sentTo}.` : "The link is shown only once."}</DialogDescription>
         </DialogHeader>
         {mail && !link && (
           <Input
@@ -670,6 +670,7 @@ function InviteDialog({
           <div className="space-y-1.5">
             <p className="text-xs text-muted-foreground">Workspaces</p>
             <WorkspaceSwitches check brands={brands} given={given} who="the invite" onChange={setGiven} />
+            {given.length === 0 && <p className="text-xs text-muted-foreground">Tick at least one, or they join with none of your workspaces.</p>}
           </div>
         )}
         {link && <code className="block truncate rounded-md border border-border/60 bg-muted/40 px-3 py-2 text-xs">{link}</code>}

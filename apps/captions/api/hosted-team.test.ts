@@ -61,7 +61,7 @@ describe("hosted team", () => {
 
   it("an invite works once", async () => {
     const again = await call("POST", `/api/auth/invite/${token}`, undefined, { username: "bo", password: "secret2" });
-    expect(again.status).toBe(404);
+    expect(again.status).toBe(410);
     expect(findUser("bo")).toBeNull();
   });
 

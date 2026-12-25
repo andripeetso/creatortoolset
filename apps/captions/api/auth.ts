@@ -821,7 +821,8 @@ authApp.patch("/account", async (c) => {
 /**
  * Invite links, /join/<token> (contracts/workspaces.ts). Hosted mode only: boot.ts mounts this app under /api/auth
  * there. Public, the token is the key. GET says which team; POST joins as the account signed in here, or makes a new
- * account (username + password), signs it in and joins it. A new account starts with the plug-ins' default-off gates
+ * account (username + password), signs it in and joins it. A first Google, Apple or GitHub sign-in started on the join
+ * page makes the account and joins it too (sign-in.ts finish). A new account starts with the plug-ins' default-off gates
  * (createUser), so a member never gets a plug-in's default-off gate by joining.
  */
 export const inviteApp = new Hono();
@@ -838,6 +839,8 @@ inviteApp.get("/invite/:token", async (c) => {
     server,
     invitedBy: findUser(found.invite.createdBy)?.displayName || found.invite.createdBy,
     expired: found.invite.expiresAt <= Date.now(),
+    used: found.used,
+    ...(found.workspace.signInWith?.length ? { signInWith: found.workspace.signInWith } : {}),
     signedInAs: me?.username ?? null,
     member: !!me && !!memberIn(found.workspace, me.username),
   };
@@ -853,7 +856,8 @@ inviteApp.post("/invite/:token", async (c) => {
   const b: { username?: unknown; password?: unknown; name?: unknown } = user ? {} : await c.req.json<{ username?: unknown; password?: unknown; name?: unknown }>().catch(() => ({}));
   const found = INVITE_TOKEN_RE.test(token) ? inviteByToken(token) : null;
   if (!found) return c.json({ error: "This invite link is not valid. Ask for a new one." }, 404);
-  if (found.invite.expiresAt <= Date.now()) return c.json({ error: "This invite link has expired. Ask for a new one." }, 410);
+  if (user && memberIn(found.workspace, user.username)) return c.json({ ok: true, username: user.username });
+  if (found.closed) return c.json({ error: found.closed }, 410);
   if (!user) {
     const username = typeof b.username === "string" ? b.username.trim().toLowerCase() : "";
     const password = typeof b.password === "string" ? b.password : "";

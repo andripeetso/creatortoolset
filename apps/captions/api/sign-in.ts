@@ -4,15 +4,17 @@ import { createHash, createPrivateKey, randomBytes, sign as cryptoSign } from "n
 import { APP_CHALLENGE, clientAddress, getSessionUser, mintAppCode, passwordsOff, setLoginCookie, type AuthVars } from "./auth";
 import { writeFileSync, readFileSync, renameSync } from "node:fs";
 import path from "node:path";
+import { joinToken } from "../contracts/workspaces";
 import { env, hasTeam } from "./lib/env";
 import { escHtml, plainPage } from "./lib/plain-page";
-import { SIGNIN_NAME, bumpUsage, createUser, findByIdentity, findByLogin, findUser, isSignInProvider, linkIdentity, refreshPicture, type SignInProvider, type UserRecord } from "./users";
+import { acceptInvite, inviteByToken } from "./lib/workspaces";
+import { SIGNIN_NAME, bumpUsage, createUser, findByIdentity, findByLogin, findUser, isSignInProvider, linkIdentity, refreshPicture, setDisplayName, type SignInProvider, type UserRecord } from "./users";
 
 /**
  * Sign in with Apple, Google and GitHub to a site account, and linking one to an account (Settings → Account). A hosted
  * Server or Cloud only (hasTeam): on This Mac there are no providers to sign in with. The keys live in the
- * server's .env only. A first sign-in with no account here is refused: an account is one the server's owner made, or an
- * invite. Only a server whose .env says SIGN_UPS=open makes an account for a newcomer (newAccountFor). The free Mac app's
+ * server's .env only. A first sign-in with no account here is refused, unless it was started on an open invite's page
+ * (/join/<token>): that makes the account and joins the team. Only a server whose .env says SIGN_UPS=open makes an account for a newcomer (newAccountFor). The free Mac app's
  * own sign-in is a separate service (a hosted plug-in), with its own state.
  *
  * Sign-in start: GET /api/account/login/<apple|google|github>?for=link|site. Callbacks: /api/auth/<kind>/callback. A
@@ -266,15 +268,13 @@ signInStartApp.get("/login/:kind", (c, next) => {
     if (!me || !findUser(me.username)) return c.json({ error: "Sign in with an account first" }, 401);
     mode = { type: "link", username: me.username };
   } else if (forWhat === "site") {
+    const back = backPath(c.req.query("next"));
     if (c.req.query("app") === "1") {
       // an app's sign-in: refused outright without a challenge, never turned into a browser's sign-in
       const challenge = c.req.query("challenge") ?? "";
       if (!APP_CHALLENGE.test(challenge)) return c.json({ error: "The app's sign-in challenge is missing" }, 400);
-      mode = { type: "site", app: challenge };
-    } else {
-      const back = backPath(c.req.query("next"));
-      mode = back ? { type: "site", back } : { type: "site" };
-    }
+      mode = { type: "site", app: challenge, ...(back ? { back } : {}) };
+    } else mode = back ? { type: "site", back } : { type: "site" };
   } else return next();
   const origin = originOf(c);
   const redirect = `${origin}/api/auth/${kind}/callback`;
@@ -436,15 +436,22 @@ const EXPIRED = plainPage("That sign-in expired", "Start it again from Creator T
 /** The account's own session came along (`withCookie`), or the way back is a cross-site POST that never carries one. */
 const sessionHere = (c: Context, username: string) => getSessionUser(c.req.header("cookie"))?.username === username;
 
+/** The invite this sign-in was started for, if any: on its own page, or on the login screen that page sends to (/?next=/join/…). */
+function inviteOf(mode: Mode): string | null {
+  if (mode.type !== "site" || !mode.back) return null;
+  const at = new URL(mode.back, "http://here");
+  return joinToken(at.pathname) ?? joinToken(at.searchParams.get("next") ?? "");
+}
+
 /**
- * Where a failed sign-in goes: the login screen (an app's sign-in: the app's own link, with the same words), or
+ * Where a failed sign-in goes: the login screen, or the invite's page it started on (an app's sign-in: the app's own link, with the same words), or
  * Settings → Account for a link. A link whose way back reached a browser without that account's session (the Mac app
  * finishes sign-ins in the system browser) gets a plain page, since Settings would only show that browser the login
  * screen.
  */
 const failTo = (c: Context, mode: Mode, withCookie = false) => (msg: string) =>
   mode.type !== "link"
-    ? c.redirect(`${mode.app ? APP_LINK : "/login"}?error=${encodeURIComponent(msg)}`)
+    ? c.redirect(`${mode.app ? APP_LINK : inviteOf(mode) ? `/join/${inviteOf(mode)}` : "/login"}?error=${encodeURIComponent(msg)}`)
     : withCookie && !sessionHere(c, mode.username)
       ? htmlPage(c, plainPage("That didn't link", `${escHtml(msg)}. Go back to Creator Toolset and try again.`), 400)
       : c.redirect(`/settings/account?signin=${encodeURIComponent(msg)}`);
@@ -506,10 +513,17 @@ function finish(c: Context, mode: Mode, who: Who, withCookie: boolean) {
     return c.redirect(`/settings/account?linked=${kind}`);
   }
   const known = findByIdentity(kind, who.sub);
-  // closed unless the server's owner opened it: nobody gets an account here just by signing in
-  if (!known && process.env.SIGN_UPS !== "open") return fail(`There is no account here for that sign-in. Sign in another way, then add ${SIGNIN_NAME[kind]} in Settings → Account`);
+  const token = known ? null : inviteOf(mode);
+  const invite = token ? inviteByToken(token) : null;
+  if (invite?.closed) return fail(invite.closed);
+  // closed unless the server's owner opened it or invited them: nobody gets an account here just by signing in
+  if (!known && !invite && process.env.SIGN_UPS !== "open") return fail(`There is no account here for that sign-in. Sign in another way, then add ${SIGNIN_NAME[kind]} in Settings → Account`);
   if (known) refreshPicture(known, who);
-  const user = known ?? newAccountFor(who);
+  const user = known ?? newAccountFor(who, invite?.workspace.plan === "team" ? "team" : "user");
+  if (token && invite) {
+    if (who.name) setDisplayName(user, who.name); // what the team sees
+    acceptInvite(token, user.username);
+  }
   // an app started this sign-in: no cookie for the sign-in sheet; the app swaps this code for its own session
   if (mode.app) return c.redirect(`${APP_LINK}?code=${mintAppCode(user, mode.app)}`);
   setLoginCookie(c, user);
@@ -521,14 +535,14 @@ function finish(c: Context, mode: Mode, who: Who, withCookie: boolean) {
  * The account for a first sign-in with no account here: named from the person's name (else their email's first part),
  * with a password nobody knows, so the password form only works once they set one in Settings → Account.
  */
-function newAccountFor(who: Who) {
+function newAccountFor(who: Who, role: "team" | "user") {
   const from = (who.name || who.email.split("@")[0] || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 20);
   const base = from.length >= 2 ? from : "creator";
   for (let i = 1; i <= 100; i++) {
     const name = i === 1 ? base : `${base}-${i}`;
     if (findUser(name) || findByLogin(name)) continue;
     try {
-      const user = createUser(name, randomBytes(24).toString("base64url"), { role: "user" });
+      const user = createUser(name, randomBytes(24).toString("base64url"), { role });
       linkIdentity(user, who);
       return user;
     } catch {

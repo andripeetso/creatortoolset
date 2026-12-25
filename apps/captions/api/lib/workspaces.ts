@@ -64,6 +64,8 @@ export interface WorkspaceMember extends Member {
 
 interface StoredInvite extends Invite {
   tokenHash: string;
+  /** when somebody joined with it: kept (as an expired one is), so the link can say it was used */
+  usedAt?: number;
   rbacRole?: WorkspaceRbacRole;
   workspaceRoles?: Record<string, WorkspaceAccessGrant>;
 }
@@ -727,15 +729,16 @@ export function createInvite(
 }
 
 const publicInvite = (i: StoredInvite): Invite => {
-  const { tokenHash, ...rest } = i;
+  const { tokenHash, usedAt, ...rest } = i;
   void tokenHash;
+  void usedAt;
   return rest;
 };
 
-/** Open invites of a workspace (expired ones are left out). */
+/** Open invites of a workspace (expired and used ones are left out). */
 export function invitesOf(w: Workspace): Invite[] {
   const now = Date.now();
-  return store().invites.filter((i) => i.workspaceId === w.id && i.expiresAt > now).map(publicInvite);
+  return store().invites.filter((i) => i.workspaceId === w.id && !i.usedAt && i.expiresAt > now).map(publicInvite);
 }
 
 export function revokeInvite(w: Workspace, id: string): boolean {
@@ -747,12 +750,18 @@ export function revokeInvite(w: Workspace, id: string): boolean {
   return true;
 }
 
-/** The invite behind a link, expired or not; null when there is none (or its workspace is gone). */
-export function inviteByToken(token: string): { invite: Invite; workspace: Workspace } | null {
+/** The invite behind a link, and why it lets nobody in any more (`closed`); null when there is none (or its workspace is gone). */
+export function inviteByToken(token: string): { invite: Invite; workspace: Workspace; used: boolean; closed: string | null } | null {
   const hash = sha256(token);
   const i = store().invites.find((x) => x.tokenHash === hash);
   const w = i && workspaceById(i.workspaceId);
-  return i && w ? { invite: publicInvite(i), workspace: w } : null;
+  if (!i || !w) return null;
+  const closed = i.usedAt
+    ? "This invite link was already used. Ask for a new one."
+    : i.expiresAt <= Date.now()
+      ? "This invite link has expired. Ask for a new one."
+      : null;
+  return { invite: publicInvite(i), workspace: w, used: !!i.usedAt, closed };
 }
 
 export const workspaceById = (id: string): Workspace | null => store().workspaces.find((w) => w.id === id) ?? null;
@@ -795,31 +804,32 @@ export function updateInvite(
 
 /**
  * Use an invite: the account joins with the invite's AI route, per-workspace role, tool switches (`off`/`read`)
- * and scripts stored on the workspace membership — never mutating global users.json. The link works once.
+ * and scripts stored on the workspace membership — never mutating global users.json. The link works once; a member who
+ * opens one (the owner trying their own link) uses nothing up.
  */
 export function acceptInvite(token: string, username: string): Workspace {
   const hash = sha256(token);
   const stored = store().invites.find((x) => x.tokenHash === hash);
   const workspace = stored && workspaceById(stored.workspaceId);
   if (!stored || !workspace) throw new Error("This invite link is not valid. Ask for a new one.");
-  if (stored.expiresAt <= Date.now()) throw new Error("This invite link has expired. Ask for a new one.");
-  if (!memberIn(workspace, username)) {
-    const member: WorkspaceMember = {
-      username,
-      role: "member",
-      ...(stored.rbacRole ? { rbacRole: stored.rbacRole } : {}),
-      ai: stored.ai,
-      budgetUsd: stored.budgetUsd,
-      joinedAt: Date.now(),
-      ...(stored.scripts ? { scripts: true } : {}),
-      ...(stored.workspaces?.length ? { workspaces: stored.workspaces } : {}),
-      ...(stored.workspaceRoles && Object.keys(stored.workspaceRoles).length ? { workspaceRoles: stored.workspaceRoles } : {}),
-      ...(stored.off?.length ? { off: cleanOff(stored.off) } : {}),
-      ...(stored.read?.length ? { read: cleanRead(stored.read) } : {}),
-    };
-    workspace.members.push(member);
-  }
-  store().invites = store().invites.filter((i) => i.id !== stored.id);
+  if (memberIn(workspace, username)) return workspace;
+  const closed = inviteByToken(token)?.closed;
+  if (closed) throw new Error(closed);
+  const member: WorkspaceMember = {
+    username,
+    role: "member",
+    ...(stored.rbacRole ? { rbacRole: stored.rbacRole } : {}),
+    ai: stored.ai,
+    budgetUsd: stored.budgetUsd,
+    joinedAt: Date.now(),
+    ...(stored.scripts ? { scripts: true } : {}),
+    ...(stored.workspaces?.length ? { workspaces: stored.workspaces } : {}),
+    ...(stored.workspaceRoles && Object.keys(stored.workspaceRoles).length ? { workspaceRoles: stored.workspaceRoles } : {}),
+    ...(stored.off?.length ? { off: cleanOff(stored.off) } : {}),
+    ...(stored.read?.length ? { read: cleanRead(stored.read) } : {}),
+  };
+  workspace.members.push(member);
+  stored.usedAt = Date.now();
   persist();
   return workspace;
 }

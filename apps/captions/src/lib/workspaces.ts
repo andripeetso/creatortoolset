@@ -35,8 +35,7 @@ export const joinWithInvite = (token: string, account?: { name: string; username
 
 export const inviteUrl = (token: string) => `${window.location.origin}/join/${token}`;
 
-/** An invite link's path: /join/<token>. */
-export const joinToken = (pathname: string): string | null => /^\/join\/([a-f0-9]{40})\/?$/.exec(pathname)?.[1] ?? null;
+export { joinToken } from "@contracts/workspaces";
 
 /**
  * A member's `off` list after one switch in the Tools dialog: `id` added or taken out, every other entry kept. The list

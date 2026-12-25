@@ -123,6 +123,10 @@ export interface InviteInfo {
   server: string;
   invitedBy: string;
   expired: boolean;
+  /** somebody joined with it: it works once */
+  used: boolean;
+  /** the only sign-ins the team takes (Workspace.signInWith); unset = any way */
+  signInWith?: Workspace["signInWith"];
   /** the account already signed in on this browser, if any */
   signedInAs: string | null;
   /** already a member: nothing to accept */
@@ -133,6 +137,8 @@ export interface InviteInfo {
 export const INVITE_DAYS = 7;
 /** Invite tokens in links: /join/<token>. */
 export const INVITE_TOKEN_RE = /^[a-f0-9]{40}$/;
+/** An invite link's path: /join/<token>. */
+export const joinToken = (pathname: string): string | null => /^\/join\/([a-f0-9]{40})\/?$/.exec(pathname)?.[1] ?? null;
 
 /**
  * What deleting a workspace (the brand, a Workshop project: DELETE /api/workshop/projects/:id) deletes with it, from

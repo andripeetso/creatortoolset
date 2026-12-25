@@ -298,6 +298,51 @@ describe("first sign-in (hosted mode, GitHub faked): refused unless the server o
     expect(findByIdentity("github", "5151")).toBeNull();
   });
 
+  it("started for an open invite, makes the account and joins the team; a used invite lets nobody else in", async () => {
+    const { createInvite, inviteByToken, memberIn, workspaceOf } = await import("./lib/workspaces");
+    const { env } = await import("./lib/env");
+    const team = workspaceOf(env.adminUsername)!;
+    const person = (id: number) =>
+      vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) =>
+        String(input) === "https://api.github.com/user" ? Response.json({ id, login: `gh-${id}`, name: `Guest ${id}` }) : fakeGitHub(input)) as typeof fetch);
+    const from = async (next: string, app = "") => {
+      const start = await app_(`/api/account/login/github?for=site${app}&next=${encodeURIComponent(next)}`);
+      return app_(`/api/auth/github/callback?code=good-code&state=${new URL(start.headers.get("location")!).searchParams.get("state")!}`);
+    };
+    const app_ = (url: string) => app.request(url);
+    const invite = () => createInvite(team, { username: env.adminUsername, role: "owner" }, {}).token;
+
+    // on the invite's page
+    const token = invite();
+    person(6001);
+    const back = await from(`/join/${token}`);
+    expect(back.headers.get("location")).toBe(`/join/${token}`);
+    expect(cookieOf(back)).toMatch(/=/);
+    const user = findByIdentity("github", "6001")!;
+    expect(user.displayName).toBe("Guest 6001");
+    expect(memberIn(workspaceOf(env.adminUsername)!, user.username)).toBeTruthy();
+    expect(inviteByToken(token)?.used).toBe(true);
+
+    // the same link, someone else: told on the invite's page, no account
+    person(6002);
+    const late = await from(`/join/${token}`);
+    expect(decodeURIComponent(late.headers.get("location")!)).toMatch(new RegExp(`^/join/${token}\\?error=This invite link was already used`));
+    expect(findByIdentity("github", "6002")).toBeNull();
+
+    // on the login screen the invite's page sends to, and in the Mac app's sheet
+    expect(cookieOf(await from(`/?next=${encodeURIComponent(`/join/${invite()}`)}`))).toMatch(/=/);
+    expect(findByIdentity("github", "6002")).toBeTruthy();
+    person(6003);
+    const sheet = await from(`/join/${invite()}`, `&app=1&challenge=${"a".repeat(43)}`);
+    expect(sheet.headers.get("location")).toMatch(/^creatortoolset:\/\/signin\?code=/);
+    expect(findByIdentity("github", "6003")).toBeTruthy();
+
+    // a made-up token is no invite
+    person(6004);
+    expect((await from(`/join/${"0".repeat(40)}`)).headers.get("location")).toContain("error=");
+    expect(findByIdentity("github", "6004")).toBeNull();
+  });
+
   it("with SIGN_UPS=open, makes the account on the first sign-in, named from the person (a taken name takes the next)", async () => {
     process.env.SIGN_UPS = "open";
     createUser("ada-tiny", "adapass12", { role: "user" });
