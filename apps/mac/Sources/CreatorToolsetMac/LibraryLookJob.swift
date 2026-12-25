@@ -47,6 +47,20 @@ struct LibraryLookJob {
     /// The app supplies its selected Download location. Tests keep all files in the fixture's scratch folder.
     var downloadFolder: (() throws -> URL)?
 
+    /// A crash releases the file lock even when the job never reaches its cleanup.
+    static func removeAbandonedDownloads(in folder: URL) {
+        let fm = FileManager.default
+        for file in (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [] {
+            let name = file.lastPathComponent
+            guard name.hasPrefix("input-"), name.hasSuffix(".mp4"),
+                  UUID(uuidString: String(name.dropFirst(6).dropLast(4))) != nil else { continue }
+            let fd = open(file.path, O_RDONLY | O_EXLOCK | O_NONBLOCK | O_NOFOLLOW)
+            guard fd >= 0 else { continue } // a running download holds its lock
+            defer { close(fd) }
+            unlink(file.path)
+        }
+    }
+
     /// What this Mac keeps of a version: the stretches its sheets show, and the sheets.
     struct Kept: Codable, Equatable {
         struct Sheet: Codable, Equatable {
@@ -77,12 +91,21 @@ struct LibraryLookJob {
             let download = step.options["downloadBytes"] != nil && (stretches.isEmpty || !same() || watch > 0)
             let scratch = download ? try downloadFolder?() ?? folder : folder
             let temporary = scratch.appendingPathComponent("input-\(UUID().uuidString).mp4")
-            defer { if download { try? FileManager.default.removeItem(at: temporary) } }
+            var inputLock: Int32 = -1
+            defer {
+                if inputLock >= 0 {
+                    try? FileManager.default.removeItem(at: temporary)
+                    close(inputLock)
+                }
+            }
             if download {
                 guard let size = Int64(step.options["downloadBytes"] ?? ""), size > 0 else {
                     throw LibraryLookRefused(why: "The video size is missing.")
                 }
                 try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+                Self.removeAbandonedDownloads(in: scratch)
+                inputLock = open(temporary.path, O_RDWR | O_CREAT | O_EXCL | O_EXLOCK | O_NONBLOCK, 0o600)
+                guard inputLock >= 0 else { throw LibraryLookRefused(why: "Could not create a temporary video in the Download location.") }
                 if let free = ProxyCacheMove.freeSpace(scratch), free < size {
                     throw LibraryLookRefused(why: "Not enough space in the Download location for shot descriptions.")
                 }

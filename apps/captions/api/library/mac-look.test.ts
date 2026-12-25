@@ -28,7 +28,7 @@ const { enqueueJob } = await import("./jobs");
 const { tick } = await import("./worker");
 const { stretchesOf } = await import("./stretches");
 const { MAC_WAITS, queueLook } = await import("./shots");
-const { dropLeftCopies, LOOK_BYTES_MAX, macLookJob, takeMacSheets, TOO_BIG } = await import("./mac-look");
+const { dropLeftCopies, LOOK_BYTES_MAX, lookDownload, macLookJob, takeMacSheets, TOO_BIG } = await import("./mac-look");
 const { deviceOf } = await import("../lib/devices");
 const { emptyKept, keptView } = await import("../kept");
 const { aiFor } = await import("../ai-complete");
@@ -113,6 +113,34 @@ describe("a look of a file kept on a Mac", () => {
     expect(job(v)).toMatchObject({ state: "queued", attempts: 1, error: "The file is not on this Mac at /Users/tiny/ast-m-01.mov." });
     expect((await claim())!.options!.version).toBe(later);
     libraryDb().prepare("DELETE FROM jobs WHERE version_id IN (?, ?, ?)").run(v, elsewhere, later);
+  });
+
+  it("falls back from a stale path to the smaller server copy without spending a retry", async () => {
+    const { writeServerWork, readServerWork } = await import("../work/server-work");
+    const before = readServerWork();
+    const db = libraryDb();
+    const v = await seed("ast-m-moved");
+    const take = async () => (await (await post("/api/devices/relay/editor/claim", { kinds: ["library-look", "library-look-download"] })).json() as { job: DeviceJob | null }).job;
+    try {
+      writeServerWork({ on: false });
+      db.prepare("UPDATE asset_versions SET source_key = 'hosted/moved', bytes = 80 WHERE id = ?").run(v);
+      db.prepare("INSERT INTO derivatives (version_id, kind, storage_key, bytes) VALUES (?, 'proxy', 'hosted/small', 8)").run(v);
+      expect(lookDownload(v, true)?.key).toBe("hosted/small");
+      expect(lookDownload(v, false)?.bytes).toBe(8);
+      const first = await take();
+      expect(first?.options?.path).toBe("/Users/tiny/ast-m-moved.mov");
+      await post(road(first!.id) + "/fail", { error: "The file is not on this Mac at /Users/tiny/ast-m-moved.mov." });
+      expect(job(v)).toMatchObject({ state: "queued", attempts: 0 });
+      await runLooks();
+      expect((await take())?.options).toMatchObject({ version: v, downloadBytes: "8" });
+      expect(job(v).attempts).toBe(1);
+      db.prepare("UPDATE derivatives SET bytes = 100 WHERE version_id = ?").run(v);
+      expect(lookDownload(v, true)?.key).toBe("hosted/moved");
+      expect(lookDownload(v, false)?.key).toBe("hosted/small");
+    } finally {
+      writeServerWork(before ?? { on: false });
+      db.prepare("DELETE FROM jobs WHERE version_id = ?").run(v);
+    }
   });
 
   it("only serves a temporary download to the computer holding the permitted claim and honours revocation", async () => {

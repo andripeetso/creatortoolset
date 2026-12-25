@@ -124,6 +124,23 @@ final class LibraryLookTests: XCTestCase {
         XCTAssertEqual(more, [["sheet"], ["done", "format"]])
     }
 
+    func testRestartRemovesOnlyAbandonedShotDownloads() throws {
+        let dir = testFolder("look-restart")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let stale = dir.appendingPathComponent("input-\(UUID().uuidString).mp4")
+        let active = dir.appendingPathComponent("input-\(UUID().uuidString).mp4")
+        let other = dir.appendingPathComponent("input-other.mp4")
+        try Data([1]).write(to: stale)
+        try Data([2]).write(to: other)
+        let fd = open(active.path, O_CREAT | O_RDWR | O_EXLOCK, 0o600)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        LibraryLookJob.removeAbandonedDownloads(in: dir)
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: dir.path)), [active.lastPathComponent, other.lastPathComponent])
+        close(fd)
+        LibraryLookJob.removeAbandonedDownloads(in: dir)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), [other.lastPathComponent])
+    }
+
     func testServerVideoIsReadInJobScratchAndRemovedEvenAfterAShortDownload() async throws {
         guard let ffmpeg = Self.ffmpeg else { throw XCTSkip("no ffmpeg on this Mac") }
         let dir = testFolder("look-download")

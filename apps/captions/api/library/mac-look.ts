@@ -6,7 +6,8 @@ import type { Device } from "../../contracts/providers";
 import type { StorageFolder } from "../../contracts/storage";
 import { allowsLibrary, balanceNow, mayClaim, takesOriginals, type WorkerSeen } from "../lib/balance";
 import { downloadsAllowFor } from "../work/offline";
-import { serverProxy, storedOriginal } from "./availability";
+import { SERVER_PROXY_SQL, STORED_ORIGINAL_SQL } from "./availability";
+import { clearMissedLocal, missedOn, noteMissedLocal } from "../work/missed-local";
 import { deviceOf, listDevices, setDeviceLooks } from "../lib/devices";
 import { wakeEditorPolls } from "../lib/mac-claude";
 import type { DeviceJobSlot } from "../lib/plugin";
@@ -224,6 +225,7 @@ export function lookHeldOn(device: string, now = Date.now()): boolean {
 }
 
 export type PlaceRow = {
+  jobId?: number;
   version_id: string;
   source_key: string;
   source_path?: string | null;
@@ -254,6 +256,7 @@ function lookFolders(owner: string): StorageFolder[] {
  * (Settings → Storage), for a server that does no video work itself (worker.ts lookOnMac). Null when it has none.
  */
 export function pathOn(device: string, r: PlaceRow, folders: StorageFolder[] = []): string | null {
+  if (missedOn(r.jobId, device)) return null;
   if (lookReach.at) return lookReach.at(device, r, folders);
   const useMac = r.source_key.startsWith("mac:") || !!r.mac_path || !r.from_path;
   const macPath = useMac ? r.mac_path : r.from_path;
@@ -280,13 +283,16 @@ export function placedOn(device: string, owner: string, r: PlaceRow, now = Date.
   return mayClaim(LIBRARY_LOOK_KIND, device, workers, balanceNow(owner), now, ONLINE_MS);
 }
 
-/** Prefer the original. A proxy-only library still has a readable picture, with its own byte count. */
+/** Either copy can supply the picture. Download the smaller usable one, respecting the original-file setting. */
 export function lookDownload(version: string, originals: boolean): Download | undefined {
-  const db = libraryDb();
-  const file = originals && storedOriginal(version)
-    ? db.prepare("SELECT source_key AS key, bytes FROM asset_versions WHERE id = ?").get(version)
-    : serverProxy(version) && db.prepare("SELECT storage_key AS key, bytes FROM derivatives WHERE version_id = ? AND kind = 'proxy'").get(version);
-  if (!file || !file.key || !Number.isSafeInteger(file.bytes) || Number(file.bytes) <= 0) return;
+  const file = libraryDb().prepare(`
+    SELECT d.storage_key AS key, d.bytes FROM asset_versions v JOIN derivatives d ON d.version_id = v.id
+     WHERE v.id = ? AND d.kind = 'proxy' AND d.bytes > 0 AND ${SERVER_PROXY_SQL}
+    UNION ALL
+    SELECT v.source_key AS key, v.bytes FROM asset_versions v
+     WHERE v.id = ? AND ? AND v.bytes > 0 AND ${STORED_ORIGINAL_SQL}
+    ORDER BY bytes LIMIT 1`).get(version, version, Number(originals));
+  if (!file?.key || !Number.isSafeInteger(file.bytes)) return;
   return { key: String(file.key), bytes: Number(file.bytes), downloaded: 0 };
 }
 
@@ -317,13 +323,12 @@ export function onTheirMac(versionId: string, owner: string | null): boolean {
 export function nextFor(device: string, owner: string) {
   const rows = libraryDb()
     .prepare(
-      `SELECT j.id, j.library_id, j.actor, ${PLACE_COLS}, v.probe FROM jobs j
+      `SELECT j.id, j.id AS jobId, j.library_id, j.actor, ${PLACE_COLS}, v.probe FROM jobs j
          JOIN asset_versions v ON v.id = j.version_id JOIN assets a ON a.id = v.asset_id
        WHERE j.kind = 'look' AND j.state = 'needs_key' AND j.error = ? AND v.created_by = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL
-       ORDER BY v.id IN (SELECT value FROM json_each(?)) DESC, j.id LIMIT 200`,
+       ORDER BY v.id IN (SELECT value FROM json_each(?)) DESC, j.id`,
     )
-    .all(MAC_WAITS, owner, JSON.stringify(firstClips())) as (PlaceRow & { id: number; library_id: string; actor: string | null; probe: string | null })[];
-  if (!rows.length) return undefined;
+    .iterate(MAC_WAITS, owner, JSON.stringify(firstClips())) as Iterable<PlaceRow & { id: number; library_id: string; actor: string | null; probe: string | null }>;
   const folders = lookFolders(owner);
   const d = deviceOf(device);
   const downloadFor = d?.owner === owner && d.kinds?.includes(LOOK_DOWNLOAD) ? downloader(d) : undefined;
@@ -458,6 +463,7 @@ export const macLookJob: DeviceJobSlot = {
     const segs = (db.prepare("SELECT seg FROM stretches WHERE version_id = ? AND source = 'ai' ORDER BY seg").all(h.versionId) as { seg: number }[]).map((r) => r.seg);
     const on = h.sheets.flatMap((s) => s.segs).sort((x, y) => x - y);
     if (!segs.length || on.join() !== segs.join()) return { error: "The sheets don't show the file's stretches: read its picture again", status: 409 };
+    clearMissedLocal(id);
     const put = db.prepare("UPDATE stretches SET ph = ? WHERE version_id = ? AND seg = ? AND source = 'ai'");
     for (const s of h.sheets) s.ph.forEach((ph, k) => ph && put.run(ph, h.versionId, s.segs[k]!));
     if (Array.isArray(b.measures)) {
@@ -516,6 +522,17 @@ export const macLookJob: DeviceJobSlot = {
     dropCopy(h.copy);
     held.delete(id);
     dropTakenLook(device, id);
+    // A saved path can outlive a move. Let a computer fetch the server copy without spending a retry on that path.
+    if (!h.download && (why.startsWith("The file is not on this Mac at ") || why.startsWith("The file is not on this computer at "))) {
+      const d = deviceOf(device);
+      if (d && listDevices((x) => x.owner === d.owner && !!x.kinds?.includes(LOOK_DOWNLOAD)).some((x) => downloader(x)(h.libraryId, h.versionId))) {
+        noteMissedLocal(id, device);
+        defer(libraryDb(), id, 0, Date.now(), "jobs", h.claim);
+        libraryChanged(h.libraryId);
+        void wakeEditorPolls();
+        return true;
+      }
+    }
     const downloading = h.download && h.download.downloaded < h.download.bytes;
     const error = downloading ? `${LOOK_DOWNLOAD_FAILED} · ${why}` : why;
     finishJob(libraryDb(), id, false, error.slice(0, 500), undefined, "jobs", h.claim);

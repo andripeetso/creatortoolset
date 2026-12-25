@@ -340,6 +340,7 @@ final class RelayRunner {
     /// Mac would take now (`editor`), and a site with such a step queued answers `{"editor": true}`; only then is the
     /// step claimed. A site that never says so is never asked.
     func serve() {
+        if let folder = try? lookDownloads() { LibraryLookJob.removeAbandonedDownloads(in: folder) }
         // First settle answers left by the previous launch. The first poll also tells
         // the server which requests we still have, so it can recover the others.
         replies.restore { id, route, body in
@@ -629,18 +630,20 @@ final class RelayRunner {
     /// Where this Mac keeps its shot description sheets for this server: one file a version (LibraryLookJob.swift).
     var looksFolder: URL { work.appendingPathComponent("looks") }
 
+    private func lookDownloads() throws -> URL {
+        let location = DownloadLocation.path()
+        if DownloadLocation.isMoving || (location == nil && DownloadLocation.chosen() != nil) {
+            throw LibraryLookRefused(why: "The Download location isn't available.")
+        }
+        return ProxyCache.root(server: api.base, location: location).appendingPathComponent(".looks")
+    }
+
     /// Shot descriptions of a file on this Mac (LibraryLookJob.swift) run on a thread of their own: reading a whole video
     /// takes minutes, and the other steps (a folder listing the assistant waits on, a transcript) go on meanwhile. The
     /// server hands this Mac one at a time and wakes its long poll for the next (mac-look.ts).
     private func startLook(_ step: EditorJob) {
         let thread = Thread { [self] in
-            let job = LibraryLookJob(api: api, step: step, folder: looksFolder, stopped: { [weak self] in self?.isStopped ?? true }, granted: granted, downloadFolder: { [api] in
-                let location = DownloadLocation.path()
-                if DownloadLocation.isMoving || (location == nil && DownloadLocation.chosen() != nil) {
-                    throw LibraryLookRefused(why: "The Download location isn't available.")
-                }
-                return ProxyCache.root(server: api.base, location: location).appendingPathComponent(".looks")
-            })
+            let job = LibraryLookJob(api: api, step: step, folder: looksFolder, stopped: { [weak self] in self?.isStopped ?? true }, granted: granted, downloadFolder: lookDownloads)
             if case .failed(let why) = job.run().end { AppLog.write("shot descriptions: step \(step.id) failed: \(why)") }
         }
         thread.qualityOfService = .utility

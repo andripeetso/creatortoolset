@@ -29,7 +29,8 @@ import { deviceOf, isOnline, isThisMachine, listDevices, seenLately } from "../l
 import { folderFor, hostPath } from "../lib/storage";
 import { libraryChanged } from "../library/access";
 import { libraryDb } from "../library/db";
-import { firstClips, NOT_TRASHED, type JobRow } from "../library/jobs";
+import { missedOn } from "./missed-local";
+import { NOT_TRASHED, type JobRow } from "../library/jobs";
 import { lookDownload, lookHeldOn, placedOn, tookLookAfter, type PlaceRow } from "../library/mac-look";
 import { OWN, placesFor } from "../library/places";
 import { NOT_FINISHED_JOB } from "../library/query";
@@ -139,7 +140,6 @@ class Ctx {
   private readonly fileForCache = new Map<string, FileAt | null>();
   private readonly openJobs = new Map<string, JobRow | null>();
   private readonly queuedIdsByDev = new Map<string, Set<number>>();
-  private readonly lookWindowByOwner = new Map<string, Set<number>>();
   private readonly newerMaxIdCache = new Map<string, number>();
   readonly holdingSet: Set<string>;
   private readonly lookHeldCache = new Map<string, boolean>();
@@ -287,6 +287,7 @@ class Ctx {
   }
 
   pathOn(device: string, r: PlaceRow, folders: StorageFolder[]): string | null {
+    if (missedOn(r.jobId, device, this.now)) return null;
     const useMac = r.source_key.startsWith("mac:") || !!r.mac_path || !r.from_path;
     const macPath = useMac ? r.mac_path : r.from_path;
     const rawDev = useMac ? r.mac_device : r.from_device;
@@ -338,23 +339,6 @@ class Ctx {
     if (!s) {
       s = new Set(queuedFor(d, this.now, balance).map((j) => j.id));
       this.queuedIdsByDev.set(d.id, s);
-    }
-    return s;
-  }
-
-  lookWindowFor(owner: string): Set<number> {
-    let s = this.lookWindowByOwner.get(owner);
-    if (!s) {
-      const rows = libraryDb()
-        .prepare(
-          `SELECT j.id FROM jobs j
-             JOIN asset_versions v ON v.id = j.version_id JOIN assets a ON a.id = v.asset_id
-           WHERE j.kind = 'look' AND j.state = 'needs_key' AND j.error = ? AND v.created_by = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL
-           ORDER BY v.id IN (SELECT value FROM json_each(?)) DESC, j.id LIMIT 200`,
-        )
-        .all(MAC_WAITS, owner, JSON.stringify(firstClips(this.now))) as { id: number }[];
-      s = new Set(rows.map((r) => r.id));
-      this.lookWindowByOwner.set(owner, s);
     }
     return s;
   }
@@ -423,7 +407,7 @@ function heldReason(ctx: Ctx, x: Device, job: JobRow, r: LibRow): { kind: HeldKi
   if (off.has(x.id)) return { kind: "offInBalancing", line: offInBalancing(c) };
   const b = ctx.balance(x.owner);
   const isLook = job.kind === "look";
-  if (isLook && x.kinds?.includes(LOOK_DOWNLOAD) && !ctx.pathOn(x.id, { ...r, version_id: r.id }, ctx.folders(x.owner))) {
+  if (isLook && x.kinds?.includes(LOOK_DOWNLOAD) && !ctx.pathOn(x.id, { ...r, jobId: job.id, version_id: r.id }, ctx.folders(x.owner))) {
     if (x.work?.cache?.away) return { kind: "needsDisk", line: NEEDS_DISK };
     if (!allowsLibrary(b, x.id, r.library_id)) return { kind: "notThisLibrary", line: notThisLibrary(c) };
     if (!takesOriginals(b, x) && !lookDownload(r.id, false)) return { kind: "noOriginals", line: noOriginals(c) };
@@ -539,6 +523,7 @@ export function classifyJob(ctx: Ctx, job: JobRow, seenInPass = new Map<number, 
   const b = ctx.balance(owner);
 
   const pr: PlaceRow = {
+    jobId: job.id,
     version_id: r.id,
     source_key: r.source_key,
     source_path: r.source_path,
@@ -686,7 +671,7 @@ export function classifyJob(ctx: Ctx, job: JobRow, seenInPass = new Map<number, 
     (ctx.now - pickFreeAt >= STUCK_MS || ctx.tookNewerAfter(pick.id, isLook, job.id, jobSince));
 
   // A job past the computer's batch waits behind its other library work: queued, nothing for the person to change.
-  if (!isStuck || !(isLook ? ctx.lookWindowFor(owner) : ctx.queuedIdsFor(pick, b)).has(job.id)) {
+  if (!isStuck || (!isLook && !ctx.queuedIdsFor(pick, b).has(job.id))) {
     // the computer that takes it next, for the Media Library's What's made (library/made.ts)
     const out: WaitClass = { wait: "queued", device: pick.id, actor: owner };
     seenInPass.set(job.id, out);

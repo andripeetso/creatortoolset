@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createReadStream, createWriteStream, realpathSync, statSync } from "node:fs";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -62,6 +62,26 @@ export function readable(p: string, roots: string[] = machineDisks().map((d) => 
 
 type Client = ReturnType<typeof client>;
 
+const lookScratch = () => path.join(env.dataDir, "looks");
+
+/** A killed worker can't run its finally block. Older workers used only the numeric job id. */
+export async function sweepLookScratch(): Promise<void> {
+  const root = lookScratch();
+  for (const entry of await readdir(root, { withFileTypes: true }).catch(() => [])) {
+    const match = /^(\d+)(?:-(\d+))?$/.exec(entry.name);
+    if (!entry.isDirectory() || !match) continue;
+    if (match[2]) {
+      try {
+        process.kill(Number(match[2]), 0); // still in use by a running worker
+        continue;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ESRCH") continue;
+      }
+    }
+    await rm(path.join(root, entry.name), { recursive: true, force: true });
+  }
+}
+
 /**
  * Claims a look waiting for this computer and makes it. True when there was one. `roots`: the shares it reads (tests).
  * A refused token throws (computer.ts Unauthorized), so the worker backs off as it does for its own claims.
@@ -89,7 +109,7 @@ export async function runLook(c: Client, job: DeviceJob, roots?: string[]): Prom
   };
   // the server holds the look 5 minutes without a word
   const beat = setInterval(() => void send({ beat: true }).catch(() => {}), 60_000);
-  const dir = path.join(env.dataDir, "looks", String(job.id));
+  const dir = path.join(lookScratch(), `${job.id}-${process.pid}`);
   try {
     const o = job.options ?? {};
     if (o.format !== SHEET_FORMAT) throw new Refused("The server asks for sheets this Creator Toolset does not make: update it.");

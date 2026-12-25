@@ -22,7 +22,7 @@ import { proxySize } from "../../contracts/library";
 import { downloadInto, resolveFiles, type Progress } from "./files";
 import { cancelLibraryJob, LIBRARY_HERE, runLibraryJob, runPictureJob, scratchRoom, stopLibraryJob, sweepScratch } from "./library";
 import { processesGone } from "../library/media/run";
-import { claimLook, looksHere } from "./look";
+import { claimLook, looksHere, sweepLookScratch } from "./look";
 import { machineNow } from "./machine";
 import { turnOff, turnOn, type WorkServer } from "./on-computer";
 import { runTaskJob, taskKinds } from "./tasks";
@@ -191,6 +191,7 @@ async function claimLoop(o: WorkerOptions, jobs: Set<Promise<unknown>>): Promise
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
   await reportLeftover(o).catch((e) => console.warn("[work] leftover step:", e));
   if (only) await sweepScratch();
+  if (looksHere()) await sweepLookScratch();
   let idleSince = Date.now();
   let refusedSince: number | undefined;
   let refusedWait = 0;

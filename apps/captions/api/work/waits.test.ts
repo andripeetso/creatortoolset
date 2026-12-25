@@ -729,6 +729,26 @@ describe("G3 classes: waits.ts (CT-3a)", () => {
     }
   });
 
+  it("the worker and Activity can see a server download behind 200 clips kept on another computer", async () => {
+    const { nextFor } = await import("../library/mac-look");
+    const mac = pairDevice("tiny", "Mac Studio", "0.17.6", "hw-queue");
+    const laptop = pairDevice("tiny", "Laptop", "0.17.6", "hw-away");
+    await report(mac.token, MAC_MACHINE);
+    await claimWork(mac.token, { machine: MAC_MACHINE });
+    await post(mac.token, "/api/devices/relay/editor/claim", { kinds: [LIBRARY_LOOK_KIND, "library-look-download"] });
+    notePoll(mac.device.id, Date.now());
+    for (let i = 0; i < 200; i++) {
+      const v = addVersion({ lib: "other", sourceKey: `mac:away-${i}`, macPath: `/Users/tiny/${i}.mov`, macDevice: laptop.device.id });
+      enqueue("other", v, "look");
+    }
+    const ready = enqueue("lib_tiny", addVersion({}), "look");
+    libraryDb().prepare("UPDATE jobs SET state = 'needs_key', error = ? WHERE kind = 'look'").run(MAC_WAITS);
+    expect(nextFor(mac.device.id, "tiny")).toMatchObject({ id: ready.id, download: { bytes: 1000 } });
+    since.set(ready.id, Date.now() - STUCK_MS);
+    freeSince.set(mac.device.id, Date.now() - STUCK_MS);
+    expect(status("lib_tiny").byJob.get(ready.id)).toMatchObject({ wait: "stuck", device: mac.device.id });
+  });
+
   it("16. another person's job: look whose created_by is anna and actor tiny uses anna's computers; ownerKeeps wording", async () => {
     const annaMac = pairDevice("anna", "Anna Mac", "0.17.6", "hw-anna-16");
     await report(annaMac.token, MAC_MACHINE);
