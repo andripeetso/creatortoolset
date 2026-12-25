@@ -12,6 +12,7 @@ import { stampOf } from "../lib/workshop/context";
 import { blobs, libraryLookLevel, librarySetting, LOOK_SINCE } from "./db";
 import { whoFor, workspaceOf } from "./describe";
 import { enqueueJob, prepareFirst } from "./jobs";
+import { FINISHED } from "./query";
 import { CUTS_BY_MODEL } from "./cuts";
 import { clock, FRAME_H, FRAME_W, lookPrompt, parseRated, pictureHash, readPicture, SHEET_STRETCHES, shotsOf, shouldUseSequentialDecode, STRETCH_COLS, STRETCH_FRAMES, stretchSheet, stretchSheetsSequential, type RatedLine } from "./look";
 import { ffmpegSlot, jobSignal, spawnKillable } from "./media/run";
@@ -121,7 +122,7 @@ export function lookable(db: DatabaseSync, versionId: string, asked = false): st
     .prepare(
       `SELECT a.library_id, a.kind, a.roll, v.probe, (SELECT roll FROM descriptions d WHERE d.version_id = v.id AND d.source = 'ai') AS ai,
          IFNULL(json_extract(l.settings, '$.lookTalking'), 0) AS talking
-       FROM asset_versions v JOIN assets a ON a.id = v.asset_id JOIN libraries l ON l.id = a.library_id WHERE v.id = ?`,
+       FROM asset_versions v JOIN assets a ON a.id = v.asset_id JOIN libraries l ON l.id = a.library_id WHERE v.id = ?${asked ? "" : ` AND NOT ${FINISHED}`}`,
     )
     .get(versionId) as { library_id: string; kind: string; roll: string | null; probe: string | null; ai: string | null; talking: number } | undefined;
   // talking takes get a look only at Max (lookTalking, the flags' Max marker)
@@ -150,6 +151,7 @@ export async function sweepLook(db: DatabaseSync, now = Date.now()): Promise<boo
       `SELECT v.id, v.created_by AS actor, j.state FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
          JOIN libraries l ON l.id = a.library_id LEFT JOIN jobs j ON j.version_id = v.id AND j.kind = 'look'
        WHERE a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND a.kind = 'video' AND v.created_by IS NOT NULL
+         AND NOT ${FINISHED}
          AND (a.roll = 'b' OR (a.roll = 'a' AND IFNULL(json_extract(l.settings, '$.lookTalking'), 0)))
          AND IFNULL(json_extract(l.settings, '$.look'), 1) AND IFNULL(json_extract(v.probe, '$.duration'), 0) > ?
          AND (j.id IS NULL OR (j.state = 'needs_key' AND IFNULL(j.error, '') != ?))

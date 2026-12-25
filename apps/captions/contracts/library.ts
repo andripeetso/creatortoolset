@@ -538,6 +538,8 @@ export interface LibraryMade {
   needs?: string;
   /** files whose job for it failed (Retry); not counted in `missing` */
   failed?: number;
+  /** A user-facing cause beside Retry, never a raw error from a computer. */
+  failure?: string;
   /** files whose job for it was stopped (Stop, Cancel; Retry queues them); not counted in `missing` */
   stopped?: number;
   /** why the queued ones wait, when the person can change it or a computer is offline; `href`: where to change it */
@@ -582,11 +584,14 @@ export interface LibraryProgress {
   seconds: number;
   /** false when the library's Stop would take nothing off (what is left is made as a file comes in, MADE_KINDS `ready`): no Stop then */
   canStop?: boolean;
+  /** A single clip being downloaded for shot descriptions, in bytes. */
+  lookDownload?: { title: string; downloaded: number; bytes: number };
   /** jobs waiting for a key or an AI, with what to add */
   waiting: {
     step: LibraryStep;
     count: number;
     missing: string;
+    clip?: string;
     /** held back by the AI plan's usage limit */
     limit?: boolean;
     /** waits for the computer the files are on (shot descriptions of files kept on a Mac): `missing` says which */

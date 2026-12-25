@@ -100,7 +100,13 @@ describe("appRows", () => {
     expect(rows[0].progress).toBe(0.25);
   });
 
-  it("says library work held for a computer in the running list, and only what the person alone can change under Waiting on you", () => {
+  it("reports the actual transfer of a single shot description separately from overall preparation", () => {
+    const lookDownload = { title: "Tiny clip", downloaded: 75_000_000, bytes: 100_000_000 };
+    const rows = appRows({ libraries: [{ id: "l", uploading: null, progress: { ...progress, left: 1, clips: 1, lookDownload } }], edits: [], exports: [] });
+    expect(rows[0]).toMatchObject({ detail: "Downloading Tiny clip for shot descriptions · 100 MB · 75%", progress: 0.75 });
+  });
+
+  it("marks work held for a computer separately from what the person alone can change", () => {
     const rows = appRows({
       libraries: [{
         id: "l",

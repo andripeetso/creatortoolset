@@ -466,7 +466,7 @@ final class RelayRunner {
         return (cannotDraw ? [] : [cardsKind] + (hasFFmpeg ? [cardsAlphaKind] : []))
             + [cutoutKind, splitKind, faceBlurAutoKind, folderListKind, folderImportKind, folderBrowseKind, helperCheckKind, libraryCopyKind, lookAwayKind]
             + (speech == nil ? [] : [transcribeKind])
-            + (hasFFmpeg ? [libraryLookKind] : [])
+            + (hasFFmpeg ? [libraryLookKind, "library-look-download"] : [])
             + (anim.hasCLI ? [animatorCliKind] : [])
             + (anim.hasApp ? [animatorAppKind] : [])
     }
@@ -634,7 +634,13 @@ final class RelayRunner {
     /// server hands this Mac one at a time and wakes its long poll for the next (mac-look.ts).
     private func startLook(_ step: EditorJob) {
         let thread = Thread { [self] in
-            let job = LibraryLookJob(api: api, step: step, folder: looksFolder, stopped: { [weak self] in self?.isStopped ?? true }, granted: granted)
+            let job = LibraryLookJob(api: api, step: step, folder: looksFolder, stopped: { [weak self] in self?.isStopped ?? true }, granted: granted, downloadFolder: { [api] in
+                let location = DownloadLocation.path()
+                if DownloadLocation.isMoving || (location == nil && DownloadLocation.chosen() != nil) {
+                    throw LibraryLookRefused(why: "The Download location isn't available.")
+                }
+                return ProxyCache.root(server: api.base, location: location).appendingPathComponent(".looks")
+            })
             if case .failed(let why) = job.run().end { AppLog.write("shot descriptions: step \(step.id) failed: \(why)") }
         }
         thread.qualityOfService = .utility

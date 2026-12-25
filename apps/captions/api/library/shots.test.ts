@@ -256,6 +256,9 @@ describe("the background index", () => {
 
   it("a video with no look gets one; a talking take, one with a step still to run and one waiting for its Mac don't", async () => {
     const d = libraryDb();
+    const finished = await seed("ast-sw-final");
+    d.prepare("UPDATE assets SET filed_roll = 'none' WHERE current_version_id = ?").run(finished);
+    expect(queueLook(d, finished, "local")).toBe(false);
     const missed = await seed("ast-sw-01");
     const talking = await seed("ast-sw-02", { roll: "a" });
     const busy = await seed("ast-sw-03");
@@ -266,6 +269,7 @@ describe("the background index", () => {
     vi.mocked(completeVisionWithFallback).mockReset();
     await sweepAll();
     expect(job(missed)).toMatchObject({ state: "queued" });
+    expect(job(finished)).toBeUndefined();
     expect(job(talking)).toBeUndefined();
     expect(job(busy)).toBeUndefined(); // its description queues its look itself
     expect(job(mac)).toMatchObject({ state: "needs_key", error: MAC_WAITS });

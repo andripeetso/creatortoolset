@@ -3,7 +3,7 @@
 // server's own picture code, sends the signal and the sheets, and the look lane writes the lines from them. A path the
 // server names off the computer's shares is never read.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -123,6 +123,40 @@ describe("a look on a Linux computer's worker", () => {
     expect(found[0]!.camera).toBe("static");
     expect(found[0]!.quality).toBeGreaterThan(0);
     expect(sent.length).toBe(found.length);
+  });
+
+  it("downloads a server-only video for its look with server work off, drops the file and returns the sheets", async () => {
+    const { blobs } = await import("../library/db");
+    const { writeServerWork } = await import("./server-work");
+    const { forgetPlaces } = await import("../library/worker");
+    const { takeMacSheets } = await import("../library/mac-look");
+    const v = await seed("ast-w-server", "moo/level-1.mp4");
+    const file = path.join(dir, "for-server.mp4");
+    copyFileSync(path.join(share, "moo", "level-1.mp4"), file);
+    const size = statSync(file).size;
+    await blobs.put("video/server", file);
+    libraryDb().prepare("UPDATE asset_versions SET source_key = 'video/server', bytes = ?, mac_path = NULL, mac_device = NULL, root = NULL, root_rel = NULL WHERE id = ?").run(size, v);
+    libraryDb().prepare("UPDATE jobs SET state = 'queued', error = NULL WHERE version_id = ? AND kind = 'look'").run(v);
+    writeServerWork({ on: false });
+    try {
+      boxSeen();
+      await runLooks();
+      expect(job(v).state).toBe("queued"); // old computers can't read a remote file
+      expect(await claimLook(c, [share])).toBe(false); // announces support
+      forgetPlaces();
+      await runLooks();
+      expect(job(v)).toMatchObject({ state: "needs_key", error: MAC_WAITS });
+      expect(await macClaim()).toBeNull(); // an old Mac still only accepts a local path
+      expect(await claimLook(c, [share])).toBe(true);
+      expect(job(v)).toMatchObject({ state: "queued", error: null });
+      expect(readdirSync(path.join(dir, "data", "looks"))).toEqual([]);
+      expect(takeMacSheets(v)?.length).toBeGreaterThan(0);
+      expect(statSync(await blobs.localCopy("video/server")).size).toBe(size);
+    } finally {
+      writeServerWork({ on: true });
+      libraryDb().prepare("DELETE FROM jobs WHERE version_id = ?").run(v);
+      forgetPlaces();
+    }
   });
 
   it("refuses a path off its shares, a link out of them and anything not a video, and says why", async () => {

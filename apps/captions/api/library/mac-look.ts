@@ -1,10 +1,12 @@
 import { readFileSync } from "node:fs";
 import { mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
-import { LIBRARY_LOOK_KIND, type DeviceJob } from "../../contracts/devices";
+import { LIBRARY_LOOK_KIND, LOOK_DOWNLOAD, type DeviceJob } from "../../contracts/devices";
 import type { Device } from "../../contracts/providers";
 import type { StorageFolder } from "../../contracts/storage";
-import { balanceNow, mayClaim, type WorkerSeen } from "../lib/balance";
+import { allowsLibrary, balanceNow, mayClaim, takesOriginals, type WorkerSeen } from "../lib/balance";
+import { downloadsAllowFor } from "../work/offline";
+import { serverProxy, storedOriginal } from "./availability";
 import { deviceOf, listDevices, setDeviceLooks } from "../lib/devices";
 import { wakeEditorPolls } from "../lib/mac-claude";
 import type { DeviceJobSlot } from "../lib/plugin";
@@ -15,7 +17,7 @@ import { libraryDb, libraryLookLevel } from "./db";
 import { defer, extendLease, finishJob, firstClips } from "./jobs";
 import { FLAWS, SHEET_STRETCHES } from "./look";
 import { triesOn } from "./places";
-import { MAC_WAITS, SHEET_FORMAT, type LookSheet } from "./shots";
+import { lookAllowed, MAC_WAITS, SHEET_FORMAT, type LookSheet } from "./shots";
 import { parseSignal, storeStretches, stretchLevelOf, takeSignal } from "./stretches";
 import { WATCH_LEVELS, wantsWatch } from "./timeline";
 import { resolveDevice } from "./whereis";
@@ -41,6 +43,7 @@ import { CAMERA_MOVES, type LookLevel } from "../../contracts/library";
 
 /** How long a Mac holds a look without a word (it beats once a minute while it reads). */
 const LEASE_S = 300;
+export const LOOK_DOWNLOAD_FAILED = "Could not download the video for shot descriptions";
 /**
  * The most one look may send: its sheets' JPEGs together, all held in memory until the AI's call. About ten hours of
  * footage at 250 KB a sheet of 16 stretches; one sheet is at most JPEG_MAX.
@@ -55,7 +58,8 @@ export const TOO_BIG = "This video is too long to describe shot by shot: its she
 type Sheet = LookSheet & { ph: string[] };
 /** The looks Macs hold now, by job id: the Mac, the version, its length, and the sheets sent so far and their bytes. */
 /** `claim`: the claim the Mac took the look under (jobs.ts), so its late answers change nothing once the look is taken again. */
-const held = new Map<number, { device: string; versionId: string; libraryId: string; duration: number; level: LookLevel; sheets: Sheet[]; bytes: number; watch: boolean; copy?: string; claim: string }>();
+type Download = { key: string; bytes: number; downloaded: number };
+const held = new Map<number, { device: string; versionId: string; libraryId: string; duration: number; level: LookLevel; sheets: Sheet[]; bytes: number; watch: boolean; copy?: string; claim: string; download?: Download }>();
 /**
  * The sheets a Mac finished sending, by version, until the look lane takes them for its AI call. Only in memory: a
  * restart loses them and the look waits for the Mac again (lookOnMac), which sends the sheets it kept, its video unread.
@@ -198,7 +202,7 @@ export function takeMacSheets(versionId: string): LookSheet[] | null {
 function holding(device: string, id: number) {
   const h = held.get(id);
   if (!h || h.device !== device) return undefined;
-  if (!libraryDb().prepare("SELECT 1 FROM jobs WHERE id = ? AND state = 'running' AND lease_until >= ?").get(id, Date.now())) {
+  if (!libraryDb().prepare("SELECT 1 FROM jobs WHERE id = ? AND state = 'running' AND claim_id = ? AND lease_until >= ?").get(id, h.claim, Date.now())) {
     dropCopy(h.copy);
     held.delete(id);
     dropTakenLook(device, id);
@@ -276,13 +280,37 @@ export function placedOn(device: string, owner: string, r: PlaceRow, now = Date.
   return mayClaim(LIBRARY_LOOK_KIND, device, workers, balanceNow(owner), now, ONLINE_MS);
 }
 
-/** Whether one of `owner`'s Macs has version `versionId`'s file, so its look can wait for that Mac. */
+/** Prefer the original. A proxy-only library still has a readable picture, with its own byte count. */
+export function lookDownload(version: string, originals: boolean): Download | undefined {
+  const db = libraryDb();
+  const file = originals && storedOriginal(version)
+    ? db.prepare("SELECT source_key AS key, bytes FROM asset_versions WHERE id = ?").get(version)
+    : serverProxy(version) && db.prepare("SELECT storage_key AS key, bytes FROM derivatives WHERE version_id = ? AND kind = 'proxy'").get(version);
+  if (!file || !file.key || !Number.isSafeInteger(file.bytes) || Number(file.bytes) <= 0) return;
+  return { key: String(file.key), bytes: Number(file.bytes), downloaded: 0 };
+}
+
+function downloader(d: Device) {
+  const b = balanceNow(d.owner);
+  const enabled = downloadsAllowFor(d.owner);
+  const originals = takesOriginals(b, d);
+  return (library: string, version: string) => {
+    if (!d.kinds?.includes(LOOK_DOWNLOAD) || !d.kinds.includes(LIBRARY_LOOK_KIND) || !enabled(library) || d.work?.cache?.away ||
+        !allowsLibrary(b, d.id, library) || (b.on && b.weights[d.id] === 0)) return;
+    return lookDownload(version, originals);
+  };
+}
+
+/** Is the computer able to get the picture? A returned set of sheets always finishes, even if the computer disconnected. */
 export function onTheirMac(versionId: string, owner: string | null): boolean {
+  if (macSheetsWaiting(versionId)) return true;
   if (!owner) return false;
-  const r = libraryDb().prepare(`SELECT ${PLACE_COLS} FROM asset_versions v WHERE v.id = ?`).get(versionId) as PlaceRow | undefined;
+  const r = libraryDb().prepare(`SELECT ${PLACE_COLS}, a.library_id, v.created_by FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?`).get(versionId) as (PlaceRow & { library_id: string; created_by: string }) | undefined;
   if (!r) return false;
   const folders = lookFolders(owner);
-  return listDevices((x) => x.owner === owner).some((x) => !!pathOn(x.id, r, folders));
+  const computers = listDevices((x) => x.owner === (r.created_by ?? owner));
+  return computers.some((x) => !!pathOn(x.id, r, folders)) ||
+    computers.some((x) => x.kinds?.includes(LOOK_DOWNLOAD) && !!downloader(x)(r.library_id, versionId));
 }
 
 /** The look waiting for `device`: parked for the Mac its file is on, added by the Mac's own account; edits' files first. */
@@ -297,11 +325,42 @@ export function nextFor(device: string, owner: string) {
     .all(MAC_WAITS, owner, JSON.stringify(firstClips())) as (PlaceRow & { id: number; library_id: string; actor: string | null; probe: string | null })[];
   if (!rows.length) return undefined;
   const folders = lookFolders(owner);
+  const d = deviceOf(device);
+  const downloadFor = d?.owner === owner && d.kinds?.includes(LOOK_DOWNLOAD) ? downloader(d) : undefined;
+  const now = Date.now();
+  const peers = downloadFor ? listDevices((x) => x.owner === owner && x.id !== device && now - (x.lastSeen ?? 0) <= ONLINE_MS &&
+    !!x.kinds?.includes(LIBRARY_LOOK_KIND) && !lookHeldOn(x.id, now)) : [];
+  const balance = balanceNow(owner);
   for (const r of rows) {
     const at = pathOn(device, r, folders);
-    if (at && placedOn(device, owner, r, Date.now(), folders)) return { ...r, mac_path: at };
+    if (at) {
+      if (placedOn(device, owner, r, now, folders)) return { ...r, mac_path: at, download: undefined };
+      continue;
+    }
+    const download = downloadFor?.(r.library_id, r.version_id);
+    if (!download) continue;
+    // A connected computer already reading from disk takes precedence over copying the video across the network.
+    if (peers.some((x) => (!balance.on || balance.weights[x.id] !== 0) && pathOn(x.id, r, folders))) continue;
+    return { ...r, mac_path: null, download };
   }
   return undefined;
+}
+
+/** Never expose a storage key to the computer. Recheck the lease, visibility and download settings at each GET. */
+export async function lookFile(device: string, id: number): Promise<string | undefined> {
+  const h = holding(device, id);
+  const d = deviceOf(device);
+  if (!h?.download || !d || !(await lookAllowed(libraryDb(), h.versionId, d.owner))) return;
+  const file = downloader(d)(h.libraryId, h.versionId);
+  if (holding(device, id) !== h || file?.key !== h.download.key || file.bytes !== h.download.bytes) return;
+  const live = libraryDb().prepare(`SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+    WHERE v.id = ? AND v.created_by = ? AND a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL`).get(h.versionId, d.owner, h.libraryId);
+  return live ? file.key : undefined;
+}
+
+export function lookTransfer(id: number) {
+  const d = held.get(id)?.download;
+  if (d && d.downloaded < d.bytes) return { downloaded: d.downloaded, bytes: d.bytes };
 }
 
 /** A sheet from the Mac, checked: its stretches (1 to SHEET_STRETCHES), a base64 JPEG under JPEG_MAX, a hash each. */
@@ -328,7 +387,9 @@ export const macLookJob: DeviceJobSlot = {
     const now = Date.now();
     // the lane's claim that parked it counted this try
     const claim = randomUUID();
-    db.prepare("UPDATE jobs SET state = 'running', lease_until = ?, started_at = ?, error = NULL, claim_id = ? WHERE id = ? AND state = 'needs_key'").run(now + LEASE_S * 1000, now, claim, r.id);
+    const taken = db.prepare("UPDATE jobs SET state = 'running', lease_until = ?, started_at = ?, error = NULL, claim_id = ? WHERE id = ? AND state = 'needs_key' AND error = ?")
+      .run(now + LEASE_S * 1000, now, claim, r.id, MAC_WAITS);
+    if (!taken.changes) return null;
     const duration = Number((JSON.parse(r.probe ?? "null") as { duration?: number } | null)?.duration) || 0;
     // stretches found at another level than the library's are found again: the Mac reads the picture (none sent)
     const level = libraryLookLevel(r.library_id);
@@ -337,7 +398,7 @@ export const macLookJob: DeviceJobSlot = {
     // watched once and deleted (one a restart leaves: dropLeftCopies)
     const watch = wantsWatch(db, r.version_id, r.actor);
     recordTakenLook(d.id, r.id, now);
-    held.set(r.id, { device: d.id, versionId: r.version_id, libraryId: r.library_id, duration, level, sheets: [], bytes: 0, watch, claim });
+    held.set(r.id, { device: d.id, versionId: r.version_id, libraryId: r.library_id, duration, level, sheets: [], bytes: 0, watch, claim, download: r.download });
     libraryChanged(r.library_id);
     const stretches = (db.prepare("SELECT a, b FROM stretches WHERE version_id = ? AND source = 'ai' ORDER BY seg").all(r.version_id) as { a: number; b: number }[]).map((s) => [s.a, s.b]);
     return {
@@ -346,7 +407,7 @@ export const macLookJob: DeviceJobSlot = {
       editId: "",
       variant: "",
       options: {
-        path: r.mac_path,
+        ...(r.download ? { downloadBytes: String(r.download.bytes) } : { path: r.mac_path }),
         version: r.version_id,
         duration: String(duration),
         format: SHEET_FORMAT,
@@ -362,7 +423,12 @@ export const macLookJob: DeviceJobSlot = {
     const db = libraryDb();
     extendLease(db, id, LEASE_S, undefined, "jobs", h.claim);
     const b = (body ?? {}) as Record<string, unknown>;
-    if (b.beat === true) return { reply: {} };
+    if (b.beat === true) {
+      if (h.download && typeof b.downloaded === "number" && b.downloaded >= 0 && b.downloaded <= h.download.bytes)
+        h.download.downloaded = b.downloaded;
+      return { reply: {} };
+    }
+    if (h.download) h.download.downloaded = h.download.bytes;
     if (b.signal !== undefined) {
       const x = parseSignal(b.signal);
       if (typeof x === "string") return { error: x, status: 400 };
@@ -450,7 +516,9 @@ export const macLookJob: DeviceJobSlot = {
     dropCopy(h.copy);
     held.delete(id);
     dropTakenLook(device, id);
-    finishJob(libraryDb(), id, false, why.slice(0, 500), undefined, "jobs", h.claim);
+    const downloading = h.download && h.download.downloaded < h.download.bytes;
+    const error = downloading ? `${LOOK_DOWNLOAD_FAILED} · ${why}` : why;
+    finishJob(libraryDb(), id, false, error.slice(0, 500), undefined, "jobs", h.claim);
     libraryChanged(h.libraryId);
     void wakeEditorPolls();
     return true;

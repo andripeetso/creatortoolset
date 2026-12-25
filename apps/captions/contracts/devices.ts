@@ -119,7 +119,7 @@ export type FolderBrowse = { device: string; deviceName: string; path: string; p
 export const FOLDER_IMPORT_KIND = "folder-import";
 
 /**
- * The kind that writes the Media Library's shot descriptions of a file kept on a Mac with nothing uploaded
+ * The kind that writes the Media Library's shot descriptions
  * (api/library/mac-look.ts; the Mac app's LibraryLookJob.swift, a Linux computer's worker: api/work/look.ts). Claimed on
  * the road above by a computer of the account that added it that reaches the file (the Mac it is on, or one that connects
  * its share), the best placed under load balancing, one at a time. The claim's options: `path` (on that computer), `version`, `duration`
@@ -136,6 +136,9 @@ export const FOLDER_IMPORT_KIND = "folder-import";
  * (Settings → Storage → Empty).
  */
 export const LIBRARY_LOOK_KIND = "library-look";
+/** Advertised alongside library-look. Instead of path, a claim may give downloadBytes: GET job/library-look/:id/file
+ * into job scratch, report { beat: true, downloaded } and remove the copy when done. Older computers get paths only. */
+export const LOOK_DOWNLOAD = "library-look-download";
 
 /**
  * The kind that checks a computer for helping with heavy work (setup's Help screen, Settings → Devices; api/lib/helper-check.ts).

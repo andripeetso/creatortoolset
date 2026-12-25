@@ -1,4 +1,5 @@
-import { LIBRARY_LOOK_KIND } from "../../contracts/devices";
+import { LIBRARY_LOOK_KIND, LOOK_DOWNLOAD } from "../../contracts/devices";
+import { downloadsAllowFor } from "./offline";
 import type { Balance, Device } from "../../contracts/providers";
 import type { StorageFolder } from "../../contracts/storage";
 import { WORK_MIN } from "../../contracts/work";
@@ -29,7 +30,7 @@ import { folderFor, hostPath } from "../lib/storage";
 import { libraryChanged } from "../library/access";
 import { libraryDb } from "../library/db";
 import { firstClips, NOT_TRASHED, type JobRow } from "../library/jobs";
-import { lookHeldOn, placedOn, tookLookAfter, type PlaceRow } from "../library/mac-look";
+import { lookDownload, lookHeldOn, placedOn, tookLookAfter, type PlaceRow } from "../library/mac-look";
 import { OWN, placesFor } from "../library/places";
 import { NOT_FINISHED_JOB } from "../library/query";
 import { MAC_WAITS } from "../library/shots";
@@ -124,6 +125,12 @@ class Ctx {
   private readonly devicesByOwner = new Map<string, Device[]>();
   private readonly offByOwner = new Map<string, Set<string>>();
   private readonly balanceByOwner = new Map<string, Balance>();
+  private readonly downloads = new Map<string, ReturnType<typeof downloadsAllowFor>>();
+
+  allowsDownload(owner: string, library: string): boolean {
+    if (!this.downloads.has(owner)) this.downloads.set(owner, downloadsAllowFor(owner));
+    return this.downloads.get(owner)!(library);
+  }
   private readonly foldersByOwner = new Map<string, StorageFolder[]>();
   private readonly busyEditorsByOwner = new Map<string, Set<string>>();
   private readonly rows = new Map<string, LibRow | null>();
@@ -416,6 +423,11 @@ function heldReason(ctx: Ctx, x: Device, job: JobRow, r: LibRow): { kind: HeldKi
   if (off.has(x.id)) return { kind: "offInBalancing", line: offInBalancing(c) };
   const b = ctx.balance(x.owner);
   const isLook = job.kind === "look";
+  if (isLook && x.kinds?.includes(LOOK_DOWNLOAD) && !ctx.pathOn(x.id, { ...r, version_id: r.id }, ctx.folders(x.owner))) {
+    if (x.work?.cache?.away) return { kind: "needsDisk", line: NEEDS_DISK };
+    if (!allowsLibrary(b, x.id, r.library_id)) return { kind: "notThisLibrary", line: notThisLibrary(c) };
+    if (!takesOriginals(b, x) && !lookDownload(r.id, false)) return { kind: "noOriginals", line: noOriginals(c) };
+  }
   if (!isLook && !allowsLibrary(b, x.id, r.library_id)) return { kind: "notThisLibrary", line: notThisLibrary(c) };
   if (!isLook && READS_ORIGINAL.includes(job.kind)) {
     const folders = ctx.folders(x.owner);
@@ -479,7 +491,7 @@ export function classifyJob(ctx: Ctx, job: JobRow, seenInPass = new Map<number, 
   if (hit) return hit;
 
   const r = ctx.row(job.version_id);
-  const isLook = job.kind === "look" && job.state === "needs_key" && job.error === MAC_WAITS;
+  const isLook = job.kind === "look";
   const owner = (isLook ? r?.created_by : job.actor) ?? job.actor;
 
   // A job that reads the proxy while the version's proxy job is queued or running takes the proxy job's class (running with held_by -> queued).
@@ -538,7 +550,24 @@ export function classifyJob(ctx: Ctx, job: JobRow, seenInPass = new Map<number, 
 
   let A: Device[] = [];
   if (isLook) {
-    A = C.filter((x) => !!ctx.pathOn(x.id, pr, folders));
+    const local = C.filter((x) => !!ctx.pathOn(x.id, pr, folders));
+    const remote = C.filter((x) => x.kinds?.includes(LOOK_DOWNLOAD) && x.kinds.includes(LIBRARY_LOOK_KIND) && !local.includes(x));
+    A = local;
+    if (!local.length && !remote.length && C.some((x) => x.kinds?.includes(LIBRARY_LOOK_KIND)) && lookDownload(r.id, true)) {
+      since.delete(job.id);
+      const out: WaitClass = { wait: "set", reason: "Update Creator Toolset to analyse videos stored on the server", actor: owner };
+      seenInPass.set(job.id, out);
+      return out;
+    }
+    if (remote.length && lookDownload(r.id, true)) {
+      if (ctx.allowsDownload(owner, r.library_id)) A = [...local, ...remote];
+      else if (!local.length) {
+        since.delete(job.id);
+        const out: WaitClass = { wait: "needs", reason: "Automatic downloads are off for this Media Library", href: "/settings/library", actor: owner };
+        seenInPass.set(job.id, out);
+        return out;
+      }
+    }
   } else if (job.kind === "send" || LIBRARY_ON_COMPUTER.includes(job.kind)) {
     A = C.filter((x) => !isThisMachine(x.id) && libraryRank(lift(x, ctx.now), job, r, folders, openBalance(b, x)) > 0);
   }

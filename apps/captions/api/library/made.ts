@@ -16,6 +16,7 @@ import { makeCost, makeMinutes } from "./estimate";
 import { embedRoute, modelFor } from "./embed";
 import { enqueueJob, isAwayLine } from "./jobs";
 import { wantsProxy } from "./media/proxy";
+import { LOOK_DOWNLOAD_FAILED } from "./mac-look";
 import type { ProbeSummary } from "./media/probe";
 import { wakePictures } from "./pictures";
 import { FIRST_LOOK, hasLines, LOOK_LABEL, LOOK_MIN_S, MAC_WAITS, queueLook, RELOOK_WAITS } from "./shots";
@@ -41,9 +42,14 @@ const LINES = has("stretches", " AND x.text != ''");
 /** Only a file this server holds: a file kept on a Mac has its pictures, waveform and fingerprint sent by that Mac. */
 const HERE = "v.source_key NOT LIKE 'mac:%'";
 
+// A shot description handed off to a computer is still queued until that computer claims it.
+const pending = (job: string) => job === "look"
+  ? `(j.state IN ('queued', 'running') OR (j.state = 'needs_key' AND j.error = '${MAC_WAITS}'))`
+  : "j.state IN ('queued', 'running')";
+
 /** SQL: `job` is queued or running for the version `v`. */
 function open(job?: string): string {
-  return job ? `EXISTS (SELECT 1 FROM jobs j WHERE j.version_id IN ${jobVersions(job)} AND j.kind = '${job}' AND j.state IN ('queued', 'running'))` : "0";
+  return job ? `EXISTS (SELECT 1 FROM jobs j WHERE j.version_id IN ${jobVersions(job)} AND j.kind = '${job}' AND ${pending(job)})` : "0";
 }
 /** SQL: the version's `job` failed (Retry queues it again, routes.ts). */
 const failedJob = (job?: string) => (job ? `EXISTS (SELECT 1 FROM jobs j WHERE j.version_id IN ${jobVersions(job)} AND j.kind = '${job}' AND j.state = 'failed')` : "0");
@@ -175,6 +181,11 @@ export async function libraryMade(libraryId: string, username: string): Promise<
     // a proxy is missing only where one is wanted: the rows read once more, filtered as the worker would
     const missing = kind === "proxy" ? missingOf(libraryId, kind, username) : null;
     const n = missing ? missing.length : r.missing;
+    const failedDownload = kind === "look" && r.failed && db.prepare(
+      `SELECT 1 ${live()} AND ${s.of} AND NOT ${s.have} AND EXISTS (
+         SELECT 1 FROM jobs j WHERE j.version_id IN ${jobVersions("look")} AND j.kind = 'look' AND j.state = 'failed' AND j.error LIKE ?
+       ) LIMIT 1`,
+    ).get(libraryId, `${LOOK_DOWNLOAD_FAILED}%`);
     const seconds = missing ? missing.reduce((t, m) => t + m.seconds, 0) / Math.max(1, n) : r.seconds;
     out.push({
       kind,
@@ -182,6 +193,7 @@ export async function libraryMade(libraryId: string, username: string): Promise<
       missing: n,
       queued: r.queued,
       ...(r.failed ? { failed: r.failed } : {}),
+      ...(failedDownload ? { failure: "Video download failed. Check the connection and free space on your computer" } : {}),
       ...(r.stopped ? { stopped: r.stopped } : {}),
       ...(r.queued && s.job ? waitOf(libraryId, kind, username) : {}),
       ...(r.queued && kind === "blur" ? blurWait(libraryId, username) : {}),
@@ -308,7 +320,9 @@ export function stopQueued(libraryId: string, kind: MadeKind, username: string, 
   // kept as stopped, not deleted: a file with no job row is new to the sweeps (shots.ts sweepLook) and queued again.
   // A look that runs again for its timeline is the timelines' to cancel: stopped, the sweep would never take it again
   return Number(
-    db.prepare(`UPDATE jobs SET state = 'stopped', error = NULL WHERE library_id = ? AND kind = ? AND state = 'queued' AND ${notFinished("jobs")}${job === "look" ? ` AND ${FIRST_LOOK}` : ""}`).run(libraryId, job).changes,
+    db.prepare(`UPDATE jobs SET state = 'stopped', error = NULL WHERE library_id = ? AND kind = ?
+      AND (state = 'queued' OR (kind = 'look' AND state = 'needs_key' AND error = ?))
+      AND ${notFinished("jobs")}${job === "look" ? ` AND ${FIRST_LOOK}` : ""}`).run(libraryId, job, MAC_WAITS).changes,
   );
 }
 
@@ -339,7 +353,7 @@ export function waitOf(libraryId: string, kind: MadeKind, username: string): Pic
   const s = specOf(kind, username);
   const jobs = libraryDb()
     .prepare(
-      `SELECT j.id, j.state, j.held_by, j.error, j.actor ${live().replace("WHERE", `JOIN jobs j ON j.version_id IN ${jobVersions(s.job!)} AND j.kind = '${s.job}' AND j.state IN ('queued', 'running') WHERE`)} AND ${s.of} AND NOT ${s.have} ORDER BY j.id LIMIT 500`,
+      `SELECT j.id, j.state, j.held_by, j.error, j.actor ${live().replace("WHERE", `JOIN jobs j ON j.version_id IN ${jobVersions(s.job!)} AND j.kind = '${s.job}' AND ${pending(s.job!)} WHERE`)} AND ${s.of} AND NOT ${s.have} ORDER BY j.id LIMIT 500`,
     )
     .all(libraryId) as { id: number; state: string; held_by: string | null; error: string | null; actor: string | null }[];
   let snap: ReturnType<NonNullable<typeof leaveToComputers.status>> | undefined;

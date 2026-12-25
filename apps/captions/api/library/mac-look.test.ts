@@ -115,6 +115,45 @@ describe("a look of a file kept on a Mac", () => {
     libraryDb().prepare("DELETE FROM jobs WHERE version_id IN (?, ?, ?)").run(v, elsewhere, later);
   });
 
+  it("only serves a temporary download to the computer holding the permitted claim and honours revocation", async () => {
+    const { blobs } = await import("./db");
+    const { balanceFile } = await import("../lib/balance");
+    const { lookTransfer } = await import("./mac-look");
+    const v = await seed("ast-m-download");
+    const video = path.join(dir, "download.mp4");
+    writeFileSync(video, "12345678");
+    await blobs.put("library/hosted", video);
+    libraryDb().prepare("UPDATE asset_versions SET source_key = 'library/hosted', bytes = 8, mac_path = NULL, mac_device = NULL WHERE id = ?").run(v);
+    const prefs = balanceFile("local");
+    mkdirSync(path.dirname(prefs), { recursive: true });
+    const enabled = (yes: boolean) => writeFileSync(prefs, JSON.stringify({ originals: { [mac.device.id]: yes } }));
+    const take = async () => (await (await post("/api/devices/relay/editor/claim", { kinds: ["library-look", "library-look-download"] })).json() as { job: DeviceJob | null }).job;
+    const base = road(job(v).id);
+    const get = (token = mac.token) => app.request(base + "/file", { headers: { authorization: `Bearer ${token}` } });
+    try {
+      enabled(false);
+      expect(await take()).toBeNull();
+      enabled(true);
+      const step = await take();
+      expect(step?.options).toMatchObject({ version: v, downloadBytes: "8" });
+      expect(step?.options).not.toHaveProperty("path");
+      expect((await get(second.token)).status).toBe(404);
+      expect((await get(stranger.token)).status).toBe(404);
+      expect(await (await get()).text()).toBe("12345678");
+      await post(base, { beat: true, downloaded: 4 });
+      expect(lookTransfer(job(v).id)).toEqual({ downloaded: 4, bytes: 8 });
+      enabled(false);
+      expect((await get()).status).toBe(404);
+      enabled(true);
+      await post(base + "/fail", { error: "Interrupted" });
+      expect((await get()).status).toBe(404);
+      expect(job(v)).toMatchObject({ state: "queued", error: expect.stringContaining("Could not download the video for shot descriptions") });
+    } finally {
+      rmSync(prefs, { force: true });
+      libraryDb().prepare("DELETE FROM jobs WHERE version_id = ?").run(v);
+    }
+  });
+
   it("finds the stretches from the picture, looks at the sheets once, stores the lines and keeps nothing of them", async () => {
     const v = await seed("ast-m-10");
     const got = (await claim())!;
