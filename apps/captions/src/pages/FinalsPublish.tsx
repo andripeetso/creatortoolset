@@ -31,6 +31,7 @@ export function PublishRow({ libraryId, pieceId, itemId, text, disabled }: { lib
   }, [libraryId, pieceId, running]);
 
   const accounts = view?.accounts ?? [];
+  const needsPermission = accounts.some((a) => picked.includes(a.key) && (a.publishingPermission === "missing" || a.publishingPermission === "expired"));
   const facebook = accounts.some((a) => picked.includes(a.key) && a.platform === "facebook");
   const start = () => {
     setError("");
@@ -92,6 +93,7 @@ export function PublishRow({ libraryId, pieceId, itemId, text, disabled }: { lib
               <label key={a.key} className="flex items-center gap-2 text-sm">
                 <input
                   type="checkbox"
+                  disabled={!!trial && a.platform === "facebook"}
                   checked={picked.includes(a.key)}
                   onChange={(e) => setPicked((was) => (e.target.checked ? [...was, a.key] : was.filter((k) => k !== a.key)))}
                 />
@@ -100,6 +102,11 @@ export function PublishRow({ libraryId, pieceId, itemId, text, disabled }: { lib
               </label>
             ))}
           </div>
+          {needsPermission && (
+            <p className="text-sm" role="alert">
+              Meta hasn’t granted publishing access for every selected account. <a href="/settings/connectors" className="underline">Sign in again in Social accounts</a>
+            </p>
+          )}
           {accounts.some((a) => a.platform === "instagram") && (
             <label className="flex flex-col gap-1 text-sm">
               Audience
@@ -113,7 +120,7 @@ export function PublishRow({ libraryId, pieceId, itemId, text, disabled }: { lib
                 <option value="manual">Trial reel, shared with followers by hand</option>
                 <option value="auto">Trial reel, shared with followers if it does well</option>
               </select>
-              {facebook && <span className="text-xs text-zinc-500">Trial reels are only for Instagram.</span>}
+              {(facebook || trial) && <span className="text-xs text-zinc-500">Trial reels are only for Instagram.</span>}
             </label>
           )}
           <p className="max-h-40 overflow-y-auto text-sm whitespace-pre-wrap text-zinc-500">{text || "No post description"}</p>
@@ -122,7 +129,7 @@ export function PublishRow({ libraryId, pieceId, itemId, text, disabled }: { lib
             <Button variant="ghost" size="sm" disabled={sending} onClick={() => setOpen(false)}>
               Cancel
             </Button>
-            <Button size="sm" disabled={sending || !picked.length} onClick={() => void publish()}>
+            <Button size="sm" disabled={sending || !picked.length || needsPermission} onClick={() => void publish()}>
               Publish
             </Button>
           </div>

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { pullAccount, YT_REPORTS, ytReportParams, type YtReport, type YtReportId } from "./platforms";
+import { accountsFromGrant, pullAccount, YT_REPORTS, ytReportParams, type YtReport, type YtReportId } from "./platforms";
 import type { StoredAccount } from "./store";
 
 // The YouTube pull on a fake channel: Data API and Analytics API answered from fixtures, no network.
@@ -36,6 +36,28 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   vi.useRealTimers();
+});
+
+describe("Meta publishing permissions", () => {
+  it("keeps sign-in working when the permission list fails, and distinguishes a missing grant from an unknown one", async () => {
+    let available = false;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (url.includes("/me/permissions")) {
+        if (new Headers(init?.headers).get("authorization") !== "Bearer user-grant") throw new Error("Wrong login");
+        if (!available) return Response.json({}, { status: 503 });
+        return Response.json({ data: ["pages_read_engagement", "pages_manage_posts", "instagram_basic"].map((permission) => ({ permission, status: "granted" })) });
+      }
+      return Response.json({ data: url.includes("/me/accounts") ? [{ id: "p", access_token: "page", instagram_business_account: { id: "ig" } }] : [] });
+    });
+    const login = () => accountsFromGrant("meta", { access_token: "user-grant" });
+    const before = await login();
+    expect(before.map((a) => a.publishingPermission)).toEqual([undefined, undefined]);
+    expect(before[1]?.instagramPublishing?.token).toBe("user-grant");
+    available = true;
+    const after = await login();
+    expect(after.map((a) => a.publishingPermission)).toEqual(["granted", "missing"]);
+    expect(after[1]?.instagramPublishing).toBeUndefined();
+  });
 });
 
 describe("TikTok snapshots", () => {

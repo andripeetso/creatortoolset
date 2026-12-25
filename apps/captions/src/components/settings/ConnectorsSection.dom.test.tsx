@@ -58,6 +58,19 @@ it("uses the row's workspace for a copied link in All workspaces", async () => {
   expect(writes[0]?.url).toContain("projectId=old&platform=facebook");
 });
 
+it.each(["facebook", "instagram"] as const)("offers a new sign-in for an already connected %s account in its own workspace", async (platform) => {
+  const key = platform + ":page";
+  view.accounts = [{ ...page, platform, key, via: "login", connectedAt: 1, projectId: "old", loginStatus: "connected", publishingPermission: "missing" }];
+  await act(async () => root.render(<MemoryRouter><ConnectorsSection /></MemoryRouter>));
+  expect(document.body.textContent).toContain("No publishing permission");
+  const link = document.querySelector<HTMLAnchorElement>('a[href*="/login/meta"]')!;
+  expect(link.textContent).toBe("Sign in again");
+  expect(new URL(link.href).searchParams.get("projectId")).toBe("old");
+  expect(new URL(link.href).searchParams.get("reconnect")).toBe(key);
+  await click("Copy sign-in link");
+  expect(writes[0]?.url).toBe(link.getAttribute("href"));
+});
+
 it("offers a Page from another workspace before sign-in and only moves the chosen Page", async () => {
   await render();
   await click("Add Facebook");

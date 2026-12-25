@@ -67,6 +67,8 @@ export interface SocialVideo {
 
 /** A login's state. Written only by the pull (api/connectors.ts `pullOne`); missing on rows from before it existed = connected. */
 export type LoginStatus = "connected" | "needs_reconnect" | "error";
+/** Publishing permission at the last Meta sign-in. Older connections have no result. */
+export type PublishingPermission = "granted" | "missing" | "expired";
 
 export interface ConnectedAccount {
   /** `${platform}:${platformId}` */
@@ -82,6 +84,7 @@ export interface ConnectedAccount {
   connectedAt: number;
   loginExpiresAt?: number;
   loginStatus?: LoginStatus;
+  publishingPermission?: PublishingPermission;
   pulledAt?: number;
   pullError?: string;
   pulling?: boolean;

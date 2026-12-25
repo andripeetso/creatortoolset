@@ -13,6 +13,7 @@ it("publishes the version as a trial reel on the workspace's one account, and sh
     accounts: [
       { key: "instagram:ig1", platform: "instagram", handle: "tinyacrobatics", here: true },
       { key: "instagram:ig2", platform: "instagram", handle: "other", here: false },
+      { key: "facebook:p1", platform: "facebook", handle: "tinyacrobatics", here: false, publishingPermission: "missing" },
     ],
     publications: [],
   };
@@ -30,10 +31,16 @@ it("publishes the version as a trial reel on the workspace's one account, and sh
   const press = (name: string) => act(async () => [...document.querySelectorAll("button")].filter((b) => b.textContent?.trim() === name).at(-1)!.click());
   await press("Publish");
   const audience = document.querySelector("select")!;
+  const page = [...document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].at(-1)!;
+  await act(async () => page.click());
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("Sign in again");
+  expect([...document.querySelectorAll("button")].filter((b) => b.textContent === "Publish").at(-1)?.disabled).toBe(true);
+  await act(async () => page.click());
   await act(async () => {
     audience.value = "manual";
     audience.dispatchEvent(new Event("change", { bubbles: true }));
   });
+  expect(page.disabled).toBe(true);
   await press("Publish");
   expect(sent).toEqual([{ accounts: ["instagram:ig1"], caption: "Roll slowly", trial: "manual" }]);
   expect(host.textContent).toContain("Publishing · Trial reel");

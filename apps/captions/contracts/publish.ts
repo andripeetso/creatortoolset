@@ -1,4 +1,4 @@
-import type { SocialPlatform } from "./connectors";
+import type { PublishingPermission, SocialPlatform } from "./connectors";
 import type { Moves } from "./transition";
 
 /** Publishing a Finals video as a Reel to the person's own connected Instagram and Facebook accounts (api/library/publish.ts). */
@@ -20,6 +20,7 @@ export interface PublishAccount {
   name?: string;
   /** Connected in the piece's own workspace. */
   here: boolean;
+  publishingPermission?: PublishingPermission;
 }
 
 export interface Publication {

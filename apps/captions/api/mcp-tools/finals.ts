@@ -378,7 +378,7 @@ export const finalsTools: ToolModule = {
       const said = (v: PublishView) => ({
         id: piece.id,
         name: piece.label,
-        accounts: v.accounts.map((x) => ({ key: x.key, platform: x.platform, handle: x.handle, ...(x.here ? {} : { other_workspace: true }) })),
+        accounts: v.accounts.map((x) => ({ key: x.key, platform: x.platform, handle: x.handle, publishing_permission: x.publishingPermission ?? "unknown", ...(x.here ? {} : { other_workspace: true }) })),
         published: v.publications.map((p) => ({ version: p.itemId, platform: p.platform, handle: p.handle, state: p.state, ...(p.trial ? { trial: p.trial } : {}), ...(p.url ? { url: p.url } : {}), ...(p.error ? { error: p.error } : {}), at: when(p.at) })),
         link: `${ctx.origin}/finals/${piece.id}`,
       });
@@ -386,7 +386,7 @@ export const finalsTools: ToolModule = {
       const asked = Array.isArray(a.accounts) ? a.accounts.map((x) => String(x).trim().replace(/^@/, "").toLowerCase()).filter(Boolean) : [];
       if (!asked.length) return { ...said(view), ...(view.accounts.length ? {} : { note: "No Instagram or Facebook account is connected: the user adds one in Settings → Social accounts." }) };
       const picked = asked.map((x) => {
-        const hits = view.accounts.filter((y) => y.key.toLowerCase() === x || y.handle.toLowerCase() === x);
+        const hits = view.accounts.filter((y) => y.key.toLowerCase() === x || (y.handle.toLowerCase() === x && (!a.trial || y.platform === "instagram")));
         if (hits.length !== 1) throw new ToolError(hits.length ? `"${x}" is more than one account: give its key (${hits.map((h) => h.key).join(", ")}).` : `No connected account "${x}": call finals_publish with no accounts to list them.`);
         return hits[0]!;
       });
