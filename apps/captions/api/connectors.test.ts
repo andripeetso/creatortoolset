@@ -36,8 +36,12 @@ describe("connectors", () => {
     vi.stubGlobal("fetch", async (url: string | URL) => {
       const u = String(url);
       calls.push(u);
-      if (u.includes("fb_exchange_token")) return Response.json({ access_token: "long" });
+      if (u.includes("fb_exchange_token")) return Response.json({ access_token: "long-user-grant", expires_in: 3600 });
       if (u.includes("/oauth/access_token")) return Response.json({ access_token: "short" });
+      if (u.includes("/me/permissions")) return Response.json({ data: [
+        ...["instagram_basic", "instagram_content_publish", "pages_read_engagement"].map((permission) => ({ permission, status: "granted" })),
+        { permission: "pages_manage_posts", status: "declined" },
+      ] });
       if (u.includes("/me/accounts"))
         return Response.json({ data: [{ id: "p1", name: "Tiny Acrobatics", access_token: "page-token", instagram_business_account: { id: "ig1", username: "tinyacrobatics", followers_count: 900 } }] });
       return Response.json({ data: [] });
@@ -50,11 +54,16 @@ describe("connectors", () => {
       ["instagram:ig1", "page-token"],
     ]);
     expect(graphCredsFor({ owner: "ana", username: "TinyAcrobatics" })).toEqual({ token: "page-token", userId: "ig1" });
+    expect(accounts[0]?.instagramPublishing).toBeUndefined();
+    expect(accounts[1]?.instagramPublishing?.token).toBe("long-user-grant");
+    expect(accounts[1]?.instagramPublishing?.expiresAt).toBeGreaterThan(Date.now());
     expect(graphCredsFor({ owner: "ana", username: "other", mine: true })).toBeNull();
     // a replayed or foreign state is refused
     expect((await app.request(`/api/connectors/callback/meta?state=${state}&code=abc`)).headers.get("location")).toContain("error=");
     const view = (await (await app.request("/api/connectors")).json()) as { accounts: Array<Record<string, unknown>> };
     expect(JSON.stringify(view)).not.toContain("page-token");
+    expect(JSON.stringify(view)).not.toContain("long-user-grant");
+    expect(view.accounts.map((a) => a.publishingPermission)).toEqual(["missing", "granted"]);
   });
 
   it("Add Facebook offers existing and new Pages, including a business portfolio's, without offering Instagram", async () => {

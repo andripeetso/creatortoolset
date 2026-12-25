@@ -28,8 +28,10 @@ export interface AccountDay {
 }
 
 export interface StoredAccount extends ConnectedAccount {
-  /** The login's token for this account (a Facebook Page's own token, an Instagram account's user token…). */
+  /** Meta reads and Facebook posts use the Page token. */
   token?: string;
+  /** Instagram publishing uses the long-lived user token. It can expire while reads still work. */
+  instagramPublishing?: { token: string; expiresAt?: number };
   refresh?: string;
   expiresAt?: number;
   /** Which app issued the login: this server's own (unset = local) or the sign-in service's. It renews only there. */
@@ -139,11 +141,16 @@ export function workspaceInstagramLogin(user: string, projectId?: string): { tok
   return a?.token ? { token: a.token, userId: a.platformId } : null;
 }
 
+export function publishingPermission(a: StoredAccount): ConnectedAccount["publishingPermission"] {
+  const until = a.instagramPublishing?.expiresAt;
+  return until !== undefined && until <= Date.now() ? "expired" : a.publishingPermission;
+}
+
 /** Public view: no tokens, no snapshot history, no fingerprints, no speech, no post media URLs, no daily history. */
 export function publicAccount(a: StoredAccount): ConnectedAccount {
-  const { token: _t, refresh: _r, expiresAt, snapshots: _s, prints: _p, voices: _v, daily: _d, ...rest } = a;
+  const { token: _t, instagramPublishing: _ig, refresh: _r, expiresAt, snapshots: _s, prints: _p, voices: _v, daily: _d, ...rest } = a;
   const posts = rest.posts?.map(({ mediaUrl: _m, ...p }) => p);
-  return { ...rest, ...(posts ? { posts } : {}), ...(expiresAt ? { loginExpiresAt: expiresAt } : {}) };
+  return { ...rest, publishingPermission: publishingPermission(a), ...(posts ? { posts } : {}), ...(expiresAt ? { loginExpiresAt: expiresAt } : {}) };
 }
 
 /**

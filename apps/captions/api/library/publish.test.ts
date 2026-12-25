@@ -16,7 +16,7 @@ const { blobs, libraryDb } = await import("./db");
 const { indexAsset } = await import("./query");
 const { addToFinals } = await import("./finals");
 const { settleStoppedPublishes } = await import("./publish");
-const { saveAccounts } = await import("../lib/connectors/store");
+const { saveAccounts, patchAccount } = await import("../lib/connectors/store");
 const { PACE } = await import("../lib/connectors/publish");
 PACE.pollMs = 1;
 
@@ -25,7 +25,7 @@ const nico = { authorization: `Bearer ${newApiKey(createUser("nico", "password1"
 const call = (route: string, body?: unknown, headers = auth) => app.request(route, { headers, ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }) });
 
 saveAccounts("ana", [
-  { platform: "instagram", platformId: "ig1", handle: "tinyacrobatics", via: "login", token: "page-token" },
+  { platform: "instagram", platformId: "ig1", handle: "tinyacrobatics", via: "login", token: "page-token", instagramPublishing: { token: "user-grant" }, publishingPermission: "granted" },
   { platform: "facebook", platformId: "pg1", handle: "tinypage", via: "login", token: "page-token" },
   { platform: "tiktok", platformId: "tt1", handle: "tinytok", via: "login", token: "t" },
 ]);
@@ -55,12 +55,12 @@ const settled = async (at: string) => {
 
 /** Meta, answered from here: every request is kept, and `say` overrides one answer. */
 function meta(say: (url: string, body: Record<string, unknown>) => unknown = () => undefined) {
-  const seen: { url: string; body: Record<string, unknown>; bytes?: string }[] = [];
+  const seen: { url: string; body: Record<string, unknown>; bytes?: string; auth: string | null }[] = [];
   vi.stubGlobal("fetch", async (input: string | URL, init?: RequestInit) => {
     const url = String(input);
     if (!/^https:\/\/(graph|rupload)\.facebook\.com\//.test(url)) throw new Error(`Unexpected request: ${url}`);
     const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
-    seen.push({ url, body, ...(init?.body instanceof Blob ? { bytes: await init.body.text() } : {}) });
+    seen.push({ url, body, auth: new Headers(init?.headers).get("authorization"), ...(init?.body instanceof Blob ? { bytes: await init.body.text() } : {}) });
     const own = say(url, body);
     if (own instanceof Error) throw own;
     if (own) return Response.json(own, { status: (own as { error?: unknown }).error ? 400 : 200 });
@@ -86,12 +86,14 @@ describe("publishing a Finals video", () => {
     const seen = meta();
     const res = await f.send({ accounts: ["instagram:ig1", "facebook:pg1"], caption: "Roll slowly" });
     expect(res.status).toBe(202);
-    expect(JSON.stringify(await res.json())).not.toContain("page-token");
+    expect(await res.text()).not.toMatch(/page-token|user-grant/);
     expect((await settled(f.at)).map((p) => [p.platform, p.state, p.url]).sort()).toEqual([
       ["facebook", "done", "https://www.facebook.com/reel/vid1"],
       ["instagram", "done", "https://www.instagram.com/reel/TINY1/"],
     ]);
     expect(seen.filter((s) => s.bytes).map((s) => s.bytes)).toEqual(["tiny video", "tiny video"]);
+    expect(seen.find((s) => s.url.endsWith("/ig1/media_publish"))?.auth).toBe("OAuth user-grant");
+    expect(seen.find((s) => s.body.upload_phase === "finish")?.auth).toBe("OAuth page-token");
     expect(seen.find((s) => s.url.endsWith("/ig1/media"))!.body).toEqual({ media_type: "REELS", caption: "Roll slowly", share_to_feed: true, upload_type: "resumable" });
     expect(((await (await call(f.at)).json()) as Piece).items[0]!.postings.map((p) => p.platform).sort()).toEqual(["facebook", "instagram"]);
   });
@@ -166,6 +168,23 @@ describe("publishing a Finals video", () => {
     expect(seen).toEqual([]);
   });
 
+  it("shows expired and missing permissions and sends neither destination a partial post", async () => {
+    const f = await final();
+    const seen = meta();
+    patchAccount("ana", "instagram:ig1", { instagramPublishing: { token: "old", expiresAt: 1 } });
+    patchAccount("ana", "facebook:pg1", { publishingPermission: "missing" });
+    try {
+      const view = (await (await call(f.at + "/publish")).json()) as PublishView;
+      expect(view.accounts.map((a) => a.publishingPermission).sort()).toEqual(["expired", "missing"]);
+      expect(await (await f.send({ accounts: ["instagram:ig1"] })).text()).toContain("expired");
+      expect(await (await f.send({ accounts: ["facebook:pg1", "instagram:ig1"] })).text()).toContain("missing");
+      expect(seen).toHaveLength(0);
+    } finally {
+      patchAccount("ana", "instagram:ig1", { instagramPublishing: { token: "user-grant" } });
+      patchAccount("ana", "facebook:pg1", { publishingPermission: undefined });
+    }
+  });
+
   it("works from a chat: lists the accounts, then publishes by handle", async () => {
     const f = await final();
     meta();
@@ -173,9 +192,21 @@ describe("publishing a Finals video", () => {
       const r = (await (await call("/api/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "finals_publish", arguments: args } })).json()) as { result: { content: { text: string }[]; isError?: boolean } };
       return { error: !!r.result.isError, text: r.result.content[0]!.text };
     };
-    expect(JSON.parse((await tool({ piece: f.piece.id })).text).accounts.map((a: { handle: string }) => a.handle).sort()).toEqual(["tinyacrobatics", "tinypage"]);
+    const listed = await tool({ piece: f.piece.id });
+    expect(listed.text).not.toMatch(/user-grant|page-token/);
+    expect(JSON.parse(listed.text).accounts).toMatchObject([{ handle: "tinyacrobatics", publishing_permission: "granted" }, { handle: "tinypage", publishing_permission: "unknown" }]);
     expect((await tool({ piece: f.piece.id, accounts: ["@nobody"] })).error).toBe(true);
     expect((await tool({ piece: f.piece.id, accounts: ["@tinyacrobatics"], caption: "Hi" })).error).toBe(false);
     expect(await settled(f.at)).toMatchObject([{ state: "done", handle: "tinyacrobatics" }]);
+    patchAccount("ana", "facebook:pg1", { handle: "tinyacrobatics" });
+    process.env.PUBLIC_ORIGIN = "https://studio.example.com";
+    try {
+      const args = { piece: f.piece.id, accounts: ["@tinyacrobatics"] };
+      expect((await tool(args)).error).toBe(true);
+      expect((await tool({ ...args, trial: "manual" })).error).toBe(false);
+      expect((await settled(f.at))[0]).toMatchObject({ platform: "instagram", state: "done", trial: "manual" });
+    } finally {
+      patchAccount("ana", "facebook:pg1", { handle: "tinypage" });
+    }
   });
 });

@@ -442,12 +442,17 @@ function AccountRow({ id, row, a, back, tag, items, signIn, copy }: { id?: Searc
   const login = loginOf(a.platform);
   const needsSignIn = a.loginStatus === "needs_reconnect";
   const publicOnly = a.via !== "login";
+  const meta = !publicOnly && login === "meta";
   const status: ReactNode = needsSignIn ? (
     <Status tone="attention">Needs sign-in</Status>
   ) : a.pullError ? (
     <Status tone="broken">{a.pullError}</Status>
   ) : publicOnly ? (
     notSignedIn(a.platform)
+  ) : a.publishingPermission === "missing" ? (
+    <Status tone="attention">No publishing permission</Status>
+  ) : a.publishingPermission === "expired" ? (
+    <Status tone="attention">Publishing permission expired</Status>
   ) : undefined;
   return (
     <ListRow
@@ -465,9 +470,9 @@ function AccountRow({ id, row, a, back, tag, items, signIn, copy }: { id?: Searc
       }
       actions={
         <>
-          {!status && <InUse>Signed in</InUse>}
+          {!status && <InUse>{a.publishingPermission === "granted" ? "Publishing permission granted" : "Signed in"}</InUse>}
           {publicOnly && !needsSignIn && signIn}
-          {needsSignIn && login && (
+          {(needsSignIn || meta) && login && copy && (
             <>
               <Button asChild size="sm" variant="outline">
                 <a href={loginHref(login, { back, platform: a.platform, projectId: a.projectId, reconnect: a.key })}>Sign in again</a>

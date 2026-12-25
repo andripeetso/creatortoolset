@@ -4,7 +4,7 @@ import { stat } from "node:fs/promises";
 import type { AuthVars } from "../auth";
 import { PUBLISH_MOVES, TRIALS, type Publication, type PublishAccount, type PublishInput, type PublishPlatform, type PublishState, type PublishView, type Trial } from "../../contracts/publish";
 import { publishReel } from "../lib/connectors/publish";
-import { readConnectors, type StoredAccount } from "../lib/connectors/store";
+import { publishingPermission, readConnectors, type StoredAccount } from "../lib/connectors/store";
 import { canMove } from "../lib/transition";
 import { libraryChanged } from "./access";
 import { itemIn, POST_LIMIT, savePosting, writablePiece } from "./collections";
@@ -54,7 +54,7 @@ const publishable = (a: StoredAccount): boolean => (a.platform === "instagram" |
 async function viewOf(username: string, libraryId: string, pieceId: string): Promise<PublishView> {
   const workspace = await libraryWorkspaceId(db(), libraryId);
   const accounts = readConnectors(username).accounts.filter(publishable)
-    .map((a): PublishAccount => ({ key: a.key, platform: a.platform as PublishPlatform, handle: a.handle, ...(a.name ? { name: a.name } : {}), here: a.projectId === workspace }))
+    .map((a): PublishAccount => ({ key: a.key, platform: a.platform as PublishPlatform, handle: a.handle, ...(a.name ? { name: a.name } : {}), here: a.projectId === workspace, publishingPermission: publishingPermission(a) }))
     .sort((a, b) => Number(b.here) - Number(a.here));
   const rows = db().prepare("SELECT p.* FROM publications p JOIN piece_items i ON i.id = p.piece_item_id WHERE i.piece_id = ? ORDER BY p.created_at DESC, p.rowid DESC LIMIT 50").all(pieceId) as unknown as Row[];
   return { accounts, publications: rows.map(shown) };
@@ -90,7 +90,8 @@ async function run(id: string, o: { libraryId: string; itemId: string; user: str
     const { url: address } = at;
     const url = await withPinnedCache(o.key, () =>
       publishReel({
-        account: o.account, caption: o.caption, trial: o.trial, url: address,
+        account: { ...o.account, token: o.account.instagramPublishing?.token ?? o.account.token },
+        caption: o.caption, trial: o.trial, url: address,
         file: () => blobs.localCopy(o.key),
         posting: () => void db().prepare("UPDATE publications SET posting = 1 WHERE id = ?").run(id),
       }),
@@ -132,6 +133,13 @@ publishApp.post("/:id/pieces/:pid/items/:iid/publish", async (c) => {
   const mine = readConnectors(user).accounts.filter(publishable);
   const accounts = wanted.flatMap((k) => mine.find((a) => a.key === k) ?? []);
   if (accounts.length !== wanted.length) return bad("Account not found, or its sign-in expired. See Settings → Social accounts.");
+  for (const a of accounts) {
+    const permission = publishingPermission(a);
+    if (permission === "missing" || permission === "expired") {
+      const platform = a.platform === "instagram" ? "Instagram" : "Facebook";
+      return bad(`Publishing permission for @${a.handle} on ${platform} ${permission === "expired" ? "expired" : "is missing"}. Sign in again in Settings → Social accounts and allow publishing.`);
+    }
+  }
   if (body?.trial !== undefined && !TRIALS.includes(body.trial)) return bad("A trial reel is manual or auto");
   if (body?.trial && accounts.some((a) => a.platform !== "instagram")) return bad("Trial reels are only for Instagram");
   if (body?.caption !== undefined && typeof body.caption !== "string") return bad("The post description is text");
