@@ -17,7 +17,7 @@ import {
   ImagePlus,
   Link2,
   Loader2,
-  Merge,
+  Layers,
   MoreHorizontal,
   NotebookPen,
   Palette,
@@ -53,6 +53,10 @@ import { useWorkspace } from "@/lib/workspace";
 import type { AssetCard, LibrarySummary, Piece, PieceItem } from "@contracts/library";
 import { Button } from "@/components/ui/button";
 import { Card, PostsCard } from "./FinalsPosts";
+import { StackPicker } from "./StackPicker";
+import { ThumbImg } from "@/components/ThumbImg";
+import { localThumb } from "@/lib/local-thumbs";
+import { coverOf, patchFinals, pieceFromList, pieceKey, replaced, savedPieces, type PieceView } from "@/lib/finals-cache";
 import {
   addPieceItem,
   describeFinalsPiece,
@@ -192,7 +196,6 @@ export function PieceEditor({
   piece,
   cards,
   readOnly = false,
-  others,
   loadOthers,
   onPiece,
   onGone,
@@ -209,9 +212,7 @@ export function PieceEditor({
   cards: AssetCard[];
   /** Some item is not visible to the account: every control is off. */
   readOnly?: boolean;
-  /** The other pieces of this Finals list (the merge picker). */
-  others?: Piece[];
-  /** Lazy loader for other Finals pieces, invoked only when the Piece menu opens. */
+  /** The pieces of this Finals list, for Stack with…; asked when it opens. */
   loadOthers?: () => Promise<Piece[]>;
   onPiece: (next: Piece) => void;
   /** The piece left Finals (trashed): back to the list. */
@@ -243,8 +244,11 @@ export function PieceEditor({
   const [pickId, setPickId] = useState<string | null>(null);
   const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>([]);
   const [sharing, setSharing] = useState<{ kind: "piece" | "version"; id: string; title: string } | null>(null);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [lazyOthers, setLazyOthers] = useState<Piece[] | null>(null);
+  // Stack with…: the picker is open, and the pieces it offers
+  const [stacking, setStacking] = useState(false);
+  const [others, setOthers] = useState<Piece[]>([]);
+  const nameField = useRef<HTMLDivElement>(null);
+  const versionField = useRef<HTMLLabelElement>(null);
   const files = useRef<HTMLInputElement>(null);
   // Replace file: the input, and the item whose file it replaces
   const swapFile = useRef<HTMLInputElement>(null);
@@ -259,6 +263,8 @@ export function PieceEditor({
   const pick = piece.items.find((i) => i.id === pickId) ?? cover;
   const pickVersion = pick?.versionId ?? null;
   const pickIsVideo = pickVersion ? byVersion.get(pickVersion)?.kind !== "image" : false;
+  const pickCard = pickVersion ? byVersion.get(pickVersion) : undefined;
+  const wide = kind !== "carousel" && (pickCard?.width ?? 0) > (pickCard?.height ?? 0);
   // a video this computer has plays from it (lib/play-here.ts): its original or cached proxy, as the library's player
   const play = usePlayFrom(`/api/library/media/${pickVersion}/play`, pickVersion ? () => localOf(libraryId, pickVersion) : undefined);
 
@@ -273,19 +279,12 @@ export function PieceEditor({
     };
   }, [pickVersion, pickIsVideo]);
 
-  // Load merge targets only when the header menu actually opens.
-  useEffect(() => {
-    if (!menuOpen || others !== undefined || !loadOthers || lazyOthers !== null) return;
-    let live = true;
-    void loadOthers()
-      .then((list) => live && setLazyOthers(list))
-      .catch(() => live && setLazyOthers([]));
-    return () => {
-      live = false;
-    };
-  }, [menuOpen, others, loadOthers, lazyOthers]);
+  const openStack = () => {
+    setOthers(savedPieces(libraryId)); // what the list has, at once
+    setStacking(true);
+    void loadOthers?.().then(setOthers, () => {});
+  };
 
-  const mergeTargets = others ?? lazyOthers ?? [];
   const [describeJob, setDescribeJob] = useState<FinalsDescribeStatus | null>(null);
   const [describeStarting, setDescribeStarting] = useState(false);
   const [copiedDesc, setCopiedDesc] = useState(false);
@@ -366,7 +365,6 @@ export function PieceEditor({
     }
   };
 
-  // Runs the calls one after another; only the last answer (the piece as the server holds it) is kept.
   /** A cover design from the frame the player is on: tall for an upright video, a wide thumbnail for a wide one. */
   const designCover = async () => {
     const v = player.current;
@@ -383,21 +381,40 @@ export function PieceEditor({
       setBusy(false);
     }
   };
-  // whether every call went through
-  const run = async (calls: (() => Promise<Piece>)[]): Promise<boolean> => {
-    setBusy(true);
+  // changes shown before their answer: only the newest one's answer is drawn, so an older one never takes it back
+  const newest = useRef(0);
+  /** Runs the calls in order; whether all went through. With `next` it shows at once and nothing waits for it. */
+  const run = async (calls: (() => Promise<Piece>)[], next?: Piece): Promise<boolean> => {
+    const mine = ++newest.current;
+    if (next) onPiece(next);
+    else setBusy(true);
     setError(null);
     try {
       let last: Piece | undefined;
       for (const call of calls) last = await call();
-      if (last) onPiece(last);
+      if (last && mine === newest.current) onPiece(last);
       return true;
     } catch (e) {
       setError(message(e));
+      if (next && mine === newest.current) onPiece(piece);
+      else if (next) onReload();
       return false;
     } finally {
-      setBusy(false);
+      if (!next) setBusy(false);
     }
+  };
+  /** The piece with one item changed. */
+  const withItem = (id: string, patch: Partial<PieceItem>): Piece => ({ ...piece, items: piece.items.map((i) => (i.id === id ? { ...i, ...patch } : i)) });
+
+  // Rename in a menu: the name's own field, its text selected (the menu gives focus back to its button first)
+  const editing = useRef(false);
+  const edit = (field: { current: HTMLElement | null }) => {
+    editing.current = true;
+    setTimeout(() => field.current?.querySelector("input")?.select());
+  };
+  const keepFocus = (e: Event) => {
+    if (editing.current) e.preventDefault();
+    editing.current = false;
   };
 
   const itemCall = (item: PieceItem, patch: Parameters<typeof patchPieceItem>[3]) => () =>
@@ -406,31 +423,14 @@ export function PieceEditor({
   // Optimistically reorder immediately, persist the full order atomically, and roll back on error.
   const moveTo = async (from: number, to: number) => {
     if (from === to || from < 0 || to < 0 || from >= piece.items.length || to >= piece.items.length) return;
-    const prev = piece;
     const order = [...piece.items];
     const [moved] = order.splice(from, 1);
     order.splice(to, 0, moved);
-    const optimistic: Piece = { ...piece, items: order.map((it, idx) => ({ ...it, position: idx + 1 })) };
-    onPiece(optimistic);
-    setBusy(true);
-    setError(null);
-    try {
-      const fresh = await reorderPieceItems(
-        libraryId,
-        piece.id,
-        order.map((it) => it.id),
-      );
-      onPiece(fresh);
-    } catch (e) {
-      onPiece(prev);
-      setError(message(e));
-    } finally {
-      setBusy(false);
-    }
+    await run([() => reorderPieceItems(libraryId, piece.id, order.map((it) => it.id))], { ...piece, items: order.map((it, idx) => ({ ...it, position: idx + 1 })) });
   };
 
   const rename = (label: string) => {
-    if (label.trim() && label.trim() !== piece.label) void run([() => renamePiece(libraryId, piece.id, label.trim())]);
+    if (label.trim() && label.trim() !== piece.label) void run([() => renamePiece(libraryId, piece.id, label.trim())], { ...piece, label: label.trim() });
   };
 
   const trash = async () => {
@@ -453,10 +453,9 @@ export function PieceEditor({
     try {
       const next = await mergePiece(libraryId, piece.id, fromId);
       onPiece(next);
-      setLazyOthers(null);
       onReload();
       // onReload reads the open piece again, whichever is open by then
-      undoable("pieces merged", () => restorePiece(libraryId, fromId).then(onReload, (e: unknown) => setError(message(e))));
+      undoable("pieces stacked", () => restorePiece(libraryId, fromId).then(onReload, (e: unknown) => setError(message(e))));
     } catch (e) {
       setError(message(e));
     } finally {
@@ -567,6 +566,7 @@ export function PieceEditor({
     }
   };
 
+  const workshopLink = <WorkshopLink piece={piece} disabled={locked} onOpenSession={onOpenSession} onLinked={onReload} linked={linked} />;
   const versionName = (item: PieceItem, n: number) => item.label ?? (item.versionId && byVersion.get(item.versionId)?.title) ?? `Version ${n + 1}`;
   const posted = piece.items.some((i) => i.postings.length > 0);
   const many = piece.items.length > 1;
@@ -595,7 +595,7 @@ export function PieceEditor({
       }}
     >
       <header className="flex items-start gap-2 border-b border-zinc-500/25 py-3 pl-4 pr-12 sm:pl-5">
-        <div className="min-w-0 flex-1">
+        <div ref={nameField} className="min-w-0 flex-1">
           <SavedText
             value={piece.label}
             label="Piece name"
@@ -616,13 +616,21 @@ export function PieceEditor({
         <Button variant="outline" size="sm" disabled={readOnly} onClick={() => setSharing({ kind: "piece", id: piece.id, title: piece.label })}>
           <Share2 className="h-4 w-4" /> Share
         </Button>
-        <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
+        <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button variant="outline" size="sm" aria-label="Piece menu" disabled={locked}>
               <MoreHorizontal className="h-4 w-4" />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
+          <DropdownMenuContent align="end" onCloseAutoFocus={keepFocus}>
+            <DropdownMenuItem onSelect={() => edit(nameField)}>
+              <PenLine className="h-4 w-4" /> Rename
+            </DropdownMenuItem>
+            {loadOthers && (
+              <DropdownMenuItem onSelect={openStack}>
+                <Layers className="h-4 w-4" /> Stack with…
+              </DropdownMenuItem>
+            )}
             <DropdownMenuSub>
               <DropdownMenuSubTrigger>
                 <Shapes className="h-4 w-4" /> Type
@@ -633,7 +641,7 @@ export function PieceEditor({
                   onValueChange={(v) => {
                     const was = piece.kind ?? null;
                     if (typeOf(v) === was) return; // the type it has already: nothing to save
-                    void run([() => setPieceKind(libraryId, piece.id, typeOf(v))]).then((ok) =>
+                    void run([() => setPieceKind(libraryId, piece.id, typeOf(v))], { ...piece, kind: typeOf(v) }).then((ok) =>
                       ok && undoable("type changed", () => setPieceKind(libraryId, piece.id, was).then(onPiece, (e: unknown) => setError(message(e)))),
                     );
                   }}
@@ -647,24 +655,6 @@ export function PieceEditor({
               </DropdownMenuSubContent>
             </DropdownMenuSub>
             <DropdownMenuSeparator />
-            {menuOpen && mergeTargets.length > 0 && (
-              <>
-                <DropdownMenuSub>
-                  <DropdownMenuSubTrigger>
-                    <Merge className="h-4 w-4" /> Merge piece
-                  </DropdownMenuSubTrigger>
-                  <DropdownMenuSubContent className="max-h-80 overflow-y-auto">
-                    {mergeTargets.map((o) => (
-                      <DropdownMenuItem key={o.id} onSelect={() => void mergeIn(o.id)}>
-                        <span className="min-w-0 flex-1 truncate">{o.label}</span>
-                        <span className="text-xs text-zinc-500">{o.items.length}</span>
-                      </DropdownMenuItem>
-                    ))}
-                  </DropdownMenuSubContent>
-                </DropdownMenuSub>
-                <DropdownMenuSeparator />
-              </>
-            )}
             <DropdownMenuItem variant="destructive" onSelect={() => void trash()}>
               <Trash2 className="h-4 w-4" /> Move to trash
             </DropdownMenuItem>
@@ -672,7 +662,12 @@ export function PieceEditor({
         </DropdownMenu>
       </header>
 
-      <div className="grid min-h-0 flex-1 overflow-y-auto md:grid-cols-[minmax(0,300px)_1fr]">
+      <div
+        className={cn(
+          "grid min-h-0 flex-1 overflow-y-auto",
+          wide ? "md:grid-cols-[minmax(0,480px)_1fr]" : "md:grid-cols-[minmax(0,300px)_1fr]",
+        )}
+      >
         <section aria-label="Cover" className="flex flex-col gap-3 border-b border-zinc-500/25 p-4 sm:p-5 md:border-b-0 md:border-r">
           {kind === "carousel" ? (
             <Carousel
@@ -683,20 +678,28 @@ export function PieceEditor({
               onAt={(i) => setPickId(piece.items[i]?.id ?? null)}
             />
           ) : pickVersion ? (
-            pickIsVideo ? (
-              <video
-                key={pickVersion}
-                ref={player}
-                src={play.src}
-                onError={play.onError}
-                controls
-                playsInline
-                preload="metadata"
-                className="mx-auto aspect-[9/16] max-h-[55dvh] w-full rounded-lg bg-black object-contain"
-              />
-            ) : (
-              <img key={pickVersion} src={play.src} onError={play.onError} alt="" className="mx-auto aspect-[9/16] max-h-[55dvh] w-full rounded-lg bg-black object-contain" />
-            )
+            // the video's own shape, with its picture under it until the first frame is there
+            <div
+              key={pickVersion}
+              className="relative mx-auto max-h-[55dvh] w-full overflow-hidden rounded-lg bg-black"
+              style={{ aspectRatio: pickCard?.width && pickCard.height ? `${pickCard.width} / ${pickCard.height}` : "9 / 16" }}
+            >
+              <ThumbImg src={thumbOf(pickVersion, byVersion)!} className="absolute inset-0 h-full w-full object-contain" />
+              {pickIsVideo ? (
+                <video
+                  ref={player}
+                  src={play.src}
+                  poster={localThumb(thumbOf(pickVersion, byVersion))}
+                  onError={play.onError}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  className="absolute inset-0 h-full w-full object-contain"
+                />
+              ) : (
+                <img src={play.src} onError={play.onError} alt="" className="absolute inset-0 h-full w-full object-contain" />
+              )}
+            </div>
           ) : (
             <div className="flex aspect-[9/16] max-h-[55dvh] w-full items-center justify-center rounded-lg bg-black">
               <ImageOff className="h-8 w-8 text-zinc-800" />
@@ -704,15 +707,9 @@ export function PieceEditor({
           )}
 
           <div className="flex items-center gap-3 rounded-lg border border-zinc-500/25 p-2">
-            <span className="relative block h-12 w-10 shrink-0 overflow-hidden rounded bg-black">
+            <span className="relative block h-12 w-10 shrink-0 overflow-hidden rounded">
               {(piece.coverUrl || cover?.versionId) && (
-                <img
-                  src={piece.coverUrl ?? thumbOf(cover?.versionId ?? null, byVersion)}
-                  alt=""
-                  draggable={false}
-                  onError={(e) => (e.currentTarget.style.visibility = "hidden")}
-                  className="h-full w-full object-cover"
-                />
+                <ThumbImg src={(piece.coverUrl ?? thumbOf(cover?.versionId ?? null, byVersion))!} className="absolute inset-0 h-full w-full object-cover" />
               )}
             </span>
             <span className="min-w-0 flex-1">
@@ -913,17 +910,8 @@ export function PieceEditor({
                       onClick={() => setPickId(item.id)}
                       className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
                     >
-                      <span className="relative block h-11 w-8 shrink-0 overflow-hidden rounded bg-black">
-                        {item.versionId && (
-                          <img
-                            src={thumbOf(item.versionId, byVersion)}
-                            alt=""
-                            draggable={false}
-                            loading="lazy"
-                            onError={(e) => (e.currentTarget.style.visibility = "hidden")}
-                            className="h-full w-full object-cover"
-                          />
-                        )}
+                      <span className="relative block h-11 w-8 shrink-0 overflow-hidden rounded">
+                        {item.versionId && <ThumbImg src={thumbOf(item.versionId, byVersion)!} className="absolute inset-0 h-full w-full object-cover" />}
                       </span>
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-sm">{name}</span>
@@ -945,7 +933,7 @@ export function PieceEditor({
                       title={item.winner ? "Winner" : "Make winner"}
                       aria-pressed={item.winner}
                       disabled={locked}
-                      onClick={() => void run([itemCall(item, { winner: !item.winner })])}
+                      onClick={() => void run([itemCall(item, { winner: !item.winner })], { ...piece, items: piece.items.map((i) => ({ ...i, winner: i.id === item.id && !item.winner })) })}
                     >
                       <Star className={cn("h-4 w-4", item.winner ? "fill-amber-400 text-amber-400" : "text-zinc-600")} />
                     </Button>
@@ -955,7 +943,17 @@ export function PieceEditor({
                           <MoreHorizontal className="h-4 w-4" />
                         </Button>
                       </DropdownMenuTrigger>
-                      <DropdownMenuContent align="end">
+                      <DropdownMenuContent align="end" onCloseAutoFocus={keepFocus}>
+                        {kind !== "carousel" && (
+                          <DropdownMenuItem
+                            onSelect={() => {
+                              setPickId(item.id);
+                              edit(versionField);
+                            }}
+                          >
+                            <PenLine className="h-4 w-4" /> Rename
+                          </DropdownMenuItem>
+                        )}
                         <DropdownMenuItem disabled={i === 0} onSelect={() => void moveTo(i, i - 1)}>
                           <ArrowUp className="h-4 w-4" /> Move up
                         </DropdownMenuItem>
@@ -979,7 +977,7 @@ export function PieceEditor({
                           <Scissors className="h-4 w-4" /> Make its own piece
                         </DropdownMenuItem>
                         <DropdownMenuSeparator />
-                        <DropdownMenuItem variant="destructive" onSelect={() => void run([() => removePieceItem(libraryId, piece.id, item.id)])}>
+                        <DropdownMenuItem variant="destructive" onSelect={() => void run([() => removePieceItem(libraryId, piece.id, item.id)], { ...piece, items: piece.items.filter((i) => i.id !== item.id) })}>
                           <X className="h-4 w-4" /> Remove from piece
                         </DropdownMenuItem>
                       </DropdownMenuContent>
@@ -1008,14 +1006,14 @@ export function PieceEditor({
             return (
               <section aria-label="Post" key={pick.id} className="flex flex-col gap-4">
                 {many && !carousel && (
-                  <label className="flex flex-col gap-1">
+                  <label ref={versionField} className="flex flex-col gap-1">
                     <span className="text-xs text-zinc-500">Version name</span>
                     <SavedText
                       value={pick.label ?? ""}
                       label={`Version ${selIndex + 1} name`}
                       placeholder={(pick.versionId && byVersion.get(pick.versionId)?.title) || "Version name"}
                       disabled={locked}
-                      onSave={(text) => void run([itemCall(pick, { label: text.trim() || null })])}
+                      onSave={(text) => void run([itemCall(pick, { label: text.trim() || null })], withItem(pick.id, { label: text.trim() || null }))}
                     />
                   </label>
                 )}
@@ -1063,9 +1061,11 @@ export function PieceEditor({
                     value={effDesc}
                     label={carousel ? "Post description" : `Post description for version ${selIndex + 1}`}
                     disabled={locked}
-                    onSave={(text) => void run([itemCall(descItem, { postDescription: text.trim() })])}
+                    onSave={(text) => void run([itemCall(descItem, { postDescription: text.trim() })], withItem(descItem.id, { postDescription: text.trim() }))}
                   />
                 </div>
+              {workshopLink}
+              {/* last: the suggested posts arrive later and grow it, with nothing under it to push down */}
               <PostsCard
                 key={postTo.id}
                 libraryId={libraryId}
@@ -1084,7 +1084,7 @@ export function PieceEditor({
             );
           })()}
 
-          <WorkshopLink piece={piece} disabled={locked} onOpenSession={onOpenSession} onLinked={onReload} linked={linked} />
+          {!pick && workshopLink}
         </div>
       </div>
       {fileOver && (
@@ -1095,6 +1095,9 @@ export function PieceEditor({
             <p className="text-xs text-zinc-500">Files will be added in name order</p>
           </div>
         </div>
+      )}
+      {stacking && (
+        <StackPicker into={piece} pieces={others.map((p) => ({ piece: p, cover: coverOf(p) }))} onPick={(from) => void mergeIn(from.id)} onClose={() => setStacking(false)} />
       )}
       {sharing && (
         <ClipShare
@@ -1127,9 +1130,11 @@ function Slide({ libraryId, item, label, video, active }: { libraryId: string; i
     <div aria-label={label} className="flex h-full w-full shrink-0 snap-center items-center justify-center">
       {v && video ? (
         active && play.src ? (
-          <video ref={vid} src={play.src} onError={play.onError} controls playsInline preload="metadata" className="h-full w-full object-contain" />
+          <video ref={vid} src={play.src} poster={localThumb(`/api/library/media/${v}/thumb`)} onError={play.onError} controls playsInline preload="metadata" className="h-full w-full object-contain" />
         ) : (
-          <img src={`/api/library/media/${v}/thumb`} alt="" draggable={false} loading="lazy" className="h-full w-full object-contain" />
+          <span className="relative block h-full w-full">
+            <ThumbImg src={`/api/library/media/${v}/thumb`} lazy className="h-full w-full object-contain" />
+          </span>
         )
       ) : v && play.src ? (
         <img src={play.src} onError={play.onError} alt="" draggable={false} loading="lazy" className="h-full w-full object-contain" />
@@ -1342,11 +1347,22 @@ function WorkshopLink({
   );
 }
 
-type PieceView = {
-  found: { library: LibrarySummary; piece: Piece } | null;
-  cards: AssetCard[];
-  workshop: Record<string, WorkshopFinal>;
-};
+/** A piece opened by its link, before anything is known of it: the window's boxes in their places. */
+function PieceFrame() {
+  return (
+    <div aria-hidden="true" className="flex min-h-0 flex-1 flex-col">
+      <div className="h-[69px] shrink-0 border-b border-zinc-500/25" />
+      <div className="grid min-h-0 flex-1 gap-5 overflow-hidden p-5 md:grid-cols-[260px_1fr]">
+        <div className="aspect-[9/16] max-h-[55dvh] w-full rounded-lg bg-zinc-500/10" />
+        <div className="flex flex-col gap-2">
+          {Array.from({ length: 6 }, (_, i) => (
+            <div key={i} className="h-[54px] shrink-0 rounded-lg bg-zinc-500/10" />
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 /** The piece in the first library that has it, its versions' cards, and its Workshop link. */
 async function loadPieceView(pieceId: string): Promise<PieceView> {
@@ -1380,8 +1396,12 @@ export default function FinalsPiecePage() {
     setClosing(false);
   }, [pieceId]);
   // the saved copy paints at once; the change stream's library topic reads it again (lib/local-cache)
-  const view = useCachedLoad<PieceView>(pieceId ? `/api/library/finals-piece/${pieceId}` : null, () => loadPieceView(pieceId));
-  const found = view.data ? view.data.found : undefined;
+  const view = useCachedLoad<PieceView>(pieceId ? pieceKey(pieceId) : null, () => loadPieceView(pieceId));
+  // never opened here: what the list knows of it, so the window opens full and its own read only fills in the rest
+  const unread = view.data === null;
+  const fromCards = useMemo(() => (unread && pieceId ? pieceFromList(pieceId) : null), [unread, pieceId]);
+  const data = view.data ?? fromCards;
+  const found = data ? data.found : undefined;
   const libraryId = found?.library.id;
   const loadOthers = useCallback(async () => {
     if (!libraryId) return [];
@@ -1416,11 +1436,14 @@ export default function FinalsPiecePage() {
   }, [active, close]);
 
   if (!active) return null;
-  const cards = view.data?.cards ?? [];
-  const workshop = view.data?.workshop ?? {};
-  const error = view.data ? null : view.error || null;
+  const cards = data?.cards ?? [];
+  const workshop = data?.workshop ?? {};
+  const error = data ? null : view.error || null;
   const reload = () => void view.refresh().catch(() => {});
-  const setFound = (next: { library: LibrarySummary; piece: Piece }) => view.set((v) => v && { ...v, found: next });
+  const setFound = (next: { library: LibrarySummary; piece: Piece }) => {
+    view.set((v) => ({ ...(v ?? fromCards ?? { cards: [], workshop: {} }), found: next }));
+    patchFinals(next.library.id, replaced(next.piece)); // the card behind the window too
+  };
   const library = found?.library ?? null;
   const piece = found?.piece;
 
@@ -1435,7 +1458,7 @@ export default function FinalsPiecePage() {
         aria-modal="true"
         aria-label={piece?.label ?? "Piece"}
         data-slot="dialog-content"
-        className="relative z-10 flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-lg border bg-background shadow-lg max-sm:h-dvh max-sm:max-h-dvh max-sm:max-w-none max-sm:rounded-none max-sm:border-0 sm:max-w-5xl"
+        className="relative z-10 flex h-[92dvh] w-full flex-col overflow-hidden rounded-lg border bg-background shadow-lg max-sm:h-dvh max-sm:max-w-none max-sm:rounded-none max-sm:border-0 sm:max-h-[960px] sm:max-w-5xl"
       >
         <button
           type="button"
@@ -1446,7 +1469,7 @@ export default function FinalsPiecePage() {
           <X className="h-4 w-4" />
         </button>
         {error && <p className="p-5 text-sm text-red-500">{error}</p>}
-        {found === undefined && !error && <div aria-hidden="true" className="h-[520px]" />}
+        {found === undefined && !error && <PieceFrame />}
         {found === null && <p className="py-16 text-center text-sm text-zinc-500">Piece not found</p>}
         {library && piece && (
           <PieceEditor
@@ -1458,7 +1481,10 @@ export default function FinalsPiecePage() {
             loadOthers={loadOthers}
             readOnly={!canChange(me, "media") || !!library.readOnly || !piece.writable}
             onPiece={(next) => setFound({ library, piece: { ...next, writable: piece.writable } })}
-            onGone={close}
+            onGone={() => {
+              patchFinals(library.id, (ps) => ps.filter((p) => p.id !== piece.id));
+              close();
+            }}
             onReload={reload}
             onOpen={(id) => navigate(`/finals/${id}`, { replace: true, state: location.state })}
             onOpenSession={(path) => navigate(path)}

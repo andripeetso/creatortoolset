@@ -1,7 +1,10 @@
-import { memo, useCallback, useContext, useMemo, useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
+import { toast } from "sonner";
 import { Link, UNSAFE_NavigationContext, useParams, useSearchParams } from "react-router";
-import { Clapperboard, Folder, GalleryHorizontalEnd, ImageOff, Layers, LayoutGrid, Megaphone, MonitorPlay, RotateCcw, Trash2, Upload, UploadCloud } from "lucide-react";
+import { Check, Clapperboard, Folder, GalleryHorizontalEnd, ImageOff, Layers, LayoutGrid, Megaphone, MonitorPlay, RotateCcw, Trash2, Upload, UploadCloud, X } from "lucide-react";
 import {
+  DropdownMenu,
+  DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
@@ -9,11 +12,13 @@ import {
   DropdownMenuSub,
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
+  DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { PointMenu } from "@/components/ui/point-menu";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { ClipShare } from "./library/ClipShare";
 import { PostHints, PostingForm } from "./FinalsPosts";
+import { StackPicker } from "./StackPicker";
 import { FinalsUploadDialog } from "./FinalsUploadDialog";
 import { PLATFORMS } from "@contracts/connectors";
 import { canChange, useMe } from "@/lib/auth";
@@ -29,19 +34,14 @@ import {
   postItem,
   postTextOf,
   setPieceKind,
-  cardsOfVersions,
   createPieceFolder,
   deletePieceFolder,
-  getWorkshopFinals,
   isFinals,
   listCollections,
   listLibraries,
-  listPieceFolders,
-  listPieces,
   listTrashedPieces,
   mergePiece,
   movePiece,
-  pieceVersions,
   pieceSaveUrl,
   renamePiece,
   renamePieceFolder,
@@ -51,6 +51,8 @@ import {
   type WorkshopFinal,
 } from "@/lib/library";
 import { useCachedLoad } from "@/lib/local-cache";
+import { changeFinals, collectionsKey, coverOf, finalsKey, loadFinals, patchFinals, replaced, restored, savedPieces, stacked, type FinalsLists } from "@/lib/finals-cache";
+import { ThumbImg } from "@/components/ThumbImg";
 import { libraryBadges, libraryFacets, pickedFor } from "@/lib/library-slots";
 import { cn } from "@/lib/utils";
 import { BrowseBar, NewFolderButton } from "@/components/browse/Bar";
@@ -131,7 +133,7 @@ export function finalsTiles(pieces: Piece[], cards: AssetCard[], faceted: boolea
       piece,
       kind,
       card,
-      cover: piece.coverUrl ?? card?.thumbUrl ?? (win?.versionId ? `/api/library/media/${win.versionId}/thumb` : undefined),
+      cover: piece.coverUrl ?? card?.thumbUrl ?? coverOf(piece),
       posted: piece.items.some((i) => i.postings.length > 0),
       wide: kind === "youtube" || landscape,
     });
@@ -147,7 +149,7 @@ export function FinalsView({
   hasFinals,
   pieces,
   cards,
-  picked,
+  picked: facets,
   onFacets,
   workshop = {},
   folders = [],
@@ -179,7 +181,7 @@ export function FinalsView({
   }, []);
 
   // Only the facets Finals shows narrow it: a Media Library facet (scope "library") never filters these pieces.
-  const own = useMemo(() => pickedFor(picked, "finals"), [picked]);
+  const own = useMemo(() => pickedFor(facets, "finals"), [facets]);
   const faceted = useMemo(() => Object.values(own).some((v) => v.length > 0), [own]);
   const all = useMemo(() => finalsTiles(pieces, cards, faceted), [pieces, cards, faceted]);
   const byName = sort === "name" || sort === "name-za";
@@ -206,30 +208,65 @@ export function FinalsView({
     return map;
   }, [here]);
 
-  // Only built when a right-click menu is actually open (avoids O(N^2) menu nodes on every render).
-  const mergeList = useMemo(() => {
-    if (!menu || !actions) return [];
-    return pieces
-      .filter((o) => o.id !== menu.piece.id)
-      .sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: "base" }));
-  }, [menu, actions, pieces]);
+  const change = actions && "onStack" in actions ? actions : undefined;
 
-  // drag a piece onto another to stack it there: the same merge as the menu's Merge piece, with Undo
-  const merge = actions && "onMerge" in actions ? actions.onMerge : undefined;
+  // several pieces picked: the box on a card, ⌘/Ctrl-click for one more, Shift-click for a range. A piece not shown is not picked.
+  const [sel, setSel] = useState<{ ids: string[]; anchor?: string }>({ ids: [] });
+  const picked = useMemo(() => {
+    const on = new Set(shown.map((t) => t.piece.id));
+    return new Set(sel.ids.filter((id) => on.has(id)));
+  }, [sel.ids, shown]);
+  const now = useRef({ shown, picked, pieces });
+  useLayoutEffect(() => {
+    now.current = { shown, picked, pieces };
+  });
+  const onPick = useCallback((id: string, range: boolean) => {
+    const order = now.current.shown.map((t) => t.piece.id);
+    setSel((s) => {
+      const from = s.anchor ? order.indexOf(s.anchor) : -1;
+      const to = order.indexOf(id);
+      if (range && from >= 0) return { ids: [...new Set([...s.ids, ...order.slice(Math.min(from, to), Math.max(from, to) + 1)])], anchor: s.anchor };
+      return { ids: s.ids.includes(id) ? s.ids.filter((x) => x !== id) : [...s.ids, id], anchor: id };
+    });
+  }, []);
+  const clear = () => setSel({ ids: [] });
+  useEffect(() => {
+    if (!picked.size) return;
+    // Esc closes a menu or a window first
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && !e.defaultPrevented && !document.querySelector('[role="menu"], [role="dialog"], [role="alertdialog"]') && setSel({ ids: [] });
+    window.addEventListener("keydown", esc);
+    return () => window.removeEventListener("keydown", esc);
+  }, [picked.size]);
+  /** The pieces of these ids, in that order. */
+  const byIds = (ids: string[]) => ids.flatMap((id) => pieces.find((p) => p.id === id) ?? []);
+  /** What a card carries in a drag: itself, or every picked piece when it is one of them. */
+  const carried = useCallback((id: string) => (now.current.picked.has(id) ? [...now.current.picked] : [id]), []);
+
+  // drag a piece onto another to stack it there
+  const [stackInto, setStackInto] = useState<Piece | null>(null);
+  const stack = change?.onStack;
   const onStack = useCallback(
-    (onto: Piece, fromId: string) => {
-      const from = pieces.find((p) => p.id === fromId);
-      if (from) merge?.(onto, from);
+    (onto: Piece, ids: string[]) => {
+      const from = ids.filter((id) => id !== onto.id).flatMap((id) => now.current.pieces.find((p) => p.id === id) ?? []);
+      if (!from.length) return;
+      stack?.(onto, from);
+      setSel({ ids: [] });
     },
-    [pieces, merge],
+    [stack],
   );
+  const cardProps = {
+    onMenu: actions ? openMenu : undefined,
+    onStack: stack ? onStack : undefined,
+    onPick: change ? onPick : undefined,
+    carried,
+    picking: picked.size > 0,
+  };
 
   if (!hasFinals) return <p className="py-16 text-center text-sm text-zinc-500">No pieces</p>;
 
   const kinds: (FinalsKind | null)[] = [null, ...PIECE_KINDS];
-  const onMenu = actions ? openMenu : undefined;
   const folderCards = open || filtering ? [] : folders;
-  const move = actions && "onMove" in actions ? actions : undefined;
+  const move = change;
   const folderProps = (f: PieceFolder): FolderProps & { covers: Cover[] } => {
     const inside = all.filter((t) => t.piece.folderId === f.id);
     return {
@@ -239,10 +276,11 @@ export function FinalsView({
       covers: inside.flatMap((t) => (t.cover ? [{ src: t.cover }] : [])).slice(0, 4),
       drop: move && {
         type: STACK_DRAG,
-        onItems: (ids) => ids.forEach((id) => {
-          const p = pieces.find((x) => x.id === id);
-          if (p && p.folderId !== f.id) move.onMove(p, f.id);
-        }),
+        onItems: (ids) => {
+          const going = byIds(ids).filter((p) => p.folderId !== f.id);
+          if (going.length) move.onMove(going, f.id);
+          clear();
+        },
         label: "Move into this folder",
       },
       onRename: move && (() => move.onRenameFolder(f)),
@@ -276,9 +314,11 @@ export function FinalsView({
         })}
       </div>
 
-      <div className="flex flex-wrap items-center gap-2">
-        <LibraryFacetBar facets={libraryFacets("finals")} value={picked} onChange={onFacets} />
-      </div>
+      {libraryFacets("finals").length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <LibraryFacetBar facets={libraryFacets("finals")} value={facets} onChange={onFacets} />
+        </div>
+      )}
 
       {all.length > 0 && (
         <BrowseBar
@@ -308,7 +348,7 @@ export function FinalsView({
             <FolderRow key={f.id} {...folderProps(f)} />
           ))}
           {shown.map((t) => (
-            <PieceRow key={t.piece.id} tile={t} work={workshop[t.piece.id]} onMenu={onMenu} onStack={merge ? onStack : undefined} />
+            <PieceRow key={t.piece.id} tile={t} work={workshop[t.piece.id]} picked={picked.has(t.piece.id)} {...cardProps} />
           ))}
         </div>
       ) : (
@@ -318,13 +358,73 @@ export function FinalsView({
             <FolderCard key={f.id} {...folderProps(f)} aspect="portrait" />
           ))}
           {shown.map((t) => (
-            <PieceCard key={t.piece.id} tile={t} work={workshop[t.piece.id]} onMenu={onMenu} onStack={merge ? onStack : undefined} />
+            <PieceCard key={t.piece.id} tile={t} work={workshop[t.piece.id]} picked={picked.has(t.piece.id)} {...cardProps} />
           ))}
         </div>
       )}
 
       {actions && menu && (
-        <PiecePointMenu piece={menu.piece} at={menu.at} into={mergeList} folders={folders} actions={actions} onClose={() => setMenu(null)} />
+        <PiecePointMenu
+          piece={menu.piece}
+          at={menu.at}
+          folders={folders}
+          actions={actions}
+          onStackWith={pieces.length > 1 ? () => setStackInto(menu.piece) : undefined}
+          onSelect={() => onPick(menu.piece.id, false)}
+          selected={picked.has(menu.piece.id)}
+          onClose={() => setMenu(null)}
+        />
+      )}
+      {stackInto && stack && (
+        <StackPicker
+          into={stackInto}
+          pieces={[...all].sort((a, b) => a.piece.label.localeCompare(b.piece.label, undefined, { numeric: true, sensitivity: "base" }))}
+          onPick={(from) => stack(stackInto, [from])}
+          onClose={() => setStackInto(null)}
+        />
+      )}
+      {change && picked.size > 0 && (
+        <div role="toolbar" aria-label="Selected pieces" className="fixed inset-x-0 bottom-4 z-40 flex justify-center px-4">
+          <div className="flex items-center gap-1 rounded-xl border border-zinc-500/30 bg-background p-1.5 pl-3.5 text-sm shadow-2xl">
+            <span className="mr-2 whitespace-nowrap tabular-nums">{picked.size} selected</span>
+            <Button
+              size="sm"
+              disabled={picked.size < 2}
+              title={picked.size < 2 ? "Select another piece to stack" : `Into ${byIds([...picked])[0]?.label}`}
+              onClick={() => {
+                const [into, ...from] = [...picked];
+                onStack(byIds([into!])[0]!, from);
+              }}
+            >
+              <Layers className="h-4 w-4" /> Stack
+            </Button>
+            {(open || folders.length > 0) && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button size="sm" variant="ghost">
+                    <Folder className="h-4 w-4" /> Move to
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="center" side="top" className="max-h-80 w-56 overflow-y-auto">
+                  {open && <DropdownMenuItem onSelect={() => (change.onMove(byIds([...picked]), null), clear())}>Top level</DropdownMenuItem>}
+                  {folders
+                    .filter((f) => f.id !== open)
+                    .map((f) => (
+                      <DropdownMenuItem key={f.id} onSelect={() => (change.onMove(byIds([...picked]), f.id), clear())}>
+                        <Folder /> <span className="min-w-0 flex-1 truncate">{f.name}</span>
+                      </DropdownMenuItem>
+                    ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+            <Button size="sm" variant="ghost" className="text-red-500 hover:text-red-500" onClick={() => (change.onTrash(byIds([...picked])), clear())}>
+              <Trash2 className="h-4 w-4" /> Move to trash
+            </Button>
+            <Button size="sm" variant="ghost" aria-label="Clear selection" title="Clear selection (Esc)" onClick={clear}>
+              <X className="h-4 w-4" />
+            </Button>
+          </div>
+        </div>
       )}
     </>
   );
@@ -343,14 +443,14 @@ export interface PieceActions {
   onPosted: (piece: Piece) => void;
   /** the piece's type set by hand, or null for Automatic, with Undo */
   onKind: (piece: Piece, kind: PieceKind | null) => void;
-  /** `from`'s versions move into `piece`, with Undo */
-  onMerge: (piece: Piece, from: Piece) => void;
-  /** files the piece into a folder, or (null) back to the top level, with Undo */
-  onMove: (piece: Piece, folderId: string | null) => void;
+  /** the versions of every piece in `from` move into `piece`, with one Undo */
+  onStack: (piece: Piece, from: Piece[]) => void;
+  /** files the pieces into a folder, or (null) back to the top level, with Undo */
+  onMove: (pieces: Piece[], folderId: string | null) => void;
   onRenameFolder: (folder: PieceFolder) => void;
   /** the folder goes; its pieces go back to the top level */
   onDeleteFolder: (folder: PieceFolder) => void;
-  onTrash: (piece: Piece) => void;
+  onTrash: (pieces: Piece[]) => void;
 }
 
 type PieceMenuActions = PieceActions | Pick<PieceActions, "onDownload">;
@@ -359,16 +459,21 @@ type PieceMenuActions = PieceActions | Pick<PieceActions, "onDownload">;
 function PiecePointMenu({
   piece,
   at,
-  into,
   folders,
   actions,
+  onStackWith,
+  onSelect,
+  selected,
   onClose,
 }: {
   piece: Piece;
   at: { x: number; y: number };
-  into: Piece[];
   folders: PieceFolder[];
   actions: PieceMenuActions;
+  /** opens the picker of the piece to stack into this one; absent when there is no other */
+  onStackWith?: () => void;
+  onSelect: () => void;
+  selected: boolean;
   onClose: () => void;
 }) {
   const has = piece.items.length > 0;
@@ -403,26 +508,15 @@ function PiecePointMenu({
             </DropdownMenuRadioGroup>
           </DropdownMenuSubContent>
         </DropdownMenuSub>
-        {into.length > 0 && (
-          <DropdownMenuSub>
-            <DropdownMenuSubTrigger>Merge piece</DropdownMenuSubTrigger>
-            <DropdownMenuSubContent className="max-h-80 overflow-y-auto">
-              {into.map((o) => (
-                <DropdownMenuItem key={o.id} onSelect={() => actions.onMerge(piece, o)}>
-                  <span className="min-w-0 flex-1 truncate">{o.label}</span>
-                  <span className="text-xs text-zinc-500">{o.items.length}</span>
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuSubContent>
-          </DropdownMenuSub>
-        )}
+        {onStackWith && <DropdownMenuItem onSelect={onStackWith}>Stack with…</DropdownMenuItem>}
+        <DropdownMenuItem onSelect={onSelect}>{selected ? "Deselect" : "Select"}</DropdownMenuItem>
         {(filed || moveTo.length > 0) && (
           <DropdownMenuSub>
             <DropdownMenuSubTrigger>Move to</DropdownMenuSubTrigger>
             <DropdownMenuSubContent className="max-h-80 overflow-y-auto">
-              {filed && <DropdownMenuItem onSelect={() => actions.onMove(piece, null)}>Top level</DropdownMenuItem>}
+              {filed && <DropdownMenuItem onSelect={() => actions.onMove([piece], null)}>Top level</DropdownMenuItem>}
               {moveTo.map((f) => (
-                <DropdownMenuItem key={f.id} onSelect={() => actions.onMove(piece, f.id)}>
+                <DropdownMenuItem key={f.id} onSelect={() => actions.onMove([piece], f.id)}>
                   <Folder /> <span className="min-w-0 flex-1 truncate">{f.name}</span>
                 </DropdownMenuItem>
               ))}
@@ -430,7 +524,7 @@ function PiecePointMenu({
           </DropdownMenuSub>
         )}
         <DropdownMenuSeparator />
-        <DropdownMenuItem variant="destructive" onSelect={() => actions.onTrash(piece)}>
+        <DropdownMenuItem variant="destructive" onSelect={() => actions.onTrash([piece])}>
           <Trash2 /> Move to trash
         </DropdownMenuItem>
       </>}
@@ -445,6 +539,8 @@ function CardLink({
   state,
   onContextMenu,
   drag,
+  onPick,
+  picking,
   className,
   children,
 }: {
@@ -452,6 +548,9 @@ function CardLink({
   state?: unknown;
   onContextMenu?: (e: MouseEvent<HTMLAnchorElement>) => void;
   drag?: StackDrag["drag"];
+  /** picks the card (`range`: up to it from the last one picked): ⌘, Ctrl or Shift, or any click while some are picked */
+  onPick?: (range: boolean) => void;
+  picking?: boolean;
   className?: string;
   children: ReactNode;
 }) {
@@ -463,6 +562,11 @@ function CardLink({
       onContextMenu={onContextMenu}
       {...drag}
       onClick={(e) => {
+        if (onPick && !e.defaultPrevented && e.button === 0 && (picking || e.metaKey || e.ctrlKey || e.shiftKey)) {
+          e.preventDefault();
+          onPick(e.shiftKey);
+          return;
+        }
         if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.altKey || e.ctrlKey || e.shiftKey) return;
         if (!nav?.navigator) return;
         e.preventDefault();
@@ -475,19 +579,19 @@ function CardLink({
   );
 }
 
-/** What a piece's card carries in a drag (its id), so the page's file drop never takes it. */
+/** What a piece's card carries in a drag (its id, or the picked ones' joined by ","), so the page's file drop never takes it. */
 const STACK_DRAG = "application/x-finals-piece";
 type StackDrag = ReturnType<typeof useStack>;
 
 /** A card's drag-to-stack: dragged, it carries its piece; dropped on, the dragged piece joins this one. */
-function useStack(piece: Piece, onStack?: (onto: Piece, fromId: string) => void) {
+function useStack(piece: Piece, carried: (id: string) => string[], onStack?: (onto: Piece, ids: string[]) => void) {
   const [over, setOver] = useState(false);
   const [dragged, setDragged] = useState(false);
   if (!onStack) return { over: false, dragged: false, drag: undefined };
   const drag = {
     draggable: true,
     onDragStart: (e: DragEvent<HTMLAnchorElement>) => {
-      e.dataTransfer.setData(STACK_DRAG, piece.id);
+      e.dataTransfer.setData(STACK_DRAG, carried(piece.id).join(","));
       e.dataTransfer.effectAllowed = "move";
       // dim it after the browser has taken the drag picture, not in it
       requestAnimationFrame(() => setDragged(true));
@@ -508,26 +612,69 @@ function useStack(piece: Piece, onStack?: (onto: Piece, fromId: string) => void)
       e.preventDefault();
       e.stopPropagation();
       setOver(false);
-      if (from !== piece.id) onStack(piece, from);
+      onStack(piece, from.split(","));
     },
   };
   return { over, dragged, drag };
 }
 
-/** A piece in the list view: its cover small, its name, what it is, how many versions, posted or not. */
-const PieceRow = memo(function PieceRow({
-  tile,
-  work,
-  onMenu,
-  onStack,
-}: {
+interface CardProps {
   tile: FinalsTile;
   work?: WorkshopFinal;
+  picked: boolean;
+  /** some card is picked: a click picks too */
+  picking: boolean;
+  carried: (id: string) => string[];
   onMenu?: (piece: Piece, x: number, y: number) => void;
-  onStack?: (onto: Piece, fromId: string) => void;
-}) {
+  onStack?: (onto: Piece, ids: string[]) => void;
+  onPick?: (id: string, range: boolean) => void;
+}
+
+/** A piece's picture: a quiet box until it is there (the Mac app keeps it on this Mac). */
+const Cover = ({ src }: { src?: string }) =>
+  src ? (
+    <ThumbImg src={src} lazy className="absolute inset-0 h-full w-full object-cover" />
+  ) : (
+    <span className="absolute inset-0 flex items-center justify-center bg-zinc-500/10">
+      <ImageOff className="h-6 w-6 text-zinc-500" />
+    </span>
+  );
+
+/** A tile is made new on every change to the list: a card is drawn again only when what is in its own tile changed. */
+const sameCard = (a: CardProps, b: CardProps) =>
+  (Object.keys(b) as (keyof CardProps)[]).every((k) => k === "tile" || a[k] === b[k]) &&
+  (Object.keys(b.tile) as (keyof FinalsTile)[]).every((k) => a.tile[k] === b.tile[k]);
+
+/** The box that picks a card: shown on hover, and on every card while some are picked. */
+function PickBox({ piece, picked, picking, onPick, className }: Pick<CardProps, "picked" | "picking" | "onPick"> & { piece: Piece; className?: string }) {
+  if (!onPick) return null;
+  return (
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={picked}
+      aria-label={`Select ${piece.label}`}
+      onClick={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onPick(piece.id, e.shiftKey);
+      }}
+      className={cn(
+        "flex h-6 w-6 shrink-0 items-center justify-center rounded-md border transition-opacity focus-visible:opacity-100",
+        picked ? "border-violet-500 bg-violet-600 text-white" : "border-white/80 bg-black/40 text-transparent hover:bg-black/60",
+        !picked && !picking && "opacity-0 group-hover:opacity-100",
+        className,
+      )}
+    >
+      <Check className="h-4 w-4" />
+    </button>
+  );
+}
+
+/** A piece in the list view: its cover small, its name, what it is, how many versions, posted or not. */
+const PieceRow = memo(function PieceRow({ tile, work, picked, picking, carried, onMenu, onStack, onPick }: CardProps) {
   const { piece, kind, cover, posted } = tile;
-  const { over, dragged, drag } = useStack(piece, onStack);
+  const { over, dragged, drag } = useStack(piece, carried, onStack);
   const versions = piece.items.length;
   const noun = kind === "carousel" ? "slide" : "version";
   return (
@@ -543,26 +690,17 @@ const PieceRow = memo(function PieceRow({
           : undefined
       }
       drag={drag}
+      onPick={onPick && ((range) => onPick(piece.id, range))}
+      picking={picking}
       className={cn(
-        "flex items-center gap-3 rounded-lg border bg-zinc-500/5 px-2 py-1.5 transition-colors [content-visibility:auto] [contain-intrinsic-size:auto_60px] hover:border-zinc-400/60",
-        over ? "border-violet-500 ring-2 ring-violet-500/40" : "border-zinc-500/25",
+        "group flex items-center gap-3 rounded-lg border bg-zinc-500/5 px-2 py-1.5 transition-colors [content-visibility:auto] [contain-intrinsic-size:auto_60px] hover:border-zinc-400/60",
+        over || picked ? "border-violet-500 ring-2 ring-violet-500/40" : "border-zinc-500/25",
         dragged && "opacity-40",
       )}
     >
-      <span className="relative block h-12 w-10 shrink-0 overflow-hidden rounded bg-black">
-        <ImageOff className="absolute inset-0 m-auto h-4 w-4 text-zinc-800" />
-        {cover && (
-          <img
-            src={cover}
-            alt=""
-            draggable={false}
-            loading="lazy"
-            decoding="async"
-            onError={(e) => (e.currentTarget.style.visibility = "hidden")}
-            onLoad={(e) => (e.currentTarget.style.visibility = "")}
-            className="relative h-full w-full object-cover"
-          />
-        )}
+      <PickBox piece={piece} picked={picked} picking={picking} onPick={onPick} />
+      <span className="relative block h-12 w-10 shrink-0 overflow-hidden rounded">
+        <Cover src={cover} />
       </span>
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm font-medium">{over ? "Stack into this piece" : piece.label}</span>
@@ -574,21 +712,11 @@ const PieceRow = memo(function PieceRow({
       <span className={cn("shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium", KIND_BADGE[kind])}>{KIND_LABEL[kind]}</span>
     </CardLink>
   );
-});
+}, sameCard);
 
-const PieceCard = memo(function PieceCard({
-  tile,
-  work,
-  onMenu,
-  onStack,
-}: {
-  tile: FinalsTile;
-  work?: WorkshopFinal;
-  onMenu?: (piece: Piece, x: number, y: number) => void;
-  onStack?: (onto: Piece, fromId: string) => void;
-}) {
+const PieceCard = memo(function PieceCard({ tile, work, picked, picking, carried, onMenu, onStack, onPick }: CardProps) {
   const { piece, kind, card, cover, posted, wide } = tile;
-  const { over, dragged, drag } = useStack(piece, onStack);
+  const { over, dragged, drag } = useStack(piece, carried, onStack);
   const badges = card ? libraryBadges(card) : [];
   const versions = piece.items.length;
   const noun = kind === "carousel" ? "slide" : "version";
@@ -608,34 +736,26 @@ const PieceCard = memo(function PieceCard({
           : undefined
       }
       drag={drag}
+      onPick={onPick && ((range) => onPick(piece.id, range))}
+      picking={picking}
       className={cn(
-        "block overflow-hidden rounded-xl border bg-zinc-500/5 transition-colors [content-visibility:auto] [contain-intrinsic-size:auto_260px] hover:border-zinc-400/60",
+        "group block overflow-hidden rounded-xl border bg-zinc-500/5 transition-colors hover:border-zinc-400/60",
         wide && "col-span-2 [container-type:inline-size]",
-        over ? "border-violet-500 ring-2 ring-violet-500/40" : "border-zinc-500/25",
+        over || picked ? "border-violet-500 ring-2 ring-violet-500/40" : "border-zinc-500/25",
         dragged && "opacity-40",
       )}
     >
       {/* wide: exactly as tall as the 4:5 picture beside it (one column = half of what the gap and one card's borders leave) */}
       <div
         className={cn(
-          "relative overflow-hidden bg-black",
+          // skipped off screen; its size comes from its shape, so scrolling never moves the page
+          "relative overflow-hidden [content-visibility:auto]",
           wide ? "h-[calc((100cqw-0.5rem-2px)*0.625)] sm:h-[calc((100cqw-0.75rem-2px)*0.625)]" : "aspect-[4/5]",
         )}
       >
-        <ImageOff className="absolute inset-0 m-auto h-8 w-8 text-zinc-800" />
-        {cover && (
-          <img
-            src={cover}
-            alt=""
-            draggable={false}
-            loading="lazy"
-            decoding="async"
-            onError={(e) => (e.currentTarget.style.visibility = "hidden")}
-            onLoad={(e) => (e.currentTarget.style.visibility = "")}
-            className="relative h-full w-full object-cover"
-          />
-        )}
-        <div className="absolute left-1.5 top-1.5 flex flex-wrap gap-1 sm:left-2 sm:top-2">
+        <Cover src={cover} />
+        <PickBox piece={piece} picked={picked} picking={picking} onPick={onPick} className="absolute right-1.5 top-1.5 z-10 sm:right-2 sm:top-2" />
+        <div className="absolute left-1.5 top-1.5 flex flex-wrap gap-1 pr-9 sm:left-2 sm:top-2">
           <span className={cn("rounded px-1.5 py-0.5 text-[11px] font-medium", KIND_BADGE[kind])}>{KIND_LABEL[kind]}</span>
           {!posted && work?.status === "toPost" && <span className="rounded bg-emerald-600/90 px-1.5 py-0.5 text-[11px] font-medium text-white">Ready to post</span>}
           {badges.map((b, i) => (
@@ -665,7 +785,7 @@ const PieceCard = memo(function PieceCard({
       </div>
     </CardLink>
   );
-});
+}, sameCard);
 
 /** /finals: reads the first library's Finals collection and its pieces, and the facet-filtered cards for their tiles. */
 export default function FinalsPage() {
@@ -692,29 +812,32 @@ export default function FinalsPage() {
   const { pieceId } = useParams();
   const [folder, setFolder] = useState<string | null>(null);
   if (!pieceId && params.get("folder") !== folder) setFolder(params.get("folder"));
-  const collections = useCachedLoad<Collection[]>(libId ? `/api/library/${libId}/collections` : null, () => listCollections(libId!));
+  const collections = useCachedLoad<Collection[]>(libId ? collectionsKey(libId) : null, () => listCollections(libId!));
   // undefined: not read yet; null: the library has no Finals collection (nothing is created on read)
   const finals = collections.data ? (collections.data.find(isFinals) ?? null) : undefined;
   const own = pickedFor(picked, "finals");
+  // `own`: this window's own changes read it again too (the piece window over it makes some)
   const shown = useCachedLoad<FinalsLists>(
-    libId && finals && !trashView ? `/api/library/${libId}/finals/${finals.id}?facets=${encodeURIComponent(JSON.stringify(own))}` : null,
-    async () => {
-      const workshopRead = getWorkshopFinals().catch((): Record<string, WorkshopFinal> => ({}));
-      const foldersRead = listPieceFolders(libId!).catch((): PieceFolder[] => []);
-      const pieces = await listPieces(libId!, finals!.id);
-      const cards = await cardsOfVersions(libId!, pieceVersions(pieces), { facets: own });
-      return { pieces, cards, workshop: await workshopRead, folders: await foldersRead };
-    },
+    libId && finals && !trashView ? finalsKey(libId, finals.id, own) : null,
+    () => loadFinals(libId!, finals!.id, own),
+    { own: true },
   );
   const refreshShown = shown.refresh;
+  // a refusal is said over the page, wherever it is scrolled to; the list then shows what the server has
+  const refused = useCallback(
+    (e: unknown) => {
+      toast.error(message(e));
+      void refreshShown().catch(() => {});
+    },
+    [refreshShown],
+  );
   // a posting on the piece's winner (else its first version); Undo takes it out again
   const post = useCallback(
     (lib: string, piece: Piece, input: { platform: string; url?: string }, what: string) => {
-      const item = postItem(piece);
-      const onErr = (e: unknown) => setError(message(e));
-      void addPostingUndoable(lib, piece.id, item, input, what, () => void refreshShown(), onErr).then(() => void refreshShown(), onErr);
+      const show = (next: Piece) => void patchFinals(lib, replaced(next));
+      void addPostingUndoable(lib, piece.id, postItem(piece), input, what, show, refused).then(show, refused);
     },
-    [refreshShown],
+    [refused],
   );
   const trash = useCachedLoad<Piece[]>(libId && finals && trashView ? `/api/library/${libId}/finals/${finals.id}/trash` : null, () =>
     listTrashedPieces(libId!, finals!.id),
@@ -735,65 +858,77 @@ export default function FinalsPage() {
     if (!library) return undefined;
     const onDownload = (p: Piece) => void saveChecked(pieceSaveUrl(library.id, p)).then((said) => said && setError(said));
     if (!editable) return { onDownload };
-    const onErr = (e: unknown) => setError(message(e));
+    const lib = library.id;
+    /** One change to a piece, shown at once, with the way back. */
+    const patch = (p: Piece, what: string, next: Partial<Piece>, save: () => Promise<unknown>, was: Partial<Piece>, back: () => Promise<unknown>) =>
+      void changeFinals(lib, [p.id], replaced({ ...p, ...next }), save).then(
+        () => undoable(what, () => changeFinals(lib, [p.id], (ps) => ps.map((x) => (x.id === p.id ? { ...x, ...was } : x)), back).catch(refused)),
+        refused,
+      );
     return {
       onDownload,
       onShare: setSharing,
       onRename: (p) =>
-        void askRename("Rename piece", p.label).then((name) => {
-          if (!name) return;
-          void renamePiece(library.id, p.id, name).then(() => {
-            void refreshShown();
-            undoable("piece renamed", () => renamePiece(library.id, p.id, p.label).then(() => refreshShown(), onErr));
-          }, onErr);
+        void askRename("Rename piece", p.label).then((label) => {
+          if (label) patch(p, "piece renamed", { label }, () => renamePiece(lib, p.id, label), { label: p.label }, () => renamePiece(lib, p.id, p.label));
         }),
       onPostLink: setPosting,
-      onPosted: (p) => post(library.id, p, { platform: PLATFORMS[0].id }, "marked as posted"),
+      onPosted: (p) => post(lib, p, { platform: PLATFORMS[0].id }, "marked as posted"),
       onKind: (p, kind) => {
         const was = p.kind ?? null;
-        void setPieceKind(library.id, p.id, kind).then(
-          () => {
-            void refreshShown();
-            undoable("type changed", () => setPieceKind(library.id, p.id, was).then(() => refreshShown(), (e: unknown) => setError(message(e))));
-          },
-          (e: unknown) => setError(message(e)),
+        patch(p, "type changed", { kind }, () => setPieceKind(lib, p.id, kind), { kind: was }, () => setPieceKind(lib, p.id, was));
+      },
+      onStack: (into, from) => {
+        const before = savedPieces(lib);
+        const ids = from.map((p) => p.id);
+        const all = [into.id, ...ids];
+        void changeFinals(lib, all, stacked(into.id, ids), async () => {
+          for (const id of ids) await mergePiece(lib, into.id, id);
+        }).then(
+          () =>
+            undoable("pieces stacked", () =>
+              changeFinals(lib, all, restored(before, all), async () => {
+                for (const id of [...ids].reverse()) await restorePiece(lib, id);
+              }).catch(refused),
+            ),
+          refused,
         );
       },
-      onMerge: (p, from) =>
-        void mergePiece(library.id, p.id, from.id).then(
-          () => {
-            void refreshShown();
-            undoable("pieces merged", () => restorePiece(library.id, from.id).then(() => refreshShown(), (e: unknown) => setError(message(e))));
-          },
-          (e: unknown) => setError(message(e)),
-        ),
-      onMove: (p, folderId) => {
-        const was = p.folderId ?? null;
-        void movePiece(library.id, p.id, folderId).then(() => {
-          void refreshShown();
-          undoable(folderId ? "moved to folder" : "moved to top level", () => movePiece(library.id, p.id, was).then(() => refreshShown(), onErr));
-        }, onErr);
+      onMove: (going, folderId) => {
+        const was = new Map(going.map((p) => [p.id, p.folderId ?? null]));
+        const ids = [...was.keys()];
+        const file = (to: (id: string) => string | null) =>
+          changeFinals(lib, ids, (ps) => ps.map((p) => (was.has(p.id) ? { ...p, folderId: to(p.id) } : p)), () => Promise.all(ids.map((id) => movePiece(lib, id, to(id)))));
+        void file(() => folderId).then(
+          () => undoable(folderId ? "moved to folder" : "moved to top level", () => file((id) => was.get(id) ?? null).catch(refused), ids.length),
+          refused,
+        );
       },
       onRenameFolder: (f) =>
         void askRename("Rename folder", f.name).then((name) => {
-          if (name) void renamePieceFolder(library.id, f.id, name).then(() => refreshShown(), onErr);
+          if (name) void renamePieceFolder(lib, f.id, name).then(() => refreshShown(), refused);
         }),
       onDeleteFolder: (f) =>
         void confirmDialog({ title: `Delete ${f.name}?`, body: "Its pieces stay in Finals, at the top level.", ok: "Delete folder" }).then(
           (yes) => {
-            if (yes) void deletePieceFolder(library.id, f.id).then(() => refreshShown(), onErr);
+            if (yes) void deletePieceFolder(lib, f.id).then(() => refreshShown(), refused);
           },
         ),
-      onTrash: (p) =>
-        void trashPiece(library.id, p.id).then(
-          () => {
-            void refreshShown();
-            undoable("piece moved to trash", () => restorePiece(library.id, p.id).then(() => refreshShown(), (e: unknown) => setError(message(e))));
-          },
-          (e: unknown) => setError(message(e)),
-        ),
+      onTrash: (going) => {
+        const before = savedPieces(lib);
+        const ids = going.map((p) => p.id);
+        void changeFinals(lib, ids, (ps) => ps.filter((p) => !ids.includes(p.id)), () => Promise.all(ids.map((id) => trashPiece(lib, id)))).then(
+          () =>
+            undoable(
+              "moved to trash",
+              () => changeFinals(lib, ids, restored(before, ids), () => Promise.all(ids.map((id) => restorePiece(lib, id)))).catch(refused),
+              ids.length,
+            ),
+          refused,
+        );
+      },
     };
-  }, [editable, library, post, refreshShown]);
+  }, [editable, library, post, refreshShown, refused]);
 
   const canPageDrop = editable && !trashView && !upload;
 
@@ -940,14 +1075,16 @@ export default function FinalsPage() {
   );
 }
 
-type FinalsLists = { pieces: Piece[]; cards: AssetCard[]; workshop: Record<string, WorkshopFinal>; folders?: PieceFolder[] };
-
 /** Before anything is saved on this device: the page's boxes in their final places (kind tiles, facet row, cards). */
 function FinalsFrame() {
   return (
     <div aria-hidden="true" className="flex flex-col gap-4">
-      <div className="h-9 sm:h-20 sm:max-w-xl" />
-      <div className="h-8" />
+      <div className="flex gap-1.5 overflow-hidden sm:grid sm:max-w-3xl sm:grid-cols-6 sm:gap-3">
+        {Array.from({ length: PIECE_KINDS.length + 1 }, (_, i) => (
+          <div key={i} className="h-9 w-20 shrink-0 rounded-full border border-zinc-500/20 sm:h-20 sm:w-auto sm:rounded-xl" />
+        ))}
+      </div>
+      <div className="mb-3 h-8" />
       <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 sm:gap-3 lg:grid-cols-5">
         {Array.from({ length: 10 }, (_, i) => (
           <div key={i} className="aspect-[4/5] rounded-xl bg-zinc-500/10" />

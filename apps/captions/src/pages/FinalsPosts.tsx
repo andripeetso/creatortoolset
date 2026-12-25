@@ -73,18 +73,27 @@ export function PostingForm({ onAdd, onCancel }: { onAdd: (input: { platform: st
   );
 }
 
+/** The last suggestions of each version, so going back to one shows them at once. */
+const lastHints = new Map<string, PostHint[]>();
+
 /** The account's own posts this piece most likely became, one click to link. Shows nothing when there are none to offer. */
 export function PostHints({ libraryId, pieceId, text, disabled, onLink }: { libraryId: string; pieceId: string; text: string; disabled: boolean; onLink: (url: string) => void }) {
   const key = `${libraryId}/${pieceId}/${text}`;
-  const [got, setGot] = useState<{ key: string; posts: PostHint[] } | null>(null);
+  const [, redraw] = useState(0);
   useEffect(() => {
     let live = true;
-    void postHints(libraryId, pieceId, text).then((posts) => live && setGot({ key, posts }), () => {});
+    void postHints(libraryId, pieceId, text).then(
+      (posts) => {
+        lastHints.set(key, posts);
+        if (live) redraw((n) => n + 1);
+      },
+      () => {},
+    );
     return () => {
       live = false;
     };
   }, [libraryId, pieceId, text, key]);
-  const hints = got?.key === key ? got.posts : []; // another piece's answer never shows here
+  const hints = lastHints.get(key) ?? [];
   if (!hints.length) return null;
   return (
     <div className="flex flex-col gap-1.5">

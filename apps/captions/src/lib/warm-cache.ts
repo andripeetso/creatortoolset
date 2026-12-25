@@ -12,6 +12,7 @@ import { listEdits } from "./editor";
 import { CLIPS_AVAILABILITY, getClipsAvailability, listClips } from "./clips";
 import { listDocuments } from "./documents";
 import { listEnhance } from "./enhance";
+import { warmFinals } from "./finals-cache";
 import { PROJECT_ACCOUNTS_KEY, useWorkspace } from "./workspace";
 import { listSessions as listProjects } from "./persist";
 
@@ -89,6 +90,7 @@ export async function warmScreens(): Promise<void> {
     // whether an AI is connected: a clip's page decides by it, before it draws, whether to ask for chapters
     job(CLIPS_AVAILABILITY, getClipsAvailability);
   }
+  if (canUse(me, "media")) jobs.push(warmFinals().catch(() => {}));
   if (canUse(me, "guides")) job("/api/documents", listDocuments);
   if (canUse(me, "enhance")) job("/api/enhance", listEnhance);
   await Promise.all(jobs);
