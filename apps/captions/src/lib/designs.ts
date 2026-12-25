@@ -44,7 +44,7 @@ export type DesignFinalsResult = {
   ok: true;
   pieceId?: string;
   label: string;
-  kind: "reel" | "carousel" | "ad" | "other" | null;
+  kind: "reel" | "youtube" | "carousel" | "ad" | "other" | null;
   libraryId: string;
   slides: number;
   waiting: number;
@@ -54,7 +54,7 @@ export type DesignFinalsResult = {
 };
 export const sendDesignToFinals = (
   id: string,
-  body: { frames?: number[]; section?: string | number; posters?: boolean; name?: string; kind?: "reel" | "carousel" | "ad" | "other" | "auto"; pieceId?: string; session?: string; doc?: string; at?: number } = {},
+  body: { frames?: number[]; section?: string | number; posters?: boolean; name?: string; kind?: "reel" | "youtube" | "carousel" | "ad" | "other" | "auto"; pieceId?: string; session?: string; doc?: string; at?: number } = {},
   signal?: AbortSignal,
 ) => send<DesignFinalsResult>(`${base(id)}/finals`, "POST", body, signal);
 export const pictureUrl = (id: string, picture: string) => `${base(id)}/pictures/${picture}`;

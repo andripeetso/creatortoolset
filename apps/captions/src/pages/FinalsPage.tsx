@@ -1,6 +1,6 @@
 import { memo, useCallback, useContext, useMemo, useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
 import { Link, UNSAFE_NavigationContext, useParams, useSearchParams } from "react-router";
-import { Clapperboard, Folder, GalleryHorizontalEnd, ImageOff, Layers, LayoutGrid, Megaphone, RotateCcw, Trash2, Upload, UploadCloud } from "lucide-react";
+import { Clapperboard, Folder, GalleryHorizontalEnd, ImageOff, Layers, LayoutGrid, Megaphone, MonitorPlay, RotateCcw, Trash2, Upload, UploadCloud } from "lucide-react";
 import {
   DropdownMenuItem,
   DropdownMenuRadioGroup,
@@ -43,6 +43,7 @@ import {
   movePiece,
   pieceVersions,
   pieceSaveUrl,
+  renamePiece,
   renamePieceFolder,
   saveChecked,
   restorePiece,
@@ -73,16 +74,19 @@ export interface FinalsTile {
   card?: AssetCard;
   cover?: string;
   posted: boolean;
+  /** a YouTube piece or any landscape video: its card is two columns wide */
+  wide: boolean;
 }
 
-export const KIND_LABEL: Record<FinalsKind, string> = { reel: "Reel", carousel: "Carousel", ad: "Ad", other: "Other" };
+export const KIND_LABEL: Record<FinalsKind, string> = { reel: "Reel", youtube: "YouTube", carousel: "Carousel", ad: "Ad", other: "Other" };
 /** The Type menu's choices: Automatic (from the files) or one set by hand. */
 export const TYPE_CHOICES: { value: string; label: string }[] = [{ value: "auto", label: "Automatic" }, ...PIECE_KINDS.map((k) => ({ value: k, label: KIND_LABEL[k] }))];
 export const typeOf = (value: string): PieceKind | null => PIECE_KINDS.find((k) => k === value) ?? null;
-const KIND_ICON = { reel: Clapperboard, carousel: GalleryHorizontalEnd, ad: Megaphone, other: Layers } as const;
+const KIND_ICON = { reel: Clapperboard, youtube: MonitorPlay, carousel: GalleryHorizontalEnd, ad: Megaphone, other: Layers } as const;
 /** One color per kind, the same as the Media Library's Finals list. */
 export const KIND_BADGE: Record<FinalsKind, string> = {
   reel: "bg-red-600/90 text-white",
+  youtube: "bg-violet-600/90 text-white",
   carousel: "bg-sky-600/90 text-white",
   ad: "bg-emerald-600/90 text-white",
   other: "bg-zinc-600/90 text-white",
@@ -108,7 +112,7 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
  * The tiles for the pieces. A piece's kind: one its Workshop project or the user marked, else two or more images is a
- * carousel, a video winner is a reel, and anything else is other. With `faceted` (a plug-in facet is picked) a piece is
+ * carousel, a landscape video winner is a YouTube video, any other video a reel, and anything else is other. With `faceted` (a plug-in facet is picked) a piece is
  * kept only when one of its versions is among `cards`, the facet's result.
  */
 export function finalsTiles(pieces: Piece[], cards: AssetCard[], faceted: boolean): FinalsTile[] {
@@ -119,15 +123,17 @@ export function finalsTiles(pieces: Piece[], cards: AssetCard[], faceted: boolea
     if (faceted && !inCards.some(Boolean)) continue;
     const win = piece.items.find((i) => i.winner) ?? piece.items[0];
     const card = win?.versionId ? byVersion.get(win.versionId) : undefined;
+    const landscape = card?.kind === "video" && (card.width ?? 0) > (card.height ?? 0);
     // a type set by hand (or by its Workshop project) wins; else told by the files
     const kind: FinalsKind =
-      piece.kind ?? (piece.items.length > 1 && inCards.every((c) => c?.kind === "image") ? "carousel" : card?.kind === "video" ? "reel" : "other");
+      piece.kind ?? (piece.items.length > 1 && inCards.every((c) => c?.kind === "image") ? "carousel" : landscape ? "youtube" : card?.kind === "video" ? "reel" : "other");
     out.push({
       piece,
       kind,
       card,
       cover: piece.coverUrl ?? card?.thumbUrl ?? (win?.versionId ? `/api/library/media/${win.versionId}/thumb` : undefined),
       posted: piece.items.some((i) => i.postings.length > 0),
+      wide: kind === "youtube" || landscape,
     });
   }
   return out;
@@ -195,7 +201,7 @@ export function FinalsView({
   }, [here, kind, find, byName, sort, open, filtering, folderIds]);
 
   const counts = useMemo(() => {
-    const map: Record<FinalsKind, number> = { reel: 0, carousel: 0, ad: 0, other: 0 };
+    const map: Record<FinalsKind, number> = { reel: 0, youtube: 0, carousel: 0, ad: 0, other: 0 };
     for (const t of here) map[t.kind]++;
     return map;
   }, [here]);
@@ -220,7 +226,7 @@ export function FinalsView({
 
   if (!hasFinals) return <p className="py-16 text-center text-sm text-zinc-500">No pieces</p>;
 
-  const kinds: (FinalsKind | null)[] = [null, "reel", "carousel", "ad", "other"];
+  const kinds: (FinalsKind | null)[] = [null, ...PIECE_KINDS];
   const onMenu = actions ? openMenu : undefined;
   const folderCards = open || filtering ? [] : folders;
   const move = actions && "onMove" in actions ? actions : undefined;
@@ -246,7 +252,7 @@ export function FinalsView({
 
   return (
     <>
-      <div role="group" aria-label="Kind" className="flex gap-1.5 overflow-x-auto sm:grid sm:max-w-2xl sm:grid-cols-5 sm:gap-3 sm:overflow-visible">
+      <div role="group" aria-label="Kind" className="flex gap-1.5 overflow-x-auto sm:grid sm:max-w-3xl sm:grid-cols-6 sm:gap-3 sm:overflow-visible">
         {kinds.map((k) => {
           const Icon = k ? KIND_ICON[k] : LayoutGrid;
           const n = k ? counts[k] : all.length;
@@ -262,7 +268,7 @@ export function FinalsView({
               )}
             >
               <span className="flex items-center gap-1.5 text-xs font-medium sm:text-sm">
-                <Icon className="h-4 w-4 shrink-0" /> <span className="truncate">{k ? `${KIND_LABEL[k]}s` : "All"}</span>
+                <Icon className="h-4 w-4 shrink-0" /> <span className="truncate">{!k ? "All" : k === "youtube" ? KIND_LABEL[k] : `${KIND_LABEL[k]}s`}</span>
               </span>
               <span className="text-xs font-semibold tabular-nums sm:text-2xl">{n}</span>
             </button>
@@ -306,7 +312,8 @@ export function FinalsView({
           ))}
         </div>
       ) : (
-        <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 sm:gap-3 lg:grid-cols-5">
+        // dense: a later piece fills the gap a two-column card leaves at a row's end
+        <div className="grid grid-flow-row-dense grid-cols-3 gap-2 sm:grid-cols-4 sm:gap-3 lg:grid-cols-5">
           {folderCards.map((f) => (
             <FolderCard key={f.id} {...folderProps(f)} aspect="portrait" />
           ))}
@@ -328,6 +335,8 @@ export interface PieceActions {
   /** saves its one version as the file itself, several as one zip; a refusal is said on the page */
   onDownload: (piece: Piece) => void;
   onShare: (piece: Piece) => void;
+  /** asks for the new name, with Undo */
+  onRename: (piece: Piece) => void;
   /** opens the post link form for the piece's winner (else its first version) */
   onPostLink: (piece: Piece) => void;
   /** a posting with no link on the winner (else its first version), with Undo */
@@ -376,6 +385,7 @@ function PiecePointMenu({
         <DropdownMenuItem onSelect={() => actions.onDownload(piece)}>Download</DropdownMenuItem>
       )}
       {"onShare" in actions && <>
+        <DropdownMenuItem onSelect={() => actions.onRename(piece)}>Rename</DropdownMenuItem>
         <DropdownMenuItem onSelect={() => actions.onShare(piece)}>Share</DropdownMenuItem>
         {has && !piece.items.some((i) => i.postings.length > 0) && (
           <DropdownMenuItem onSelect={() => actions.onPosted(piece)}>Mark as posted</DropdownMenuItem>
@@ -577,7 +587,7 @@ const PieceCard = memo(function PieceCard({
   onMenu?: (piece: Piece, x: number, y: number) => void;
   onStack?: (onto: Piece, fromId: string) => void;
 }) {
-  const { piece, kind, card, cover, posted } = tile;
+  const { piece, kind, card, cover, posted, wide } = tile;
   const { over, dragged, drag } = useStack(piece, onStack);
   const badges = card ? libraryBadges(card) : [];
   const versions = piece.items.length;
@@ -600,11 +610,18 @@ const PieceCard = memo(function PieceCard({
       drag={drag}
       className={cn(
         "block overflow-hidden rounded-xl border bg-zinc-500/5 transition-colors [content-visibility:auto] [contain-intrinsic-size:auto_260px] hover:border-zinc-400/60",
+        wide && "col-span-2 [container-type:inline-size]",
         over ? "border-violet-500 ring-2 ring-violet-500/40" : "border-zinc-500/25",
         dragged && "opacity-40",
       )}
     >
-      <div className="relative aspect-[4/5] overflow-hidden bg-black">
+      {/* wide: exactly as tall as the 4:5 picture beside it (one column = half of what the gap and one card's borders leave) */}
+      <div
+        className={cn(
+          "relative overflow-hidden bg-black",
+          wide ? "h-[calc((100cqw-0.5rem-2px)*0.625)] sm:h-[calc((100cqw-0.75rem-2px)*0.625)]" : "aspect-[4/5]",
+        )}
+      >
         <ImageOff className="absolute inset-0 m-auto h-8 w-8 text-zinc-800" />
         {cover && (
           <img
@@ -722,6 +739,14 @@ export default function FinalsPage() {
     return {
       onDownload,
       onShare: setSharing,
+      onRename: (p) =>
+        void askRename("Rename piece", p.label).then((name) => {
+          if (!name) return;
+          void renamePiece(library.id, p.id, name).then(() => {
+            void refreshShown();
+            undoable("piece renamed", () => renamePiece(library.id, p.id, p.label).then(() => refreshShown(), onErr));
+          }, onErr);
+        }),
       onPostLink: setPosting,
       onPosted: (p) => post(library.id, p, { platform: PLATFORMS[0].id }, "marked as posted"),
       onKind: (p, kind) => {

@@ -71,7 +71,7 @@ function dragOnto(from: HTMLElement, onto: HTMLElement) {
 describe("Finals stacking", () => {
   it("dropping one piece on another stacks it there (the menu's merge)", () => {
     const onMerge = vi.fn();
-    const find = draw({ onDownload: vi.fn(), onShare: vi.fn(), onPostLink: vi.fn(), onPosted: vi.fn(), onKind: vi.fn(), onMerge, ...folderActions, onTrash: vi.fn() });
+    const find = draw({ onDownload: vi.fn(), onShare: vi.fn(), onRename: vi.fn(), onPostLink: vi.fn(), onPosted: vi.fn(), onKind: vi.fn(), onMerge, ...folderActions, onTrash: vi.fn() });
     const over = dragOnto(find("Piece a"), find("Piece b"));
     expect(over.defaultPrevented).toBe(true);
     expect(onMerge).toHaveBeenCalledTimes(1);
@@ -80,7 +80,7 @@ describe("Finals stacking", () => {
   });
 
   it("files dragged onto a card pass through to the page's Upload drop", () => {
-    const find = draw({ onDownload: vi.fn(), onShare: vi.fn(), onPostLink: vi.fn(), onPosted: vi.fn(), onKind: vi.fn(), onMerge: vi.fn(), ...folderActions, onTrash: vi.fn() });
+    const find = draw({ onDownload: vi.fn(), onShare: vi.fn(), onRename: vi.fn(), onPostLink: vi.fn(), onPosted: vi.fn(), onKind: vi.fn(), onMerge: vi.fn(), ...folderActions, onTrash: vi.fn() });
     const e = new Event("dragover", { bubbles: true, cancelable: true });
     Object.defineProperty(e, "dataTransfer", { value: { types: ["Files"], files: [], getData: () => "" } });
     act(() => find("Piece b").dispatchEvent(e));
@@ -97,7 +97,7 @@ describe("Finals stacking", () => {
 describe("Finals folders", () => {
   const spring: PieceFolder = { id: "pfd_1", name: "Spring", createdBy: "owner" };
   const pieces = [piece("a"), piece("b"), piece("c", "pfd_1")];
-  const actions = (onMove = vi.fn()) => ({ onDownload: vi.fn(), onShare: vi.fn(), onPostLink: vi.fn(), onPosted: vi.fn(), onKind: vi.fn(), onMerge: vi.fn(), ...folderActions, onMove, onTrash: vi.fn() });
+  const actions = (onMove = vi.fn()) => ({ onDownload: vi.fn(), onShare: vi.fn(), onRename: vi.fn(), onPostLink: vi.fn(), onPosted: vi.fn(), onKind: vi.fn(), onMerge: vi.fn(), ...folderActions, onMove, onTrash: vi.fn() });
 
   it("the top level shows the folder and the loose pieces; a filed piece waits inside its folder", () => {
     const find = draw(actions(), { pieces, folders: [spring] });
@@ -126,5 +126,16 @@ describe("Finals folders", () => {
   it("a viewer's folders take no drops", () => {
     const find = draw({ onDownload: vi.fn() }, { pieces, folders: [spring] });
     expect(dragOnto(find("Piece a"), find("Spring")).defaultPrevented).toBe(false);
+  });
+});
+
+describe("Finals right-click menu", () => {
+  it("Rename asks for the piece that was right-clicked", () => {
+    const onRename = vi.fn();
+    const find = draw({ onDownload: vi.fn(), onShare: vi.fn(), onRename, onPostLink: vi.fn(), onPosted: vi.fn(), onKind: vi.fn(), onMerge: vi.fn(), ...folderActions, onTrash: vi.fn() });
+    act(() => void find("Piece b").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+    const rename = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((m) => m.textContent === "Rename")!;
+    act(() => rename.click());
+    expect(onRename.mock.calls[0][0].id).toBe("b");
   });
 });

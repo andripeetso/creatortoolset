@@ -114,7 +114,7 @@ const STILL_SORTING = "Some clips are still being sorted (their transcript comes
 /** Said only where the built-in Finals tools are listed (not where a plug-in's Media Library replaces the app's). */
 const FINALS_GUIDE = `Finals: the finished pieces the user keeps — reels, multi-slide carousels (including mixed still image and video slides), ads, and other pieces. A piece holds its slides or versions, and one can be the winner. finals_pieces lists them
 (and gives one in full: its kind, each item's post description and where it was posted), finals_add sends a Designer design or carousel (whole page, a named section, or specific frame IDs — PNGs, MP4s, or mixed) or library versions straight into Finals (and auto-links its Workshop project), finals_piece_update renames a piece,
-sets its kind (reel, carousel, ad, other) or winner, orders its items and writes an item's name or post description, finals_piece_trash moves one to
+sets its kind (reel, youtube, carousel, ad, other) or winner, orders its items and writes an item's name or post description, finals_piece_trash moves one to
 the trash or back, finals_publish posts a video as a Reel (or an Instagram trial reel) on the user's connected Instagram accounts and Facebook Pages. A version's id is the one finals_pieces gives.`;
 
 /** The built-in AI Editor's recipes, said only where its tools are (voice_make, editor_create's moments and plan): not on an install whose plug-in answers /api/editor. */

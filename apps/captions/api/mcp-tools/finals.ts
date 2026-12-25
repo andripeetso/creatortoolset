@@ -90,13 +90,13 @@ export const finalsTools: ToolModule = {
     {
       name: "finals_pieces",
       description:
-        "The user's Finals pieces (finished reels, carousels with image/video slides, ads, and other work across all workspace libraries), newest first: id, name, kind (reel, carousel, ad, other), each version/slide's id and name, which is the winner, the Workshop project it is linked to, and its link in the app. limit defaults to 20; piece (an id) gives that one in full, with each version's post description and where it was posted.",
+        "The user's Finals pieces (finished reels, carousels with image/video slides, ads, and other work across all workspace libraries), newest first: id, name, kind (reel, youtube, carousel, ad, other), each version/slide's id and name, which is the winner, the Workshop project it is linked to, and its link in the app. limit defaults to 20; piece (an id) gives that one in full, with each version's post description and where it was posted.",
       inputSchema: { type: "object", properties: { limit: { type: "integer" }, piece: str } },
     },
     {
       name: "finals_add",
       description:
-        "Send finished work into Finals as a card (supports reels, multi-slide carousels with mixed PNG still and MP4 video slides, ads, and other pieces). Pass design (a Designer design id from design_get) to send its slides directly — optionally narrowed to one named or numbered section (section) or specific frame IDs (frames); pass posters: true to send still PNGs instead of MP4s. If the design is linked to a Workshop project/piece, Finals links it automatically. Or pass versions (a list of Media Library version_ids, images or videos) with name (or existing piece id) to build or add to a Finals piece. Optional kind (reel, carousel, ad, other), session (Workshop project id), and workshop_piece (Workshop piece id).",
+        "Send finished work into Finals as a card (supports reels, multi-slide carousels with mixed PNG still and MP4 video slides, ads, and other pieces). Pass design (a Designer design id from design_get) to send its slides directly — optionally narrowed to one named or numbered section (section) or specific frame IDs (frames); pass posters: true to send still PNGs instead of MP4s. If the design is linked to a Workshop project/piece, Finals links it automatically. Or pass versions (a list of Media Library version_ids, images or videos) with name (or existing piece id) to build or add to a Finals piece. Optional kind (reel, youtube, carousel, ad, other), session (Workshop project id), and workshop_piece (Workshop piece id).",
       inputSchema: {
         type: "object",
         properties: {
@@ -117,7 +117,7 @@ export const finalsTools: ToolModule = {
     {
       name: "finals_piece_update",
       description:
-        'Change one Finals piece (piece: its id): name renames it, kind sets its type (reel, carousel, ad, other, or "auto"), winner is a version\'s id ("none" clears it), order is version/slide ids first to last (ones left out follow as they are). With version (its id), version_name and post_description set that version\'s own ("" removes it).',
+        'Change one Finals piece (piece: its id): name renames it, kind sets its type (reel, youtube, carousel, ad, other, or "auto"), winner is a version\'s id ("none" clears it), order is version/slide ids first to last (ones left out follow as they are). With version (its id), version_name and post_description set that version\'s own ("" removes it).',
       inputSchema: {
         type: "object",
         properties: {

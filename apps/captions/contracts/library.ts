@@ -860,7 +860,7 @@ export interface PieceFolder {
 }
 
 /** What a Finals piece is. */
-export const PIECE_KINDS = ["reel", "carousel", "ad", "other"] as const;
+export const PIECE_KINDS = ["reel", "youtube", "carousel", "ad", "other"] as const;
 export type PieceKind = (typeof PIECE_KINDS)[number];
 
 /** Where an item was posted (one version can be posted to several platforms, or several times). */

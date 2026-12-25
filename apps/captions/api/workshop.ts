@@ -4226,9 +4226,9 @@ export interface SessionFinals {
   pieces: SessionFinalPiece[];
 }
 
-/** The Finals piece kind for a Workshop doc kind: carousel, ad and reel are kept explicitly; other doc kinds stay automatic. */
+/** The Finals piece kind for a Workshop doc kind: carousel, ad, reel and youtube are kept explicitly; other doc kinds stay automatic. */
 const finalsKindOf = (kind?: DocKind | null): LibraryPieceKind | null =>
-  kind === "carousel" || kind === "ad" || kind === "reel" ? kind : null;
+  kind === "carousel" || kind === "ad" || kind === "reel" || kind === "youtube" ? kind : null;
 
 /**
  * Whether a final is in Finals for this session yet (a library piece, or one a plug-in keeps, or a file in its

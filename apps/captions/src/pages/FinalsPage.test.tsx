@@ -64,6 +64,13 @@ describe("Finals pieces", () => {
     ]);
   });
 
+  it("a landscape video is a YouTube piece, and stays two columns wide when set to another type", () => {
+    const long = [card("a", { width: 1920, height: 1080 })];
+    expect(finalsTiles([reel], long, false)[0]).toMatchObject({ kind: "youtube", wide: true });
+    expect(finalsTiles([{ ...reel, kind: "other" }], long, false)[0]).toMatchObject({ kind: "other", wide: true });
+    expect(finalsTiles([reel], [card("a", { width: 1080, height: 1920 })], false)[0]).toMatchObject({ kind: "reel", wide: false });
+  });
+
   it("a type set by hand wins over the files: a video set as Other, two pictures set as a Reel", () => {
     const shots = { ...piece("shots", [item("v-b"), item("v-b2")]), kind: "reel" as const };
     const set = finalsTiles([{ ...reel, kind: "other" }, shots], [...cards, card("b2", { kind: "image" })], false);
