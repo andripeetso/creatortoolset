@@ -1,0 +1,181 @@
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Piece } from "../../contracts/library";
+import type { PublishView } from "../../contracts/publish";
+
+const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "publish-"));
+process.env.DATA_DIR = dir;
+process.env.APP_SECRET = "publish-secret";
+process.env.LIBRARY_DISK_RESERVE_GB = "0";
+
+const { createUser, newApiKey } = await import("../users");
+const app = (await import("../boot")).default;
+const { blobs, libraryDb } = await import("./db");
+const { indexAsset } = await import("./query");
+const { addToFinals } = await import("./finals");
+const { settleStoppedPublishes } = await import("./publish");
+const { saveAccounts } = await import("../lib/connectors/store");
+const { PACE } = await import("../lib/connectors/publish");
+PACE.pollMs = 1;
+
+const auth = { authorization: `Bearer ${newApiKey(createUser("ana", "password1"), "full")}`, "content-type": "application/json" };
+const nico = { authorization: `Bearer ${newApiKey(createUser("nico", "password1"), "full")}`, "content-type": "application/json" };
+const call = (route: string, body?: unknown, headers = auth) => app.request(route, { headers, ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }) });
+
+saveAccounts("ana", [
+  { platform: "instagram", platformId: "ig1", handle: "tinyacrobatics", via: "login", token: "page-token" },
+  { platform: "facebook", platformId: "pg1", handle: "tinypage", via: "login", token: "page-token" },
+  { platform: "tiktok", platformId: "tt1", handle: "tinytok", via: "login", token: "t" },
+]);
+
+const LIB = ((await (await call("/api/library")).json()) as { libraries: { id: string }[] }).libraries[0]!.id;
+let made = 0;
+/** A finished video in Finals, its file on this server. */
+async function final() {
+  const id = `fin-${++made}`;
+  const file = path.join(dir, `${id}.mp4`);
+  writeFileSync(file, "tiny video");
+  await blobs.put(`library/${id}/source`, file);
+  const d = libraryDb();
+  d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, filed_roll) VALUES (?, ?, 'video', ?, ?, 'ana', 1, 'none')").run(id, LIB, id, `${id}-v1`);
+  d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, mime, state, created_by, created_at) VALUES (?, ?, 1, ?, 10, ?, 'video/mp4', 'ready', 'ana', 1)").run(`${id}-v1`, id, `library/${id}/source`, id);
+  indexAsset(d, id);
+  const out = await addToFinals({ owner: "ana", libraryId: LIB, label: id, item: "V1", kind: "review", width: 1080, height: 1920 }, { versionId: `${id}-v1` });
+  if (!out.ok) throw new Error(out.error);
+  const at = `/api/library/${LIB}/pieces/${out.pieceId}`;
+  const piece = (await (await call(at)).json()) as Piece;
+  return { at, piece, send: (body: unknown, headers = auth) => call(`${at}/items/${piece.items[0]!.id}/publish`, body, headers) };
+}
+const settled = async (at: string) => {
+  await vi.waitFor(async () => expect(((await (await call(`${at}/publish`)).json()) as PublishView).publications.map((p) => p.state)).not.toContain("running"));
+  return ((await (await call(`${at}/publish`)).json()) as PublishView).publications;
+};
+
+/** Meta, answered from here: every request is kept, and `say` overrides one answer. */
+function meta(say: (url: string, body: Record<string, unknown>) => unknown = () => undefined) {
+  const seen: { url: string; body: Record<string, unknown>; bytes?: string }[] = [];
+  vi.stubGlobal("fetch", async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (!/^https:\/\/(graph|rupload)\.facebook\.com\//.test(url)) throw new Error(`Unexpected request: ${url}`);
+    const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+    seen.push({ url, body, ...(init?.body instanceof Blob ? { bytes: await init.body.text() } : {}) });
+    const own = say(url, body);
+    if (own instanceof Error) throw own;
+    if (own) return Response.json(own, { status: (own as { error?: unknown }).error ? 400 : 200 });
+    if (url.includes("rupload")) return Response.json({ success: true });
+    if (url.endsWith("/ig1/media")) return Response.json({ id: "box1", uri: "https://rupload.facebook.com/ig-api-upload/v27.0/box1" });
+    if (url.includes("/box1?")) return Response.json({ status_code: "FINISHED" });
+    if (url.endsWith("/media_publish")) return Response.json({ id: "post1" });
+    if (url.includes("/post1?")) return Response.json({ permalink: "https://www.instagram.com/reel/TINY1/" });
+    if (body.upload_phase === "start") return Response.json({ video_id: "vid1", upload_url: "https://rupload.facebook.com/video-upload/v27.0/vid1" });
+    if (url.includes("/vid1?")) return Response.json({ status: { video_status: "ready", publishing_phase: { status: "complete" } } });
+    return Response.json({ success: true });
+  });
+  return seen;
+}
+afterEach(() => {
+  vi.unstubAllGlobals();
+  delete process.env.PUBLIC_ORIGIN;
+});
+
+describe("publishing a Finals video", () => {
+  it("uploads the file to Instagram and the Page, and leaves both links on the version", async () => {
+    const f = await final();
+    const seen = meta();
+    const res = await f.send({ accounts: ["instagram:ig1", "facebook:pg1"], caption: "Roll slowly" });
+    expect(res.status).toBe(202);
+    expect(JSON.stringify(await res.json())).not.toContain("page-token");
+    expect((await settled(f.at)).map((p) => [p.platform, p.state, p.url]).sort()).toEqual([
+      ["facebook", "done", "https://www.facebook.com/reel/vid1"],
+      ["instagram", "done", "https://www.instagram.com/reel/TINY1/"],
+    ]);
+    expect(seen.filter((s) => s.bytes).map((s) => s.bytes)).toEqual(["tiny video", "tiny video"]);
+    expect(seen.find((s) => s.url.endsWith("/ig1/media"))!.body).toEqual({ media_type: "REELS", caption: "Roll slowly", share_to_feed: true, upload_type: "resumable" });
+    expect(((await (await call(f.at)).json()) as Piece).items[0]!.postings.map((p) => p.platform).sort()).toEqual(["facebook", "instagram"]);
+  });
+
+  it("makes a trial reel from an address only Instagram has, and closes it afterwards", async () => {
+    process.env.PUBLIC_ORIGIN = "https://studio.example.com";
+    const f = await final();
+    let fetched = "";
+    const real = async (url: string) => (await app.request(new URL(url).pathname)).text();
+    let address = "";
+    const seen = meta((url, body) => {
+      if (url.endsWith("/ig1/media")) {
+        address = String(body.video_url);
+        void real(address).then((t) => (fetched = t));
+      }
+      return url.includes("/box1?") && !fetched ? { status_code: "IN_PROGRESS" } : undefined;
+    });
+    await f.send({ accounts: ["instagram:ig1"], trial: "manual" });
+    expect(await settled(f.at)).toMatchObject([{ state: "done", trial: "manual" }]);
+    expect(fetched).toBe("tiny video");
+    expect(seen[0]!.body).toMatchObject({ trial_params: { graduation_strategy: "MANUAL" } });
+    expect(seen[0]!.body).not.toHaveProperty("share_to_feed");
+    expect((await app.request(new URL(address).pathname)).status).toBe(404);
+  });
+
+  it("never sends a trial as a file upload, where Instagram might post it to everyone", async () => {
+    const f = await final();
+    const seen = meta();
+    await f.send({ accounts: ["instagram:ig1"], trial: "auto" });
+    expect(await settled(f.at)).toMatchObject([{ state: "failed", error: expect.stringContaining("public https address") }]);
+    expect(seen).toEqual([]);
+  });
+
+  it("says when the sign-in may not publish, and posts nothing", async () => {
+    const f = await final();
+    meta((url) => (url.endsWith("/ig1/media") ? { error: { code: 10, message: "Application does not have permission" } } : undefined));
+    await f.send({ accounts: ["instagram:ig1"] });
+    expect(await settled(f.at)).toMatchObject([{ state: "failed", error: expect.stringContaining("doesn't allow publishing") }]);
+    expect(((await (await call(f.at)).json()) as Piece).items[0]!.postings).toEqual([]);
+  });
+
+  it("counts a post as made when only Instagram's answer was lost", async () => {
+    const f = await final();
+    let sent = false;
+    meta((url) => {
+      if (url.endsWith("/media_publish")) return (sent = true), new Error("timeout");
+      return sent && url.includes("/box1?") ? { status_code: "PUBLISHED" } : undefined;
+    });
+    await f.send({ accounts: ["instagram:ig1"] });
+    expect(await settled(f.at)).toMatchObject([{ state: "done" }]);
+  });
+
+  it("refuses a second press while one runs, other people's pieces, and trials on Facebook", async () => {
+    const f = await final();
+    let ready = false;
+    meta((url) => (url.includes("/box1?") && !ready ? { status_code: "IN_PROGRESS" } : undefined));
+    const both = await Promise.all([f.send({ accounts: ["instagram:ig1"] }), f.send({ accounts: ["instagram:ig1"] })]);
+    expect(both.map((r) => r.status).sort()).toEqual([202, 409]);
+    ready = true;
+    await settled(f.at);
+    expect((await f.send({ accounts: ["instagram:ig1"] }, nico)).status).toBe(404);
+    expect((await f.send({ accounts: ["facebook:pg1"], trial: "auto" })).status).toBe(400);
+    expect((await f.send({ accounts: ["tiktok:tt1"] })).status).toBe(400);
+  });
+
+  it("ends what a restart cut off without sending it again", async () => {
+    const f = await final();
+    libraryDb().prepare("INSERT INTO publications (id, piece_item_id, account, platform, handle, state, posting, created_by, created_at) VALUES ('pub_x', ?, 'instagram:ig1', 'instagram', 'tinyacrobatics', 'running', 1, 'ana', 5)").run(f.piece.items[0]!.id);
+    const seen = meta();
+    settleStoppedPublishes(6);
+    expect(await settled(f.at)).toMatchObject([{ state: "failed", error: expect.stringContaining("Check the account") }]);
+    expect(seen).toEqual([]);
+  });
+
+  it("works from a chat: lists the accounts, then publishes by handle", async () => {
+    const f = await final();
+    meta();
+    const tool = async (args: unknown) => {
+      const r = (await (await call("/api/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "finals_publish", arguments: args } })).json()) as { result: { content: { text: string }[]; isError?: boolean } };
+      return { error: !!r.result.isError, text: r.result.content[0]!.text };
+    };
+    expect(JSON.parse((await tool({ piece: f.piece.id })).text).accounts.map((a: { handle: string }) => a.handle).sort()).toEqual(["tinyacrobatics", "tinypage"]);
+    expect((await tool({ piece: f.piece.id, accounts: ["@nobody"] })).error).toBe(true);
+    expect((await tool({ piece: f.piece.id, accounts: ["@tinyacrobatics"], caption: "Hi" })).error).toBe(false);
+    expect(await settled(f.at)).toMatchObject([{ state: "done", handle: "tinyacrobatics" }]);
+  });
+});

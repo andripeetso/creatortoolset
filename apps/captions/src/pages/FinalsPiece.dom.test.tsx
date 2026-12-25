@@ -100,7 +100,7 @@ describe("PieceEditor interactions", () => {
       await act(async () => activeRoot!.render(<PieceEditor libraryId="lib_tiny" piece={piece} cards={[card("v1", "Promo")]} onPiece={() => {}} onGone={() => {}} />));
       const button = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Download")!;
       await act(async () => button.click());
-      expect(asked.mock.calls[0]![0]).toBe("/api/library/media/v1/source?name=Promo%20cut.mp4&check=1");
+      expect(asked.mock.calls.map(([url]) => url)).toContain("/api/library/media/v1/source?name=Promo%20cut.mp4&check=1");
       expect(host.textContent).toContain(refusal);
       expect(saved).not.toHaveBeenCalled();
     } finally {

@@ -61,6 +61,8 @@ const form = (params: Record<string, string>): RequestInit => ({
 /* ---- starting a login ---- */
 
 const META_SCOPES = ["pages_show_list", "pages_read_engagement", "pages_read_user_content", "read_insights", "business_management", "instagram_basic", "instagram_manage_insights", "instagram_manage_comments"];
+/** Asked for only with META_PUBLISH=1: Meta refuses the whole sign-in when its app doesn't have them. */
+const META_PUBLISH_SCOPES = ["instagram_content_publish", "pages_manage_posts"];
 const GOOGLE_SCOPES = ["https://www.googleapis.com/auth/youtube.readonly", "https://www.googleapis.com/auth/yt-analytics.readonly"];
 const TIKTOK_SCOPES = ["user.info.basic", "user.info.profile", "user.info.stats", "video.list"];
 
@@ -71,7 +73,7 @@ export function loginUrl(kind: LoginKind, redirect: string, state: string): { ur
   if (kind === "meta") {
     const u = new URL(`https://www.facebook.com/${META_VERSION}/dialog/oauth`);
     // a Business-type app's "Facebook Login for Business" names its permissions in a configuration (config_id), not scope
-    const which = app.configId ? { config_id: app.configId } : { scope: META_SCOPES.join(",") };
+    const which = app.configId ? { config_id: app.configId } : { scope: [...META_SCOPES, ...(process.env.META_PUBLISH === "1" ? META_PUBLISH_SCOPES : [])].join(",") };
     Object.entries({ client_id: app.id, redirect_uri: redirect, state, ...which, response_type: "code" }).forEach(([k, v]) => u.searchParams.set(k, v));
     return { url: u.toString() };
   }

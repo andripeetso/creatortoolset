@@ -1075,6 +1075,7 @@ export function PieceEditor({
                 text={effDesc}
                 locked={locked}
                 readOnly={readOnly}
+                video={!carousel && pickIsVideo}
                 change={(call) => void run([call])}
                 onPiece={onPiece}
                 onError={(e) => setError(message(e))}

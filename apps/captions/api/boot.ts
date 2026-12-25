@@ -20,6 +20,7 @@ import { sfxApp } from "./library/sfx";
 import { searchApp } from "./library/search";
 import { relatedApp } from "./library/related";
 import { publicShareApp, shareApp } from "./library/shares";
+import { publishApp, publishesAtRisk, publishFileApp, settleStoppedPublishes } from "./library/publish";
 import { libraryJobsAtRisk, releaseRunningJobs, startLibraryWorker } from "./library/worker";
 import { recoverLibrarySetups } from "./library/setup";
 import { resumePhoneDeliveries } from "./library/phone";
@@ -418,7 +419,7 @@ app.get("/api/health", (c) =>
     // assistant's go on over a restart: lib/mac-claude.ts), and renders, voice enhances, caption jobs, and the
     // library's and the AI Editor's jobs running here (a restart would start them again from the beginning)
     answering: answersAtRisk(),
-    working: exportsAtRisk() + enhancesAtRisk() + captionJobsAtRisk() + libraryJobsAtRisk() + editorStepsAtRisk() + animatorWritesAtRisk() + sandboxRendersAtRisk(),
+    working: exportsAtRisk() + enhancesAtRisk() + captionJobsAtRisk() + libraryJobsAtRisk() + editorStepsAtRisk() + animatorWritesAtRisk() + sandboxRendersAtRisk() + publishesAtRisk(),
     rssMb: Math.round(process.memoryUsage().rss / 1048576),
   }),
 );
@@ -695,11 +696,13 @@ app.get("/fs/:token", (c, next) => {
 mountLibraryRoutes(app, serverPlugins);
 app.route("/api/upload-target", uploadTargetApp);
 app.route("/api/library", publicShareApp);
+app.route("/api/library", publishFileApp);
 app.route("/api/library", copiesApp);
 app.route("/api/library", libraryApp);
 app.route("/api/library", workshopLibraryApp);
 app.route("/api/library", shareApp);
 app.route("/api/library", collectionApp);
+app.route("/api/library", publishApp);
 app.route("/api/sfx", sfxApp);
 app.route("/api/library", searchApp);
 app.route("/api/library", relatedApp);
@@ -756,6 +759,9 @@ if (process.env.NODE_ENV !== "test" && !workerFor) {
   resumeFromDisk();
   // animator relays left behind by the previous process: mark interrupted once at boot and remove stale temp inputs
   reconcileAnimatorRelay();
+  // posts the last process left unfinished; a minute on, as in a deploy's reload it may still be finishing one
+  const startedAt = Date.now();
+  setTimeout(() => settleStoppedPublishes(startedAt), 60_000).unref();
   // one-time startup SQLite index backfills so GET paths stay strictly read-only
   void initFolderShareIndexes().catch((e) => console.warn("[folders] share index bootstrap:", e instanceof Error ? e.message : e));
   void initFrameworkIndex().catch((e) => console.warn("[packs] framework index bootstrap:", e instanceof Error ? e.message : e));

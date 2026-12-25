@@ -219,6 +219,7 @@ export const TOOL_DOMAIN_MAP: Readonly<Record<string, ToolDomain>> = {
   finals_pieces: "finals",
   finals_piece_update: "finals",
   finals_piece_trash: "finals",
+  finals_publish: "finals",
 
   // notes (Video Notes)
   notes_get: "notes",

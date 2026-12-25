@@ -830,10 +830,10 @@ interface PostingRow {
   created_by: string;
 }
 
-const POST_LIMIT = 2200; // Instagram's caption limit: the longest post description kept
+export const POST_LIMIT = 2200; // Instagram's caption limit: the longest post description kept
 const pieceIn = (libraryId: string, pid: string) =>
   db().prepare("SELECT * FROM pieces WHERE id = ? AND library_id = ?").get(pid, libraryId) as PieceRow | undefined;
-const itemIn = (pieceId: string, iid: string) =>
+export const itemIn = (pieceId: string, iid: string) =>
   db().prepare("SELECT * FROM piece_items WHERE id = ? AND piece_id = ?").get(iid, pieceId) as ItemRow | undefined;
 const itemLabel = (v: unknown) => nameOf(v) || null;
 
@@ -841,7 +841,7 @@ const itemLabel = (v: unknown) => nameOf(v) || null;
  * A piece the account may change: its library role, and the policies let it see every item (an item it may not see,
  * or an item with no version to check, refuses the whole piece). Every piece write goes through here.
  */
-async function writablePiece(username: string, libraryId: string, pid: string): Promise<PieceRow | undefined> {
+export async function writablePiece(username: string, libraryId: string, pid: string): Promise<PieceRow | undefined> {
   if (!libraryRole(username, libraryId)) return undefined;
   const piece = pieceIn(libraryId, pid);
   if (!piece) return undefined;
@@ -1370,6 +1370,14 @@ collectionApp.delete("/:id/pieces/:pid/items/:iid", async (c) => {
   return c.json(pieceOf(next));
 });
 
+/** One more place an item went. A link fills the item's "posted, no link yet" row on that platform instead of adding a second one, and is never added twice. */
+export function savePosting(itemId: string, platform: string, url: string | null, username: string): void {
+  if (url && db().prepare("SELECT 1 FROM postings WHERE piece_item_id = ? AND url = ?").get(itemId, url)) return;
+  const empty = url ? (db().prepare("SELECT id FROM postings WHERE piece_item_id = ? AND platform = ? AND url IS NULL ORDER BY id LIMIT 1").get(itemId, platform) as { id: number } | undefined) : undefined;
+  if (empty) db().prepare("UPDATE postings SET url = ? WHERE id = ?").run(url, empty.id);
+  else db().prepare("INSERT INTO postings (piece_item_id, platform, url, posted_at, created_by) VALUES (?, ?, ?, ?, ?)").run(itemId, platform, url, Date.now(), username);
+}
+
 // POST /api/library/:id/pieces/:pid/items/:iid/postings { platform, url? } → 201 Piece: one more place the item went
 collectionApp.post("/:id/pieces/:pid/items/:iid/postings", async (c) => {
   const user = c.get("user");
@@ -1382,15 +1390,7 @@ collectionApp.post("/:id/pieces/:pid/items/:iid/postings", async (c) => {
   if (!platform) return c.json({ error: "A platform is needed", code: "invalid" }, 400);
   const url = typeof body?.url === "string" && body.url.trim() ? body.url.trim().slice(0, 500) : null;
   if (url && !/^https?:\/\//.test(url)) return c.json({ error: "A posting link starts with http:// or https://", code: "invalid" }, 400);
-  // a link fills the item's "posted, no link yet" row on that platform instead of adding a second one, and is never added twice
-  const same = url ? (db().prepare("SELECT id FROM postings WHERE piece_item_id = ? AND url = ?").get(item.id, url) as { id: number } | undefined) : undefined;
-  const empty = url ? (db().prepare("SELECT id FROM postings WHERE piece_item_id = ? AND platform = ? AND url IS NULL ORDER BY id LIMIT 1").get(item.id, platform) as { id: number } | undefined) : undefined;
-  if (same) return c.json(pieceOf(piece), 201);
-  if (empty) db().prepare("UPDATE postings SET url = ? WHERE id = ?").run(url, empty.id);
-  else
-    db()
-      .prepare("INSERT INTO postings (piece_item_id, platform, url, posted_at, created_by) VALUES (?, ?, ?, ?, ?)")
-      .run(item.id, platform, url, Date.now(), user.username);
+  savePosting(item.id, platform, url, user.username);
   return c.json(pieceOf(piece), 201);
 });
 
