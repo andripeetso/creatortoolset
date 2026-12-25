@@ -1020,4 +1020,9 @@ export const MIGRATIONS: string[] = [
    ALTER TABLE pieces ADD COLUMN folder_id TEXT REFERENCES piece_folders(id) ON DELETE SET NULL;`,
   // On retry, another computer may see the same shared file at a working path.
   `ALTER TABLE edit_jobs ADD COLUMN last_failed_device TEXT;`,
+  // A Finals version published to a connected account (publish.ts). `posting`: the step that makes it public had begun
+  `CREATE TABLE publications(id TEXT PRIMARY KEY, piece_item_id TEXT NOT NULL REFERENCES piece_items(id) ON DELETE CASCADE,
+     account TEXT NOT NULL, platform TEXT NOT NULL, handle TEXT NOT NULL, trial TEXT, state TEXT NOT NULL, posting INTEGER NOT NULL DEFAULT 0,
+     error TEXT, url TEXT, created_by TEXT NOT NULL, created_at INTEGER NOT NULL);
+   CREATE INDEX publications_item ON publications(piece_item_id);`,
 ];

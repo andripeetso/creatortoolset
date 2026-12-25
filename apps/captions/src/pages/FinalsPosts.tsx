@@ -3,6 +3,7 @@ import { CircleCheck, Link2, Send, X, type LucideIcon } from "lucide-react";
 import type { Piece, PieceItem, PostHint } from "@contracts/library";
 import { PLATFORMS } from "@contracts/connectors";
 import { Button } from "@/components/ui/button";
+import { PublishRow } from "./FinalsPublish";
 import { addPosting, addPostingUndoable, linkedOnInstagram, platformOfLink, postHints, removePosting } from "@/lib/library";
 
 const platformLabel = (id: string) => PLATFORMS.find((p) => p.id === id)?.label ?? id;
@@ -119,6 +120,7 @@ export function PostsCard({
   text,
   locked,
   readOnly,
+  video = false,
   change,
   onPiece,
   onError,
@@ -135,6 +137,8 @@ export function PostsCard({
   locked: boolean;
   /** The viewer may not change the piece: no posts are offered. */
   readOnly: boolean;
+  /** `item` is a video that can go out as a Reel. */
+  video?: boolean;
   /** Runs one change to the piece the way the editor runs its others. */
   change: (call: () => Promise<Piece>) => void;
   onPiece: (next: Piece) => void;
@@ -171,8 +175,9 @@ export function PostsCard({
         )
       }
     >
-      {(posts.length > 0 || adding || hinting) && (
+      {(posts.length > 0 || adding || hinting || (video && !readOnly)) && (
         <>
+          {video && !readOnly && <PublishRow libraryId={libraryId} pieceId={piece.id} itemId={item.id} text={text} disabled={locked} />}
           {posts.map((p) => (
             <div key={p.id} className="flex items-center gap-2 text-sm">
               <span className="shrink-0">{platformLabel(p.platform)}</span>

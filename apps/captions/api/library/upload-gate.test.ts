@@ -718,6 +718,7 @@ describe("A11: nothing streams an original under none (decision 5, R2)", () => {
 // an adapter, a computer's own job, an upload being taken), or OPEN (a server job on a held copy: P3 gates it)
 const STREAMS: Record<string, string> = {
   "apps/captions/api/library/routes.ts": "mayServe: GET /media/:versionId/:kind (serveGate); finishDirect hashes an upload just taken; serveBlob is asked by its callers",
+  "apps/captions/api/library/publish.ts": "mayServe: the original a person publishes to their own social account; its open address lives only while the post is being made",
   "apps/captions/api/library/shares.ts": "mayServe: a shared link's media route (serveGate)",
   "apps/captions/api/library/bulk.ts": "mayServe: the library's zip of originals (skips any the Upload refuses)",
   "apps/captions/api/library/collections.ts": "mayServe: pieces zip (Save all). PASS: the cover frame and cover picture are pictures",

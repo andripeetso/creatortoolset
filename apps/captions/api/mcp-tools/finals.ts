@@ -1,4 +1,5 @@
 import { PIECE_KINDS, type Collection, type Piece, type PieceItem, type PieceKind } from "../../contracts/library";
+import { TRIALS, type PublishView } from "../../contracts/publish";
 import { ToolError, str, when, type Args, type ToolContext, type ToolModule } from "./types";
 
 // Finals for the assistant: the finished pieces a person keeps (reels, carousels with image/video slides, ads, and
@@ -131,6 +132,12 @@ export const finalsTools: ToolModule = {
         },
         required: ["piece"],
       },
+    },
+    {
+      name: "finals_publish",
+      description:
+        "Publish a Finals video as a Reel on the user's connected Instagram accounts or Facebook Pages (piece: its id). Call it with no accounts first: it lists the ones it can go to and what was published before. accounts takes their handles or keys. version is the version's id (default: the winner). caption is the post text (default: the version's post description). trial makes an Instagram trial reel, shown only to non-followers: \"manual\" (the user shares it with followers in the Instagram app) or \"auto\" (Instagram does if it performs well). It is public at once and can't be undone here, so publish only when the user asked for it. It runs in the background: call again with no accounts to see how it went.",
+      inputSchema: { type: "object", properties: { piece: str, version: str, accounts: { type: "array", items: str }, trial: { type: "string", enum: [...TRIALS] }, caption: str }, required: ["piece"] },
     },
     {
       name: "finals_piece_trash",
@@ -364,6 +371,36 @@ export const finalsTools: ToolModule = {
         ...(changed.length ? {} : { note: "Nothing changed: the piece was like this already." }),
       };
     },
+    finals_publish: async (a, ctx) => {
+      const { at, piece, trashed } = await one(ctx, await allLibraries(ctx), a.piece);
+      if (trashed) throw new ToolError(`"${piece.label}" is in the trash.`);
+      if (piece.writable === false) throw new ToolError(READ_ONLY);
+      const said = (v: PublishView) => ({
+        id: piece.id,
+        name: piece.label,
+        accounts: v.accounts.map((x) => ({ key: x.key, platform: x.platform, handle: x.handle, ...(x.here ? {} : { other_workspace: true }) })),
+        published: v.publications.map((p) => ({ version: p.itemId, platform: p.platform, handle: p.handle, state: p.state, ...(p.trial ? { trial: p.trial } : {}), ...(p.url ? { url: p.url } : {}), ...(p.error ? { error: p.error } : {}), at: when(p.at) })),
+        link: `${ctx.origin}/finals/${piece.id}`,
+      });
+      const view = await ctx.json<PublishView>(`${at}/publish`);
+      const asked = Array.isArray(a.accounts) ? a.accounts.map((x) => String(x).trim().replace(/^@/, "").toLowerCase()).filter(Boolean) : [];
+      if (!asked.length) return { ...said(view), ...(view.accounts.length ? {} : { note: "No Instagram or Facebook account is connected: the user adds one in Settings → Social accounts." }) };
+      const picked = asked.map((x) => {
+        const hits = view.accounts.filter((y) => y.key.toLowerCase() === x || y.handle.toLowerCase() === x);
+        if (hits.length !== 1) throw new ToolError(hits.length ? `"${x}" is more than one account: give its key (${hits.map((h) => h.key).join(", ")}).` : `No connected account "${x}": call finals_publish with no accounts to list them.`);
+        return hits[0]!;
+      });
+      const item = given(a, "version") ? piece.items.find((i) => i.id === String(a.version).trim()) : (piece.items.find((i) => i.winner) ?? piece.items[0]);
+      if (!item) throw new ToolError("This piece has no such version: finals_pieces with piece lists its versions.");
+      const linked = (await ctx.json<{ pieces: Record<string, Linked> }>("/api/library/workshop")).pieces[piece.id];
+      const caption = given(a, "caption") ? String(a.caption) : item.postDescription?.trim() || linked?.versions?.[item.id]?.text || linked?.description || "";
+      await ctx.sure(
+        `Publish "${piece.label}"${item.label ? ` (${item.label})` : ""} ${a.trial ? "as a trial reel " : ""}on ${picked.map((p) => `@${p.handle} (${p.platform === "instagram" ? "Instagram" : "Facebook"})`).join(", ")}? ${caption ? `Post description: ${caption}` : "It has no post description."}`,
+        { yes: "Publish", no: "Not now" },
+      );
+      const now = await ctx.json<PublishView>(`${at}/items/${enc(item.id)}/publish`, "POST", { accounts: picked.map((p) => p.key), caption, ...(given(a, "trial") ? { trial: a.trial } : {}) });
+      return { ...said(now), note: "Publishing now, usually a few minutes. Call finals_publish with only piece to see when it is done." };
+    },
     finals_piece_trash: async (a, ctx) => {
       const libs = await allLibraries(ctx);
       if (!a.piece) return { trash: (await listedAll(ctx, libs, true)).map((p) => ({ id: p.id, name: p.label, versions: p.items.length })) };
@@ -386,6 +423,7 @@ export const finalsTools: ToolModule = {
     finals_pieces: "Looking through your Finals",
     finals_add: "Sending to Finals",
     finals_piece_update: "Updating a Finals piece",
+    finals_publish: "Publishing from Finals",
     finals_piece_trash: "Working in the Finals trash",
   },
   // a change's or send's card opens the piece

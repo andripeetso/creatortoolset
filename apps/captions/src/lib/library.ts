@@ -1,3 +1,4 @@
+import type { PublishInput, PublishView } from "@contracts/publish";
 import { hostsOriginals, hostsProxies, kindOf, RAW_FILE, uploadSent } from "@contracts/library";
 import type { PieceFolder, PieceItem, PieceKind, PostHint } from "@contracts/library";
 import { undoable } from "./undo";
@@ -825,6 +826,10 @@ export const removePieceItem = (libraryId: string, pieceId: string, itemId: stri
 
 export const addPosting = (libraryId: string, pieceId: string, itemId: string, input: { platform: string; url?: string }) =>
   send<Piece>(`${itemUrl(libraryId, pieceId, itemId)}/postings`, "POST", input);
+
+export const getPublish = (libraryId: string, pieceId: string) => send<PublishView>(`/api/library/${libraryId}/pieces/${pieceId}/publish`, "GET");
+export const publishItem = (libraryId: string, pieceId: string, itemId: string, input: PublishInput) =>
+  send<PublishView>(`${itemUrl(libraryId, pieceId, itemId)}/publish`, "POST", input);
 
 export const removePosting = (libraryId: string, pieceId: string, itemId: string, postingId: number) =>
   send<Piece>(`${itemUrl(libraryId, pieceId, itemId)}/postings/${postingId}`, "DELETE");
