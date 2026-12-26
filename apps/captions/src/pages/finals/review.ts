@@ -1,6 +1,6 @@
 import { POST_LIMIT, type PublishAccount, type Trial } from "@contracts/publish";
-import type { BatchPlan, SocialHome, SocialVideo } from "@contracts/social";
-import type { PreparedReview } from "@contracts/finals-review";
+import type { BatchPlan, SocialVideo } from "@contracts/social";
+import type { PreparedReview, ReviewData } from "@contracts/finals-review";
 
 export type Destination = {
   account: string;
@@ -23,6 +23,8 @@ export type Entry = {
   drafts: Record<string, Draft>;
   decision?: Decision;
   sent?: { account: string; id: string }[];
+  /** Other submissions still being tracked while editing a failed post. */
+  tracking?: Entry["sent"];
 };
 export type Review = { entries: Entry[]; current: string };
 export type Row = {
@@ -81,7 +83,7 @@ function initial(video: SocialVideo, accounts: PublishAccount[], prepared?: Prep
 }
 
 /** A decision belongs to exactly one item and file. A replacement needs a new review even when its title is unchanged. */
-export function loadReview(home: SocialHome, ids: string[], saved?: Review, prepared?: PreparedReview) {
+export function loadReview(home: ReviewData, ids: string[], saved?: Review, prepared?: PreparedReview) {
   const groups = byPiece(home.videos);
   const previous = new Map(saved?.entries.map((e) => [e.id, e]));
   const suggested = new Map(prepared?.videos.map((v) => [v.pieceId, v]));
@@ -105,6 +107,9 @@ export function loadReview(home: SocialHome, ids: string[], saved?: Review, prep
       const key = cutKey(v);
       drafts[key] = old?.drafts[key] ?? initial(v, home.accounts, v === selected ? pick : undefined);
     }
+    if (old && !keep && !old.sent && !old.tracking) {
+      drafts[cutKey(video)] = copySettings(drafts[cutKey(video)], draftOf(old).destinations);
+    }
     entries.push({
       ...(keep ? old : {}),
       id,
@@ -121,6 +126,47 @@ export function loadReview(home: SocialHome, ids: string[], saved?: Review, prep
 }
 
 export const draftOf = (e: Entry) => e.drafts[e.cut];
+
+/** Retain the original order and drafts across temporary gaps in library access. Only active rows can enter a plan. */
+export function savedReview(review: Review, previous?: Review): Review {
+  if (!previous) return review;
+  const active = new Map(review.entries.map((e) => [e.id, e]));
+  const entries = previous.entries.map((old) => {
+    const entry = active.get(old.id);
+    if (!entry) return old;
+    active.delete(old.id);
+    return { ...entry, drafts: { ...old.drafts, ...entry.drafts } };
+  });
+  return { current: review.current, entries: [...entries, ...active.values()] };
+}
+
+/** Move account-specific text with its account, including while the account is unchecked. */
+export function setDestinations(draft: Draft, destinations: Destination[]): Draft {
+  const selected = new Set(destinations.map((d) => d.account));
+  const unchecked = [...draft.destinations, ...(draft.unchecked ?? [])].filter((d) => !selected.has(d.account));
+  return { ...draft, destinations, unchecked };
+}
+
+function copySettings(draft: Draft, from: Destination[], offset = 0): Draft {
+  const remembered = [...draft.destinations, ...(draft.unchecked ?? [])];
+  const settings = from.map(({ account, handle, trial, at }) => {
+    const previous = remembered.find((d) => d.account === account && d.handle === handle);
+    if (at && offset) {
+      const date = new Date(at);
+      date.setDate(date.getDate() + offset);
+      at = Number.isFinite(date.getTime()) ? date.getTime() : null;
+    }
+    return { account, handle, trial, at, caption: previous?.caption };
+  });
+  return setDestinations(draft, settings);
+}
+
+export function chooseCut(entry: Entry, video: SocialVideo) {
+  const cut = cutKey(video);
+  const draft = copySettings(entry.drafts[cut], draftOf(entry).destinations);
+  return withDraft({ ...entry, cut, decision: undefined }, draft);
+}
+
 export function withDraft(e: Entry, draft: Draft): Entry {
   return {
     ...e,
@@ -129,12 +175,31 @@ export function withDraft(e: Entry, draft: Draft): Entry {
   };
 }
 
-export function nextIn(entries: Entry[], current: string) {
+export function retryFailed(entry: Entry, failed: Set<string>): Entry {
+  const draft = draftOf(entry);
+  const tracking = (entry.sent ?? entry.tracking ?? []).filter((p) => !failed.has(p.account));
+  const selected = [...draft.destinations, ...(draft.unchecked ?? [])].filter((d) => failed.has(d.account));
+  if (entry.tracking) selected.unshift(...draft.destinations);
+  const retry = setDestinations(draft, selected);
+  // Keep the approved caption if the shared description is edited during a retry.
+  retry.unchecked = retry.unchecked?.map((d) =>
+    tracking.some((p) => p.account === d.account) ? { ...d, caption: d.caption ?? draft.caption } : d,
+  );
+  return withDraft({ ...entry, sent: undefined, tracking: tracking.length ? tracking : undefined }, retry);
+}
+
+export function submitted(entry: Entry, accepted: NonNullable<Entry["sent"]>): Entry {
+  const draft = draftOf(entry);
+  const tracked = draft.unchecked?.filter((d) => entry.tracking?.some((p) => p.account === d.account)) ?? [];
+  const combined = tracked.length ? withDraft(entry, setDestinations(draft, [...tracked, ...draft.destinations])) : entry;
+  return { ...combined, decision: undefined, sent: [...(entry.tracking ?? []), ...accepted], tracking: undefined };
+}
+
+export function nextIn(entries: Entry[], current: string, includeDecided = false) {
   const at = entries.findIndex((e) => e.id === current);
-  if (at < 0) return entries.find((e) => !e.decision && !e.sent);
-  for (let i = 1; i < entries.length; i++) {
+  for (let i = 1; i <= entries.length; i++) {
     const next = entries[(at + i) % entries.length];
-    if (!next.decision && !next.sent) return next;
+    if (next.id !== current && !next.sent && (includeDecided || !next.decision)) return next;
   }
 }
 
@@ -146,22 +211,11 @@ export function spread(entries: Entry[], source: Entry, days: number) {
   for (let i = 1; i < entries.length; i++) {
     const index = (start + i) % entries.length;
     const entry = entries[index];
-    if (entry.decision || entry.sent) continue;
+    if (entry.decision || entry.sent || entry.tracking) continue;
     offset += days;
     const drafts: Entry["drafts"] = {};
     for (const [key, draft] of Object.entries(entry.drafts)) {
-      const destinations = draftOf(source).destinations.map(({ account, handle, trial, at }) => {
-        const date = new Date(at ?? 0);
-        if (at) date.setDate(date.getDate() + offset);
-        return {
-          account,
-          handle,
-          trial,
-          at: at ? (Number.isFinite(date.getTime()) ? date.getTime() : null) : at,
-          caption: draft.destinations.find((d) => d.account === account)?.caption,
-        };
-      });
-      drafts[key] = { ...draft, destinations };
+      drafts[key] = copySettings(draft, draftOf(source).destinations, offset);
     }
     result[index] = { ...entry, drafts };
   }
@@ -169,17 +223,20 @@ export function spread(entries: Entry[], source: Entry, days: number) {
 }
 
 const pair = (key: string, other: string | number) => JSON.stringify([key, other]);
-export function reviewRows(entries: Entry[], home: Pick<SocialHome, "videos" | "accounts" | "posts">, now: number): Row[] {
+export function reviewRows(entries: Entry[], home: ReviewData, now: number): Row[] {
   const groups = byPiece(home.videos);
   const accounts = new Map(home.accounts.map((a) => [a.key, a]));
   const attempts = new Map<string, string>();
   const outcomes = new Map(home.posts.map((p) => [p.id, p]));
-  const times = new Set<string>();
+  const times = new Set(home.slots?.map((s) => pair(s.account, s.at)));
   for (const p of home.posts) {
     if (p.state === "cancelled" || p.state === "failed") continue;
-    const message = { scheduled: "already scheduled", running: "publishing", done: "already published", unconfirmed: "check the previous attempt" }[
-      p.state
-    ];
+    const message = {
+      scheduled: "already scheduled",
+      running: "publishing",
+      done: "already published",
+      unconfirmed: "check the previous attempt",
+    }[p.state];
     attempts.set(pair(p.account, p.versionId || p.itemId), message);
     if (p.state === "scheduled") times.add(pair(p.account, p.at));
   }
@@ -201,8 +258,9 @@ export function reviewRows(entries: Entry[], home: Pick<SocialHome, "videos" | "
     const problems: string[] = [];
     const warnings: string[] = [];
     let delivery: string | undefined;
-    if (entry.sent) {
-      const states = entry.sent.map((p) => outcomes.get(p.id)?.state);
+    const submitted = entry.sent ?? entry.tracking;
+    if (submitted) {
+      const states = submitted.map((p) => outcomes.get(p.id)?.state);
       if (states.includes("failed")) warnings.push("Review failed posts");
       if (states.includes("unconfirmed")) warnings.push("Check the account");
       if (states.includes("cancelled")) warnings.push("Schedule cancelled");
@@ -210,11 +268,13 @@ export function reviewRows(entries: Entry[], home: Pick<SocialHome, "videos" | "
       else if (states.every((s) => s === "done")) delivery = "Published";
       else if (states.every((s) => s === "scheduled")) delivery = "Scheduled";
       else if (warnings.length) delivery = "Needs attention";
-    } else {
+    }
+    if (!entry.sent) {
       if (!draft.destinations.length) problems.push("Choose an account");
       for (const d of draft.destinations) {
         const a = accounts.get(d.account);
-        const label = (a ? (a.platform === "instagram" ? "Instagram · " : "Facebook · ") : "") + "@" + (d.handle || a?.handle || "disconnected");
+        const label =
+          (a ? (a.platform === "instagram" ? "Instagram · " : "Facebook · ") : "") + "@" + (d.handle || a?.handle || "disconnected");
         if (!a || blocked(a) || a.handle !== d.handle) problems.push(label + " needs reconnecting or reselecting");
         const caption = d.caption ?? draft.caption;
         if (caption.length > POST_LIMIT) problems.push(label + " description is too long");

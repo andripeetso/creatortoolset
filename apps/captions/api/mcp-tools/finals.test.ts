@@ -529,6 +529,7 @@ it("schedules and cancels through chat and asks before enabling automatic replie
   const { itemId, versionId } = video;
   const at = new Date(Date.now() + 600000).toISOString();
   const plans = [{ itemId, versionId, account, at, trial: "manual", caption: "Roll!" }];
+  expect((await tool(anaKey, "finals_schedule", { plans: [{ ...plans[0], at: "2032-02-31T09:00:00Z" }] })).error).toBe(true);
   const scheduled = await tool(anaKey, "finals_schedule", { plans });
   vi.unstubAllEnvs();
   expect(scheduled.error).toBe(false);
@@ -614,6 +615,8 @@ describe("finals_prepare_review", () => {
       [{ ...video, destinations: [{ account }, { account }] }],
       [{ ...video, destinations: [{ account, trial: "auto" }] }],
       [{ ...video, destinations: [{ account, at: "2030-01-01T10:00" }] }],
+      [{ ...video, destinations: [{ account, at: "2032-02-31T09:00:00+03:00" }] }],
+      [{ ...video, destinations: [{ account, at: "2031-02-29T23:45:00-06:00" }] }],
       [{ ...video, destinations: [{ account, at: "2020-01-01T10:00Z" }] }],
       [{ ...video, destinations: [{ account, caption: "x".repeat(2201) }] }],
     ]) expect((await tool(anaKey, "finals_prepare_review", { videos })).error).toBe(true);

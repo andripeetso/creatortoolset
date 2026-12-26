@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
+import type { ReviewData, ReviewProgress } from "../../contracts/finals-review";
 import type { BatchPlan, BatchResult, CalendarPost, Plan, ReplyRule, RuleInput, SocialHome, SocialVideo } from "../../contracts/social";
 import { matchesComment } from "../../contracts/social";
 import { postCaption, POST_LIMIT, TRIALS } from "../../contracts/publish";
@@ -50,11 +51,14 @@ async function permitted(s: Scope) {
 }
 
 // Fetch all siblings together. A hidden slide makes its entire piece unavailable for posting.
-async function videos(s: Scope, item?: string | string[], captions = false) {
+async function videos(s: Scope, item?: string | string[] | { pieces: string[] }, captions = false) {
   const result: SocialVideo[] = [];
   const linked = new Set<string>();
-  const selected = item === undefined ? null : new Set(typeof item === "string" ? [item] : item);
-  const ids = selected && JSON.stringify([...selected]);
+  const selected = typeof item === "string" ? new Set([item]) : Array.isArray(item) ? new Set(item) : null;
+  const pieces = typeof item === "object" && !Array.isArray(item) ? item.pieces : undefined;
+  const selection = pieces ? "AND p.id IN (SELECT value FROM json_each(?))"
+    : selected ? "AND p.id IN (SELECT piece_id FROM piece_items WHERE id IN (SELECT value FROM json_each(?)))" : "";
+  const params = pieces ? [JSON.stringify(pieces)] : selected ? [JSON.stringify([...selected])] : [];
   for (const lib of await librariesHere(s.owner)) {
     if (!libraryRole(s.owner, lib.id)) continue;
     const rows = db()
@@ -65,11 +69,10 @@ async function videos(s: Scope, item?: string | string[], captions = false) {
       FROM pieces p JOIN piece_items i ON i.piece_id=p.id
       LEFT JOIN delivery_versions v ON v.id=i.version_id
       LEFT JOIN delivery_items a ON a.id=v.asset_id AND a.library_id=p.library_id AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL
-      WHERE p.library_id=? AND p.trashed_at IS NULL AND (? IS NULL OR p.id IN
-        (SELECT piece_id FROM piece_items WHERE id IN (SELECT value FROM json_each(?))))
+      WHERE p.library_id=? AND p.trashed_at IS NULL ${selection}
       ORDER BY p.created_at DESC,i.position`,
       )
-      .all(lib.id, ids, ids) as unknown as (SocialVideo & { asset: string | null; kind: string | null; linked: string | null })[];
+      .all(lib.id, ...params) as unknown as (SocialVideo & { asset: string | null; kind: string | null; linked: string | null })[];
     const hidden = new Set<string>();
     for (const row of rows) {
       if (!row.asset || !row.versionId || !(await mayWrite(s.owner, lib.id, row.asset, row.versionId))) hidden.add(row.pieceId);
@@ -91,7 +94,16 @@ async function videos(s: Scope, item?: string | string[], captions = false) {
   return result;
 }
 
-function calendar(s: Scope, items: SocialVideo[]) {
+function calendar(s: Scope, items: SocialVideo[], filter?: { posts?: string[] }) {
+  // The same file may also belong to a different piece. Keep its duplicate warning in a filtered review.
+  const versions = filter && !filter.posts ? new Map(items.map((v) => [v.versionId, v])) : undefined;
+  const params = filter?.posts ? [JSON.stringify(filter.posts)]
+    : versions ? [JSON.stringify(items.map((v) => v.itemId)), JSON.stringify([...versions.keys()])] : [];
+  const selection = (id: string, item: string, version: string) => {
+    if (filter?.posts) return `AND ${id} IN (SELECT value FROM json_each(?))`;
+    if (versions) return `AND (${item} IN (SELECT value FROM json_each(?)) OR ${version} IN (SELECT value FROM json_each(?)))`;
+    return "";
+  };
   const queue = db()
     .prepare(
       `SELECT q.id, q.account, q.handle, q.platform, q.item itemId, q.version versionId, q.at,
@@ -99,19 +111,21 @@ function calendar(s: Scope, items: SocialVideo[]) {
     CASE WHEN q.cancelled IS NOT NULL THEN 'cancelled' WHEN q.error IS NOT NULL THEN 'failed'
       WHEN q.started IS NULL THEN 'scheduled' ELSE COALESCE(p.state,'unconfirmed') END state,
     COALESCE(q.error,p.error) error
-    FROM social_schedule q LEFT JOIN publications p ON p.id=q.id WHERE q.owner=? AND q.workspace=?`,
+    FROM social_schedule q LEFT JOIN publications p ON p.id=q.id WHERE q.owner=? AND q.workspace=?
+    ${selection("q.id", "q.item", "q.version")}`,
     )
-    .all(s.owner, s.workspace) as unknown as CalendarPost[];
+    .all(s.owner, s.workspace, ...params) as unknown as CalendarPost[];
   const map = new Map(items.map((v) => [v.itemId, v]));
   const immediate = db()
     .prepare(
       `SELECT p.id, p.account, p.handle, p.platform, p.piece_item_id itemId, p.version_id versionId,
     p.created_at at, p.finished_at finishedAt, p.trial, p.state, p.error, p.url, p.media_id mediaId, p.title, p.label, p.caption FROM publications p
-    WHERE p.created_by=? AND NOT EXISTS (SELECT 1 FROM social_schedule s WHERE s.id=p.id)`,
+    WHERE p.created_by=? AND NOT EXISTS (SELECT 1 FROM social_schedule s WHERE s.id=p.id)
+    ${selection("p.id", "p.piece_item_id", "p.version_id")}`,
     )
-    .all(s.owner) as unknown as CalendarPost[];
+    .all(s.owner, ...params) as unknown as CalendarPost[];
   for (const p of immediate) {
-    const v = map.get(p.itemId);
+    const v = map.get(p.itemId) ?? versions?.get(p.versionId);
     if (v) queue.push({ ...p, title: p.title ?? v.title, label: p.label ?? "Earlier post", caption: p.caption ?? "" });
   }
   return queue.sort((a, b) => a.at - b.at);
@@ -510,6 +524,29 @@ socialApp.onError((e, c) =>
     : c.json({ error: "Could not load the social calendar.", code: "internal" }, 500),
 );
 socialApp.route("/review", reviewRoutes(scope, videos));
+// Send large selections in the body. Progress reads only need the accepted post ids, never the whole calendar.
+socialApp.post("/review-data", async (c) => {
+  const body = await c.req.json<{ pieces?: string[]; posts?: string[] }>().catch(() => null);
+  const ids = body?.posts ?? body?.pieces;
+  if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string" || !id)) throw new Invalid("Check the review selection.");
+  const s = await scope(c.get("user"));
+  const accounts = await destinations(s.owner, s.workspace);
+  const progress = body?.posts !== undefined;
+  const items = progress
+    ? db().prepare("SELECT DISTINCT piece_item_id FROM publications WHERE created_by=? AND id IN (SELECT value FROM json_each(?))")
+        .all(s.owner, JSON.stringify(ids)).map((r) => String(r.piece_item_id))
+    : [];
+  const choices = progress ? (items.length ? await videos(s, items) : []) : await videos(s, { pieces: ids }, true);
+  const posts = calendar(s, choices, progress ? { posts: ids } : {}).map(
+    ({ id, state, error, account, handle, platform, at, itemId, versionId }) => ({ id, state, error, account, handle, platform, at, itemId, versionId }),
+  );
+  if (progress) return c.json({ accounts, posts } satisfies ReviewProgress);
+  const slots = db().prepare(`SELECT account,at FROM social_schedule
+    WHERE owner=? AND workspace=? AND started IS NULL AND cancelled IS NULL
+    AND item NOT IN (SELECT value FROM json_each(?))`)
+    .all(s.owner, s.workspace, JSON.stringify(choices.map((v) => v.itemId))) as ReviewData["slots"];
+  return c.json({ accounts, posts, videos: choices, slots } satisfies ReviewData);
+});
 socialApp.get("/", async (c) =>
   c.json(await home(await scope(c.get("user")), c.req.query("tab"), Number(c.req.query("from")), Number(c.req.query("until")))),
 );

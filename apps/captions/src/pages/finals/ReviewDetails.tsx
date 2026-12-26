@@ -4,7 +4,7 @@ import { POST_LIMIT, type PublishAccount, type Trial } from "@contracts/publish"
 import { destinationName } from "@contracts/social";
 import { Button } from "@/components/ui/button";
 import { input } from "../social/shared";
-import { zone, asDestination, blocked, localTime, readTime, type Draft, type Destination, type Row } from "./review";
+import { zone, asDestination, blocked, localTime, readTime, setDestinations, type Draft, type Destination, type Row } from "./review";
 
 type Props = {
   row: Row;
@@ -24,12 +24,10 @@ export function ReviewDetails({ row, accounts, noteRef, onChange, remaining, onS
 
   function set(key: string, value?: Destination) {
     const previous = destinations.find((d) => d.account === key);
-    const unchecked = (draft.unchecked ?? []).filter((d) => d.account !== key);
-    if (!value && previous) unchecked.push(previous);
     const next = previous
       ? destinations.flatMap((d) => (d.account === key ? (value ? [value] : []) : [d]))
       : [...destinations, ...(value ? [value] : [])];
-    onChange({ ...draft, destinations: next, unchecked });
+    onChange(setDestinations(draft, next));
   }
   const scheduled = destinations.some((d) => d.at !== 0);
   return (
@@ -94,7 +92,9 @@ export function ReviewDetails({ row, accounts, noteRef, onChange, remaining, onS
                   onChange={(e) =>
                     set(
                       a.key,
-                      e.target.checked ? (draft.unchecked?.find((x) => x.account === a.key && x.handle === a.handle) ?? asDestination(a)) : undefined,
+                      e.target.checked
+                        ? (draft.unchecked?.find((x) => x.account === a.key && x.handle === a.handle) ?? asDestination(a))
+                        : undefined,
                     )
                   }
                 />

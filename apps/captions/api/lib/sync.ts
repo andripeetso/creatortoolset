@@ -189,7 +189,7 @@ export const announceWrites: MiddlewareHandler<{ Variables: AuthVars }> = async 
   if (c.res.status < 200 || c.res.status >= 300 || c.res.status === 204) return;
   if (QUIET.test(c.req.path)) return;
   // These checks announce actual changes themselves. A preview must not cause another refresh.
-  if (c.req.path === "/api/pack-catalog/updates" || c.req.path === "/api/library/social/batch") return;
+  if (c.req.path === "/api/pack-catalog/updates" || c.req.path === "/api/library/social/batch" || c.req.path === "/api/library/social/review-data") return;
   const owner = c.get("user")?.username;
   const topic = topicOf(c.req.path);
   const workspaceId = c.req.header("x-ct-workspace")?.trim() || undefined;

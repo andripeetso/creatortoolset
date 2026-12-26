@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SocialHome } from "@contracts/social";
+export { Alert } from "./Alert";
 
 export type Panel = {
   home: SocialHome;
@@ -13,7 +14,10 @@ export const muted = "text-sm text-muted-foreground";
 export const base = "/finals/social/";
 export const when = (at: number) => new Date(at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 const message = (e: unknown) => (e instanceof Error ? e.message : "Could not complete the request.");
-export async function social<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+export function social<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  return requestSocial(path, JSON.stringify(body), signal);
+}
+async function requestSocial<T>(path: string, body?: string, signal?: AbortSignal): Promise<T> {
   const res = await fetch("/api/library/social" + path, {
     signal,
     ...(body === undefined
@@ -21,7 +25,7 @@ export async function social<T>(path: string, body?: unknown, signal?: AbortSign
       : {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
+          body,
         }),
   });
   const data = await res.json();
@@ -29,37 +33,33 @@ export async function social<T>(path: string, body?: unknown, signal?: AbortSign
   return data;
 }
 
-export function useReport<T>(path: string | null, poll?: number) {
+export function useReport<T>(path: string | null, poll?: number, body?: object) {
+  const payload = JSON.stringify(body);
+  const query = useMemo(() => ({ path, payload }), [path, payload]);
   const [version, setVersion] = useState(0);
-  const [result, setResult] = useState<{ path: string; data?: T; error?: string; checked?: number }>();
-  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<{ query: typeof query; version: number; data?: T; error?: string; checked?: number }>();
   const refresh = useCallback(() => setVersion((v) => v + 1), []);
   useEffect(() => {
-    if (path === null) {
-      setBusy(false);
-      setResult(undefined);
-      return;
-    }
+    const { path, payload } = query;
+    if (path === null) return;
     const controller = new AbortController();
-    setBusy(true);
     let timer: ReturnType<typeof setTimeout>;
     const request = version && path.startsWith("/trials?") ? path + "&refresh=1" : path;
     const resume = () => {
       if (!document.hidden) refresh();
     };
     if (poll) document.addEventListener("visibilitychange", resume);
-    social<T>(request, undefined, controller.signal)
+    requestSocial<T>(request, payload, controller.signal)
       .then(
         (data) => {
-          if (!controller.signal.aborted) setResult({ path, data, checked: Date.now() });
+          if (!controller.signal.aborted) setResult({ query, version, data, checked: Date.now() });
         },
         (e) => {
-          if (!controller.signal.aborted) setResult((old) => ({ ...(old?.path === path && old), path, error: message(e) }));
+          if (!controller.signal.aborted) setResult((old) => ({ ...(old?.query === query && old), query, version, error: message(e) }));
         },
       )
       .finally(() => {
         if (controller.signal.aborted) return;
-        setBusy(false);
         if (poll) timer = setTimeout(resume, poll);
       });
     return () => {
@@ -67,8 +67,15 @@ export function useReport<T>(path: string | null, poll?: number) {
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", resume);
     };
-  }, [path, version, refresh, poll]);
-  return { ...(result?.path === path ? result : {}), busy, refresh };
+  }, [query, version, refresh, poll]);
+  const current = result?.query === query ? result : undefined;
+  return {
+    data: current?.data,
+    error: current?.error,
+    checked: current?.checked,
+    busy: path !== null && current?.version !== version,
+    refresh,
+  };
 }
 
 export function useAction() {
@@ -84,7 +91,7 @@ export function useAction() {
   return {
     busy,
     error,
-    run: async <T,>(action: () => Promise<T>, done: (value: T) => void) => {
+    run: async <T>(action: () => Promise<T>, done: (value: T) => void) => {
       setError("");
       setBusy(true);
       try {
@@ -97,12 +104,4 @@ export function useAction() {
       }
     },
   };
-}
-
-export function Alert({ error }: { error?: string }) {
-  return error ? (
-    <p role="alert" className="rounded-md bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-300">
-      {error}
-    </p>
-  ) : null;
 }

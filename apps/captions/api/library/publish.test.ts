@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Piece } from "../../contracts/library";
 import type { PublishView } from "../../contracts/publish";
+import type { ReviewData, ReviewProgress } from "../../contracts/finals-review";
 import type { BatchPlan, BatchResult, SocialHome } from "../../contracts/social";
 
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "publish-"));
@@ -354,6 +355,7 @@ describe("publishing a Finals video", () => {
 
 describe("batch review", () => {
   const endpoint = "/api/library/social/batch";
+  const reviewData = "/api/library/social/review-data";
   const plan = ({ piece }: Awaited<ReturnType<typeof final>>): BatchPlan => ({
     pieceId: piece.id, itemId: piece.items[0]!.id, versionId: piece.items[0]!.versionId!,
     account: "instagram:ig1", handle: "tinyacrobatics", caption: piece.label, at: 0,
@@ -378,6 +380,51 @@ describe("batch review", () => {
       expect(seen).toHaveLength(0);
     } finally {
       locate.mockRestore();
+    }
+  });
+
+  it("reads only the selected pieces and alternate cuts, then only requested delivery results", async () => {
+    meta();
+    const first = await final();
+    const second = await final();
+    const other = await final();
+    const main = plan(first);
+    const alternate = plan(second);
+    const elsewhere = { ...plan(other), at: Date.now() + 3600000 };
+    libraryDb().prepare("UPDATE piece_items SET piece_id=?,position=2 WHERE id=?").run(main.pieceId, alternate.itemId);
+    const accepted = await batch([main, elsewhere], true);
+    await settled(first.at);
+    const before = currentSeq();
+    const { registerLibrarySlot, resetLibrarySlots } = await import("./sources");
+    const checked = new Set<string>();
+    registerLibrarySlot("test", { policies: [{ sourceId: "library", canSee: (_v, r) => {
+      checked.add(r.versionId!);
+      return true;
+    } }] });
+    try {
+      const data = await (await call(reviewData, { pieces: [main.pieceId] })).json() as ReviewData;
+      expect(data.videos.map((v) => v.itemId)).toEqual([main.itemId, alternate.itemId]);
+      expect(checked).toEqual(new Set([main.versionId, alternate.versionId]));
+      expect(data.posts).toMatchObject([{ id: accepted[0].id, state: "done" }]);
+      expect(data.posts[0]).not.toHaveProperty("caption");
+      expect(data.slots).toContainEqual({ account: elsewhere.account, at: elsewhere.at });
+      libraryDb().prepare("INSERT INTO piece_items (id,piece_id,version_id,label,position) VALUES (?,?,?,?,?)")
+        .run("same-file", elsewhere.pieceId, main.versionId, "Another opening", 2);
+      const otherPiece = await (await call(reviewData, { pieces: [elsewhere.pieceId] })).json() as ReviewData;
+      expect(otherPiece.posts.map((p) => p.id)).toContain(accepted[0].id);
+      checked.clear();
+      const progress = await (await call(reviewData, { posts: [accepted[1].id] })).json() as ReviewProgress;
+      expect(progress.posts).toMatchObject([{ id: accepted[1].id, state: "scheduled" }]);
+      expect(progress).not.toHaveProperty("videos");
+      expect(checked.size).toBe(0);
+      expect(await (await call(reviewData, { posts: accepted.map((p) => p.id) }, nico)).json()).toMatchObject({ posts: [] });
+      expect(await (await call(reviewData, { pieces: [main.pieceId] }, nico)).json()).toMatchObject({ videos: [], posts: [] });
+      expect((await call(reviewData, {})).status).toBe(400);
+      expect(currentSeq()).toBe(before);
+    } finally {
+      resetLibrarySlots();
+      const scheduled = (await (await call(other.at + "/publish")).json() as PublishView).scheduled![0]!;
+      expect((await call("/api/library/social/cancel", { id: scheduled.id, revision: scheduled.revision })).status).toBe(200);
     }
   });
 
@@ -485,6 +532,7 @@ describe("social calendar", () => {
     registerLibrarySlot("test", { policies: [{ sourceId: "library", canSee: (_v, r) => r.versionId !== hidden.versionId }] });
     try {
       expect(await choices()).toEqual([]);
+      expect(await (await call(root + "/review-data", { pieces: [first.piece.id] })).json()).toMatchObject({ videos: [], posts: [] });
       expect((await call(first.at + "/publish")).status).toBe(404);
       const plan = {itemId: item.id, versionId: item.versionId, at: Date.now() + 60000, account, caption: "Hook A"};
       expect((await call(root + "/schedule", { plans: [plan] })).status).toBe(400);

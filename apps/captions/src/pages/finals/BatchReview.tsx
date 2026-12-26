@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Check, Clock, Flag, List, MonitorPlay, Undo2, X } from "lucide-react";
 import type { AssetCard } from "@contracts/library";
-import type { BatchPlan, SocialHome, SocialVideo } from "@contracts/social";
-import type { PreparedReview } from "@contracts/finals-review";
+import type { BatchPlan, SocialVideo } from "@contracts/social";
+import type { PreparedReview, ReviewData, ReviewProgress } from "@contracts/finals-review";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { onTopic, whenVisible } from "@/lib/sync";
@@ -16,8 +16,11 @@ import {
   matches,
   status,
   type Filter,
-  cutKey,
+  chooseCut,
   loadReview,
+  savedReview,
+  retryFailed,
+  submitted,
   nextIn,
   reviewRows,
   spread,
@@ -37,8 +40,9 @@ type Props = {
 
 export default function BatchReview(props: Props) {
   const { start, close } = props;
-  const home = useReport<SocialHome>("?tab=composer");
   const proposal = useReport<PreparedReview>(start.prepared ? "/review/" + encodeURIComponent(start.prepared) : null);
+  const pieces = start.prepared ? proposal.data?.videos.map((v) => v.pieceId) : start.ids;
+  const home = useReport<ReviewData>(pieces ? "/review-data" : null, undefined, { pieces });
   const [busy, setBusy] = useState(false);
   const [plan, setPlan] = useState(false);
   const error = home.error || proposal.error;
@@ -70,7 +74,9 @@ export default function BatchReview(props: Props) {
           }
         }}
       >
-        <DialogDescription className="sr-only">Check each video and choose the cuts to include. You confirm the plan separately.</DialogDescription>
+        <DialogDescription className="sr-only">
+          Check each video and choose the cuts to include. You confirm the plan separately.
+        </DialogDescription>
         {error || !initial || !data || !initial.review.entries.length ? (
           <div className="m-auto max-w-lg space-y-4 p-6">
             <DialogTitle>Batch review</DialogTitle>
@@ -107,28 +113,43 @@ export default function BatchReview(props: Props) {
 
 type SessionProps = Props & {
   initial: ReturnType<typeof loadReview>;
-  home: SocialHome;
+  home: ReviewData;
   plan: boolean;
   setPlan: (v: boolean) => void;
   busy: boolean;
   setBusy: (v: boolean) => void;
 };
-function Session({ storageKey, cards, close, initial, home, plan, setPlan, busy, setBusy }: SessionProps) {
+type Undo = { current: string; changes: Map<string, Partial<Pick<Entry, "decision" | "drafts">>> };
+
+function Session({ start, storageKey, cards, close, initial, home, plan, setPlan, busy, setBusy }: SessionProps) {
   const [review, update] = useState(initial.review);
   const { entries, current } = review;
   const [wide, setWide] = useState(false);
   const [filter, setFilter] = useState<Filter>("all");
   const [saveError, setSaveError] = useState(false);
   const [last, setLast] = useState("");
-  const [history, setHistory] = useState<Review[]>([]);
+  const [history, setHistory] = useState<Undo[]>([]);
 
-  const sent = entries.filter((e) => e.sent);
+  const sent = entries.flatMap((e) => e.sent ?? e.tracking ?? []);
   const [watch, setWatch] = useState(false);
-  const report = useReport<SocialHome>(sent.length || watch ? "?tab=calendar" : null);
+  const [historyPosts, setHistoryPosts] = useState(home.posts);
+  const report = useReport<ReviewProgress>(
+    sent.length || watch ? "/review-data" : null,
+    undefined,
+    sent.length ? { posts: sent.map((p) => p.id) } : { pieces: entries.map((e) => e.id) },
+  );
   const accounts = report.data?.accounts ?? home.accounts;
-  const posts = report.data?.posts ?? home.posts;
-  const outcomes = useMemo(() => new Map(posts.map((p) => [p.id, p])), [posts]);
-  const running = sent.some((e) => e.sent?.some((p) => outcomes.get(p.id)?.state === "running"));
+  const outcomes = useMemo(() => {
+    const all = new Map(historyPosts.map((p) => [p.id, p]));
+    for (const p of report.data?.posts ?? []) all.set(p.id, p);
+    return all;
+  }, [historyPosts, report.data]);
+  const posts = useMemo(() => [...outcomes.values()], [outcomes]);
+  const running = sent.some((p) => outcomes.get(p.id)?.state === "running");
+  const due = sent.reduce((time, p) => {
+    const post = outcomes.get(p.id);
+    return post?.state === "scheduled" ? Math.min(time, post.at) : time;
+  }, Infinity);
   const refresh = report.refresh;
   useEffect(() => {
     let alive = true;
@@ -139,40 +160,43 @@ function Session({ storageKey, cards, close, initial, home, plan, setPlan, busy,
         else setWatch(true);
       });
     const stop = onTopic("connectors", changed, { own: true });
+    const stopPosts = sent.length ? onTopic("library", changed, { own: true }) : undefined;
     window.addEventListener("focus", changed);
     return () => {
       alive = false;
       stop();
+      stopPosts?.();
       window.removeEventListener("focus", changed);
     };
   }, [storageKey, refresh, watch, sent.length]);
   useEffect(() => {
-    if (!running || plan || report.busy) return;
-    const timer = setTimeout(() => {
-      if (!document.hidden) refresh();
-    }, 5000);
+    if ((!running && !Number.isFinite(due)) || report.busy) return;
+    // Wake at the first scheduled time. If the server is still dispatching, retry at the normal polling rate.
+    const wait = due - Date.now();
+    const delay = running || wait <= 0 ? 5000 : Math.min(wait, 2_147_483_647);
+    const timer = setTimeout(() => whenVisible(storageKey, refresh), delay);
     return () => clearTimeout(timer);
-  }, [running, plan, report.busy, refresh]);
+  }, [running, due, report.busy, refresh, storageKey]);
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (plan) return;
     const timer = setInterval(() => setNow(Date.now()), 30000);
     return () => clearInterval(timer);
   }, [plan]);
-  const videos = useMemo(() => {
-    const ids = new Set(initial.review.entries.map((e) => e.id));
-    return home.videos.filter((v) => ids.has(v.pieceId));
-  }, [initial, home.videos]);
-  const rows = useMemo(() => reviewRows(entries, { videos, accounts, posts }, now), [entries, videos, accounts, posts, now]);
+  const slots = report.data?.slots ?? home.slots;
+  const rows = useMemo(
+    () => reviewRows(entries, { videos: home.videos, accounts, posts, slots }, now),
+    [entries, home.videos, accounts, posts, slots, now],
+  );
   const at = rows.findIndex((r) => r.entry.id === current);
   const row = rows[at];
   const { entry, video, draft, cuts } = row;
   const ready = entries.filter((e) => e.decision === "ready").length;
   const checked = entries.filter((e) => e.sent || e.decision === "ready" || e.decision === "flag").length;
-  const remaining = entries.filter((e) => e !== entry && !e.decision && !e.sent).length;
+  const remaining = entries.filter((e) => e !== entry && !e.decision && !e.sent && !e.tracking).length;
   const visible = rows.filter((r) => matches(r, filter));
   const order = filter === "all" ? entries : visible.map((r) => r.entry);
-  const next = nextIn(order, current) ?? (filter === "all" || filter === "issues" ? undefined : order.find((e) => e.id !== current && !e.sent));
+  const next = nextIn(order, current, filter !== "all" && filter !== "issues");
   const panel = useRef<HTMLDivElement>(null);
   const note = useRef<HTMLTextAreaElement>(null);
   const focus = () => panel.current?.focus({ preventScroll: true });
@@ -192,13 +216,13 @@ function Session({ storageKey, cards, close, initial, home, plan, setPlan, busy,
     // Commit before the next input event, including closing the review.
     queueMicrotask(() => {
       try {
-        localStorage.setItem(storageKey, JSON.stringify(review));
+        localStorage.setItem(storageKey, JSON.stringify(savedReview(review, start.saved)));
         setSaveError(false);
       } catch {
         setSaveError(true);
       }
     });
-  }, [review, storageKey]);
+  }, [review, storageKey, start.saved]);
   useEffect(() => {
     if (!plan) focus();
   }, [plan, wide, current]);
@@ -214,18 +238,25 @@ function Session({ storageKey, cards, close, initial, home, plan, setPlan, busy,
 
   function edit(value: Entry) {
     update({ entries: entries.map((e) => (e === entry ? value : e)), current });
-    // A decision must never restore a caption, account or cut that was subsequently edited.
-    setHistory([]);
+    // Never restore a stale approval or overwrite a later edit. Keep undo for the rest of the queue.
+    setHistory((history) =>
+      history.flatMap((step) => {
+        if (!step.changes.has(value.id)) return [step];
+        const changes = new Map(step.changes);
+        changes.delete(value.id);
+        return changes.size ? [{ ...step, changes }] : [];
+      }),
+    );
     setLast(entry.decision === "ready" ? "Changes need review" : "");
   }
   function choose(v: SocialVideo) {
-    if (entry.sent) return;
-    edit({ ...entry, cut: cutKey(v), decision: undefined });
+    if (entry.sent || entry.tracking) return;
+    edit(chooseCut(entry, v));
     focus();
   }
   function decide(decision: Decision) {
     if (entry.sent || (decision === "ready" && row.problems.length)) return;
-    setHistory((h) => [...h, review]);
+    if (decision !== entry.decision) setHistory((h) => [...h, { current, changes: new Map([[current, { decision: entry.decision }]]) }]);
     const value = { ...entry, decision };
     update({
       entries: entries.map((e) => (e === entry ? value : e)),
@@ -238,7 +269,10 @@ function Session({ storageKey, cards, close, initial, home, plan, setPlan, busy,
   function undo() {
     const before = history.at(-1);
     if (!before) return;
-    update(before);
+    update({
+      current: before.current,
+      entries: entries.map((e) => (before.changes.has(e.id) ? { ...e, ...before.changes.get(e.id) } : e)),
+    });
     setHistory((h) => h.slice(0, -1));
     setLast("Undone");
     setFilter("all");
@@ -246,7 +280,8 @@ function Session({ storageKey, cards, close, initial, home, plan, setPlan, busy,
   }
   const shortcut = useEffectEvent((e: KeyboardEvent) => {
     if (plan || busy || wide || e.defaultPrevented || e.repeat || e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-    if (e.target instanceof Element && e.target.closest('textarea,input,select,[contenteditable],[role="combobox"],[role="slider"]')) return;
+    if (e.target instanceof Element && e.target.closest('textarea,input,select,[contenteditable],[role="combobox"],[role="slider"]'))
+      return;
     const key = e.key.toLowerCase();
     if (key === "arrowdown" || key === "arrowup") {
       const index = order.findIndex((r) => r.id === current);
@@ -264,14 +299,14 @@ function Session({ storageKey, cards, close, initial, home, plan, setPlan, busy,
     return () => window.removeEventListener("keydown", shortcut);
   }, []);
   function submit(accepted: (BatchPlan & { id: string })[]) {
+    setHistoryPosts(posts);
     const updated = entries.map((e) =>
       e.decision !== "ready"
         ? e
-        : {
-            ...e,
-            decision: undefined,
-            sent: accepted.filter((p) => p.pieceId === e.id).map(({ account, id }) => ({ account, id })),
-          },
+        : submitted(
+            e,
+            accepted.filter((p) => p.pieceId === e.id).map(({ account, id }) => ({ account, id })),
+          ),
     );
     update({ entries: updated, current: accepted[0].pieceId });
     setWide(false);
@@ -280,9 +315,8 @@ function Session({ storageKey, cards, close, initial, home, plan, setPlan, busy,
     setLast(accepted.length + " submitted · Check the social calendar for progress");
     setPlan(false);
     setBusy(false);
-    if (sent.length || watch) report.refresh();
   }
-  const accepted = entry.sent?.map((p) => ({
+  const accepted = (entry.sent ?? entry.tracking)?.map((p) => ({
     ...p,
     result: outcomes.get(p.id),
   }));
@@ -360,7 +394,9 @@ function Session({ storageKey, cards, close, initial, home, plan, setPlan, busy,
             tabIndex={-1}
             className={
               "min-h-0 flex-1 outline-none " +
-              (wide ? "flex" : "overflow-y-auto md:grid md:grid-cols-[minmax(11rem,21%)_minmax(0,1fr)_minmax(17rem,27%)] md:overflow-hidden")
+              (wide
+                ? "flex"
+                : "overflow-y-auto md:grid md:grid-cols-[minmax(11rem,21%)_minmax(0,1fr)_minmax(17rem,27%)] md:overflow-hidden")
             }
           >
             <ReviewQueue
@@ -384,7 +420,7 @@ function Session({ storageKey, cards, close, initial, home, plan, setPlan, busy,
                 <div className="flex min-h-0 min-w-0 flex-col p-3 max-md:h-[60dvh]">
                   <FinalsReviewPlayer
                     video={video}
-                    cuts={entry.sent ? [video] : cuts}
+                    cuts={accepted ? [video] : cuts}
                     card={cards.find((c) => c.versionId === video.versionId)}
                     next={pending}
                     active
@@ -424,7 +460,7 @@ function Session({ storageKey, cards, close, initial, home, plan, setPlan, busy,
                   />
                 </div>
                 <aside key={entry.cut} className="min-w-0 space-y-4 overflow-y-auto overscroll-contain border-l p-4">
-                  {accepted ? (
+                  {accepted && (
                     <>
                       <h3 className="font-semibold">
                         {video.title} · {video.label}
@@ -433,7 +469,8 @@ function Session({ storageKey, cards, close, initial, home, plan, setPlan, busy,
                         <div key={id} className="space-y-1 text-sm">
                           <p>
                             {result?.platform === "instagram" ? "Instagram · " : result?.platform === "facebook" ? "Facebook · " : ""}@
-                            {draft.destinations.find((d) => d.account === account)?.handle}
+                            {result?.handle ??
+                              [...draft.destinations, ...(draft.unchecked ?? [])].find((d) => d.account === account)?.handle}
                           </p>
                           <p>
                             {result
@@ -453,17 +490,11 @@ function Session({ storageKey, cards, close, initial, home, plan, setPlan, busy,
                       {!!failed?.length && (
                         <Button
                           variant="outline"
-                          onClick={() =>
-                            edit(
-                              withDraft(
-                                { ...entry, sent: undefined },
-                                {
-                                  ...draft,
-                                  destinations: draft.destinations.filter((d) => failed.some((f) => f.account === d.account)),
-                                },
-                              ),
-                            )
-                          }
+                          onClick={() => {
+                            // Keep the latest failed results when their ids leave the progress request.
+                            setHistoryPosts(posts);
+                            edit(retryFailed(entry, new Set(failed.map((p) => p.account))));
+                          }}
                         >
                           Review failed posts
                         </Button>
@@ -480,19 +511,22 @@ function Session({ storageKey, cards, close, initial, home, plan, setPlan, busy,
                         Social calendar
                       </a>
                     </>
-                  ) : (
+                  )}
+                  {!entry.sent && (
                     <ReviewDetails
                       row={row}
-                      accounts={accounts}
+                      accounts={accounts.filter((a) => !entry.tracking?.some((p) => p.account === a.key))}
                       remaining={remaining}
                       noteRef={note}
                       onChange={(d) => edit(withDraft(entry, d))}
                       onSpread={(days) => {
-                        setHistory((h) => [...h, review]);
-                        update({
-                          ...review,
-                          entries: spread(entries, entry, days),
+                        const copied = spread(entries, entry, days);
+                        const changes: Undo["changes"] = new Map();
+                        entries.forEach((e, i) => {
+                          if (e !== copied[i]) changes.set(e.id, { drafts: e.drafts });
                         });
+                        setHistory((h) => [...h, { current, changes }]);
+                        update({ ...review, entries: copied });
                         setLast("Updated " + remaining + " unchecked videos");
                         focus();
                       }}
@@ -524,7 +558,12 @@ function Session({ storageKey, cards, close, initial, home, plan, setPlan, busy,
                     <Flag />
                     Flag <kbd className="opacity-60 max-sm:hidden">F</kbd>
                   </Button>
-                  <Button size="sm" disabled={!!row.problems.length} title={row.problems[0] ?? "Add to the plan"} onClick={() => decide("ready")}>
+                  <Button
+                    size="sm"
+                    disabled={!!row.problems.length}
+                    title={row.problems[0] ?? "Add to the plan"}
+                    onClick={() => decide("ready")}
+                  >
                     <Check />
                     Ready <kbd className="opacity-80 max-sm:hidden">R</kbd>
                   </Button>

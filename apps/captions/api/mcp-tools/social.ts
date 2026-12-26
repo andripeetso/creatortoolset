@@ -21,9 +21,11 @@ const plan = {
 };
 
 function futureTime(value: unknown) {
-  if (typeof value === "string" && /T.+(?:Z|[+-]\d\d:\d\d)$/i.test(value)) {
+  // Date.parse rolls impossible dates into the following month. Check the calendar day before applying the offset.
+  if (typeof value === "string" && /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)$/i.test(value)) {
+    const day = value.slice(0, 10);
     const at = Date.parse(value);
-    if (at > Date.now()) return at;
+    if (at > Date.now() && new Date(day).toISOString().slice(0, 10) === day) return at;
   }
   throw new ToolError("Give a future date and time with a time zone offset.");
 }
@@ -164,7 +166,7 @@ export const socialTools: ToolModule = {
             " → " +
             destinationName(account) +
             " · " +
-            p.at +
+            new Date(at).toISOString() +
             (p.trial ? " · Trial (" + p.trial + ")" : " · Public Reel") +
             (p.lateMinutes ? " · Skip after " + p.lateMinutes + " min" : " · Send even if late") +
             "\n" +
