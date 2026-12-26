@@ -6,6 +6,7 @@ import { cachedStatus, createCloudflare, STATUS_TTL, type Cloudflare } from '../
 import { openDb } from '../src/db.ts';
 import { loadSigningKey, publicKeyB64 } from '../src/keys.ts';
 import { freeLimit, loadLimitModule } from '../src/limits.ts';
+import { renewTunnel } from '../src/link.ts';
 import { reap } from '../src/reaper.ts';
 import { startServer, type Deps } from '../src/server.ts';
 import { checkAccountToken, mintAccountToken } from '../src/tickets.ts';
@@ -367,6 +368,57 @@ test('first link recovers a lost answer at the limit, only with the original com
   assert.equal((await api('POST', '/v1/computers/link', { token: acct(), body: signedLink(computer(), await nonce()) })).status, 403);
   const other = acct('other');
   assert.equal((await api('POST', '/v1/computers/link', { token: other, body: signedLink(c, await challenge(other)) })).status, 409);
+});
+
+test('a sweep keeps an expired reservation while the computer resumes it', async () => {
+  const { c, id } = await linkOne();
+  fake.records.clear();
+  fake.tunnels.clear();
+  deps.db.prepare("UPDATE computers SET tunnel_id = '', dns_id = '', created_at = ? WHERE id = ?").run(clock - 3600, id);
+  const create = deps.cf.createTunnel;
+  deps.cf.createTunnel = async name => {
+    await reap(deps, { afterSeconds: 1800, dryRun: false });
+    return create(name);
+  };
+  const answer = await api('POST', '/v1/computers/link', { token: acct(), body: signedLink(c, await challenge()) });
+  assert.equal(answer.status, 200);
+  assert.equal((await renew(c, id)).status, 200);
+  assert.equal(fake.tunnels.size, 1);
+  assert.equal(fake.records.size, 1);
+});
+
+test('a lost reservation cannot return a token or orphan its newly allocated tunnel', async () => {
+  const create = deps.cf.createTunnel;
+  deps.cf.createTunnel = async name => {
+    deps.db.exec("DELETE FROM computers WHERE tunnel_id = ''");
+    return create(name);
+  };
+  const answer = await api('POST', '/v1/computers/link', { token: acct(), body: signedLink(computer(), await challenge()) });
+  assert.equal(answer.status, 409);
+  assert.equal(fake.tunnels.size, 0);
+  assert.equal(fake.records.size, 0);
+});
+
+test('overlapping port changes reach the provider in order', async () => {
+  const { c, id } = await linkOne();
+  const d = { ...deps, self: deps.publicUrl };
+  const first = 'http://127.0.0.1:41111', last = 'http://127.0.0.1:42222';
+  const configure = deps.cf.configureIngress;
+  let release!: () => void;
+  const paused = new Promise<void>(resolve => { release = resolve; });
+  const ports: string[] = [];
+  deps.cf.configureIngress = async (tunnel, host, origin) => {
+    ports.push(origin);
+    if (origin === first) await paused;
+    return configure(tunnel, host, origin);
+  };
+  const a = renewTunnel(d, id, tunnelProof(c, id, { origin: first }));
+  const b = renewTunnel(d, id, tunnelProof(c, id, { origin: last }));
+  release();
+  assert.deepEqual(ports, [first]);
+  await Promise.all([a, b]);
+  assert.deepEqual(ports, [first, last]);
+  assert.ok(JSON.stringify([...fake.tunnels.values()][0]).includes(last));
 });
 
 test('unfinished link can resume after the tunnel was saved but before DNS', async () => {

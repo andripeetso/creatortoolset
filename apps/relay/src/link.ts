@@ -22,6 +22,8 @@ export interface LinkDeps {
 }
 
 const linking = new Set<string>();
+export const linkInProgress = (id: string) => linking.has(id);
+const renewals = new Map<string, Promise<void>>();
 const ORIGIN = /^http:\/\/127\.0\.0\.1:(\d{1,5})$/; // a computer's local server, and only that
 const hostOf = (id: string, domain: string) => `${id}.${domain}`;
 
@@ -128,6 +130,8 @@ export async function linkComputer(d: LinkDeps, accountId: string, body: Record<
     d.db.prepare(`INSERT INTO computers (id, account_id, name, origin, hostname, tunnel_id, dns_id, idle_since, created_at, public_key)
                   VALUES (?, ?, ?, ?, ?, '', '', NULL, ?, ?)`)
       .run(id, accountId, name, origin, hostname, now, publicKeyB64(key));
+  } else if (!saved.tunnel_id) {
+    d.db.prepare("UPDATE computers SET created_at = ? WHERE id = ? AND tunnel_id = ''").run(now, id);
   }
   linking.add(id);
   const row = { id, tunnel_id: saved?.tunnel_id ?? '', dns_id: saved?.dns_id ?? '' };
@@ -137,12 +141,19 @@ export async function linkComputer(d: LinkDeps, accountId: string, body: Record<
     if (pending) await finishCleanup(d, pending);
     if (!row.tunnel_id) {
       row.tunnel_id = await d.cf.createTunnel(`ct-${id}`);
-      d.db.prepare('UPDATE computers SET tunnel_id = ? WHERE id = ?').run(row.tunnel_id, id);
+      const claimed = d.db.prepare("UPDATE computers SET tunnel_id = ? WHERE id = ? AND account_id = ? AND tunnel_id = ''")
+        .run(row.tunnel_id, id, accountId);
+      if (!claimed.changes) throw new HttpError(409, 'tunnel_changed');
     }
     await d.cf.configureIngress(row.tunnel_id, hostname, origin);
     if (!row.dns_id) row.dns_id = await d.cf.createDns(hostname, row.tunnel_id);
-    d.db.prepare('UPDATE computers SET dns_id = ?, origin = ? WHERE id = ?').run(row.dns_id, origin, id);
+    const updated = d.db.prepare('UPDATE computers SET dns_id = ?, origin = ? WHERE id = ? AND tunnel_id = ?')
+      .run(row.dns_id, origin, id, row.tunnel_id);
+    if (!updated.changes) throw new HttpError(409, 'tunnel_changed');
     const tunnelToken = await d.cf.tunnelToken(row.tunnel_id);
+    if (!d.db.prepare('SELECT 1 FROM computers WHERE id = ? AND tunnel_id = ? AND dns_id = ?').get(id, row.tunnel_id, row.dns_id)) {
+      throw new HttpError(409, 'tunnel_changed');
+    }
     const brokerKey = publicKeyB64(d.signing.publicKey);
     return {
       // what the computer hands its own /api/connect/relay-config (the Mac app passes it on)
@@ -161,6 +172,12 @@ export async function linkComputer(d: LinkDeps, accountId: string, body: Record<
     };
   } catch (e) {
     // A retry of an existing registration must never tear down the original tunnel on a transient failure.
+    if (e instanceof HttpError) {
+      const orphan = { id, tunnel_id: saved?.tunnel_id ? '' : row.tunnel_id, dns_id: saved?.dns_id ? '' : row.dns_id };
+      queueCleanup(d.db, orphan);
+      await finishCleanup(d, orphan).catch(() => console.warn('link: cleanup pending'));
+      throw e;
+    }
     if (!saved) await removeComputer(d, row);
     console.error('link failed', id, (e as Error).message);
     throw new HttpError(502, 'cloudflare');
@@ -202,6 +219,22 @@ export async function renewTunnel(d: LinkDeps, computerId: string, body: Record<
     const fresh = d.db.prepare('INSERT OR IGNORE INTO activity_jti (computer_id, jti, expires_at) VALUES (?, ?, ?)').run(computerId, `tunnel:${p.jti}`, p.at + PROOF_WINDOW + 1);
     if (fresh.changes !== 1) throw new HttpError(409, 'proof_replayed');
   }
+  // The provider applies writes in completion order. Read the row and update routing in request order instead.
+  const previous = renewals.get(computerId);
+  let done!: () => void;
+  const current = new Promise<void>(resolve => { done = resolve; });
+  renewals.set(computerId, current);
+  try {
+    if (previous) await previous;
+    return await applyRenewal(d, computerId, key, p.origin);
+  } finally {
+    done();
+    if (renewals.get(computerId) === current) renewals.delete(computerId);
+  }
+}
+
+async function applyRenewal(d: LinkDeps, computerId: string, key: KeyObject, origin: unknown) {
+  const now = d.now();
   if (linking.has(computerId)) throw new HttpError(503, 'link_in_progress');
   const read = () => d.db.prepare('SELECT origin, hostname, dns_id, released_at, tunnel_id, token_pending FROM computers WHERE id = ?').get(computerId) as
     | { origin: string; hostname: string; dns_id: string; released_at: number | null; tunnel_id: string; token_pending: number }
@@ -235,10 +268,10 @@ export async function renewTunnel(d: LinkDeps, computerId: string, body: Record<
     if (!row) throw new HttpError(404, 'unknown_computer');
   }
   // Only use an origin included in the computer's signed request. Older apps omit it.
-  if (typeof p.origin === 'string' && p.origin !== row.origin) {
+  if (typeof origin === 'string' && origin !== row.origin) {
     d.db.prepare('UPDATE computers SET origin = ?, token_pending = 1 WHERE id = ? AND tunnel_id = ?')
-      .run(p.origin, computerId, row.tunnel_id);
-    row.origin = p.origin;
+      .run(origin, computerId, row.tunnel_id);
+    row.origin = origin;
     row.token_pending = 1;
   }
   if (!row.token_pending || !row.tunnel_id) return { unchanged: true };
@@ -277,6 +310,12 @@ export async function releaseTunnel(
 
 type Cleanup = { id: string; tunnel_id: string; dns_id: string };
 
+function queueCleanup(db: DatabaseSync, row: Cleanup) {
+  if (row.tunnel_id || row.dns_id) {
+    db.prepare('INSERT INTO tunnel_cleanup (id, tunnel_id, dns_id) VALUES (?, ?, ?)').run(row.id, row.tunnel_id, row.dns_id);
+  }
+}
+
 export async function finishCleanup(d: { db: DatabaseSync; cf: Cloudflare }, row: Cleanup) {
   if (row.dns_id) await d.cf.deleteDns(row.dns_id);
   if (row.tunnel_id) await d.cf.deleteTunnel(row.tunnel_id);
@@ -287,9 +326,7 @@ export async function finishCleanup(d: { db: DatabaseSync; cf: Cloudflare }, row
 async function removeComputer(d: { db: DatabaseSync; cf: Cloudflare }, row: Cleanup) {
   d.db.exec('BEGIN IMMEDIATE');
   try {
-    if (row.tunnel_id || row.dns_id) {
-      d.db.prepare('INSERT INTO tunnel_cleanup (id, tunnel_id, dns_id) VALUES (?, ?, ?)').run(row.id, row.tunnel_id, row.dns_id);
-    }
+    queueCleanup(d.db, row);
     dropGrantsOf(d.db, row.id);
     d.db.prepare('DELETE FROM computers WHERE id = ?').run(row.id);
     d.db.exec('COMMIT');

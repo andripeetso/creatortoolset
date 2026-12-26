@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Cloudflare } from './cloudflare.ts';
 import { dropGrantsOf } from './gateway.ts';
-import { finishCleanup, releaseTunnel } from './link.ts';
+import { finishCleanup, linkInProgress, releaseTunnel } from './link.ts';
 
 export const REAP_BATCH_SIZE = 200;
 
@@ -67,7 +67,7 @@ export async function reap(
     // A row with no tunnel yet is a link in progress (link.ts reserves it first). Past the window, the link was cut
     // short (a crash before the tunnel was saved), so the row goes; it would otherwise count against the limit forever.
     if (!row.tunnel_id) {
-      if (now - row.created_at < opts.afterSeconds) {
+      if (linkInProgress(row.id) || now - row.created_at < opts.afterSeconds) {
         out.push({ id: row.id, action: 'kept' });
         continue;
       }
@@ -78,7 +78,7 @@ export async function reap(
       }
       try {
         // Re-check atomically so a link that finished concurrently is never deleted.
-        const gone = d.db.prepare("DELETE FROM computers WHERE id = ? AND tunnel_id = '' AND dns_id = ''").run(row.id);
+        const gone = d.db.prepare("DELETE FROM computers WHERE id = ? AND tunnel_id = '' AND dns_id = '' AND created_at <= ? AND released_at IS NULL").run(row.id, now - opts.afterSeconds);
         if (gone.changes === 1) {
           dropGrantsOf(d.db, row.id);
           out.push({ id: row.id, action: 'removed' });
