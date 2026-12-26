@@ -581,6 +581,16 @@ describe("still image detection & lookAt integration", () => {
 });
 
 describe("timelineSignature + composited / staged_framed lookAt", () => {
+  it("invalidates the mixed preview when the voice stops following a sped-up shot", () => {
+    const tl = timeline();
+    tl.plan = { kind: "hard edit" };
+    Object.assign(tl.tracks.V1.items[0]!, { speed: 2, link: "take" });
+    tl.tracks.A1.items.push(item("clip", 0, 100, 500, { link: "take" }));
+    const linked = timelineSignature(tl);
+    delete tl.tracks.A1.items[0]!.link;
+    expect(timelineSignature(tl)).not.toBe(linked);
+  });
+
   it("timelineSignature is deterministic (key-order invariant) and sensitive to framing, timing, source, grade, opacity, mute, and canvas", () => {
     const base = timeline();
     const sigBase = timelineSignature(base);

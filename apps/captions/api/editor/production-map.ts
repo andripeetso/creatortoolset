@@ -278,6 +278,7 @@ export function productionHistory(versions: Production[], query: Record<string, 
     versions: versions.map(summary),
     notes: notes.map(note => ({
       original: note, replies: comments.filter(c => c.parentId === note.id),
+      original_responses: versions.find(p => p.version.n === note.version)?.map?.responses?.filter(r => r.comment_id === note.id) ?? [],
       destinations: targets.filter(p => p.version.n !== note.version).map(p => ({
         version: p.version.n, responses: p.map?.responses?.filter(r => r.comment_id === note.id) ?? [],
         layers: revisionNotes([note], tracks.get(note.version) ?? [], tracks.get(p.version.n)!)[0].layers,

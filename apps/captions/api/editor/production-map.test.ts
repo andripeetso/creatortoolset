@@ -10,6 +10,15 @@ function cut(n: number, data: object): Production {
 }
 
 describe("optional Review production records", () => {
+  it("keeps responses filed on the original cut separate from changes in later cuts", () => {
+    const a = cut(1, { responses: [{ comment_id: "two", text: "Keep the opening." }] });
+    const b = cut(2, { responses: [{ comment_id: "two", text: "Moved the title." }] });
+    const trace = productionHistory([a, b], { trace: "true", versions: "2" }, comments);
+    expect(trace.notes?.[0].original_responses).toEqual([]);
+    expect(trace.notes?.[1].original_responses).toEqual(a.map!.responses);
+    expect(trace.notes?.[1].destinations).toEqual([{ version: 2, responses: b.map!.responses, layers: [] }]);
+  });
+
   it("keeps CSV narration, full source fields, timecodes and independent cue sheets", () => {
     const { map } = cut(1, {
       groups: '\uFEFFShot group,In (25 fps),Out (25 fps),Source,Voice\r\n1,00:00:01:05,00:00:03:12,b1,"It\'s ""time"",\nalready."\r\n',

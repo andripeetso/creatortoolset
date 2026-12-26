@@ -1518,7 +1518,7 @@ export interface TimelineSignatureOptions {
 
 /**
  * Deterministic SHA-256 hex digest of a timeline's render-relevant state: canvas (`width`, `height`, `fps`),
- * source identities/revisions, track mute/hidden flags, each item's timing, source, framing
+ * source identities/revisions, track mute/hidden flags, each item's timing, source, sound link, framing
  * (`zoom`, `pan`, `tilt`, `crop`, `fit`, `frame`, `focus`, `path`, `rot`, `flip`, `keys`), grade, opacity, mute,
  * plus optional edit colour grade (`grade` / `bundleGrade`) and voice mix stem signature (`mix`).
  */
@@ -1534,6 +1534,7 @@ export function timelineSignature(tl: Timeline, opts?: TimelineSignatureOptions)
           in: it.in,
           len: it.len,
           rec: it.rec,
+          link: it.link ?? null,
           enabled: it.enabled !== false,
           freeze: Boolean(it.freeze),
           speed: typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 ? it.speed : 1,
@@ -1595,7 +1596,7 @@ export function timelineSignature(tl: Timeline, opts?: TimelineSignatureOptions)
   const normBundleGrade = opts?.bundleGrade && opts.bundleGrade !== "none" ? opts.bundleGrade : null;
   const normMix = opts?.mix && (opts.mix.voice || opts.mix.key) ? { voice: opts.mix.voice ?? null, key: opts.mix.key ?? null } : null;
   const payload = {
-    v: 1,
+    v: 2,
     width: tl.width,
     height: tl.height,
     fps: tl.fps,
