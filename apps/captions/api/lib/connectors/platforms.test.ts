@@ -39,6 +39,20 @@ afterEach(() => {
 });
 
 describe("Meta publishing permissions", () => {
+  it("checks the tasks on each Page even when the login granted every scope", async () => {
+    vi.stubGlobal("fetch", async (url: string) => {
+      if (url.includes("/me/permissions")) return Response.json({ data: ["pages_read_engagement", "pages_manage_posts", "instagram_basic", "instagram_content_publish"].map((permission) => ({ permission, status: "granted" })) });
+      if (!url.includes("/me/accounts")) return Response.json({ data: [] });
+      expect(new URL(url).searchParams.get("fields")?.split(",")).toContain("tasks");
+      return Response.json({ data: ["ANALYZE", "MANAGE", "CREATE_CONTENT"].map((task) => ({
+        id: task, access_token: "page", tasks: [task], instagram_business_account: { id: "ig-" + task },
+      })) });
+    });
+    const result = await accountsFromGrant("meta", { access_token: "user-grant" });
+    expect(result.map((a) => a.publishingPermission)).toEqual(["missing", "missing", "missing", "granted", "granted", "granted"]);
+    expect(result[1]?.instagramPublishing).toBeUndefined();
+  });
+
   it("keeps sign-in working when the permission list fails, and distinguishes a missing grant from an unknown one", async () => {
     let available = false;
     vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {

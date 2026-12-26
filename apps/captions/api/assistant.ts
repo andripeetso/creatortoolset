@@ -1184,7 +1184,11 @@ export function askConfirm(username: string, turn: string, question: string, cal
   if (list.some((x) => x.status === "waiting" && JSON.stringify(calls[x.id]) === same)) return true;
   if (list.filter((c) => c.status === "waiting").length >= MAX_CONFIRMS) return false;
   const id = randomUUID();
-  list.push({ id, question: question.replace(/\s+/g, " ").trim().slice(0, 300), at: Date.now(), status: "waiting", ...labels });
+  // Keep every destination and the complete caption on a publishing approval.
+  const shown = call.tool === "finals_publish"
+    ? { question, doneLabel: "Publishing requested. Check Finals for the result." }
+    : { question: question.replace(/\s+/g, " ").trim().slice(0, 300) };
+  list.push({ id, ...shown, at: Date.now(), status: "waiting", ...labels });
   calls[id] = call;
   save(username);
   tell(username, turn);

@@ -18,6 +18,12 @@ const rec = (v: unknown): Rec => (v && typeof v === "object" ? (v as Rec) : {});
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 const pause = () => new Promise((r) => setTimeout(r, PACE.pollMs));
 
+/** The public request was sent, but the platform hasn't confirmed whether it succeeded. */
+export class UnconfirmedPost extends Error {}
+/** Meta explicitly refused the request. A network error or unreadable reply is different. */
+class Rejected extends Error {}
+type Published = { url?: string; warning?: string };
+
 export interface ReelJob {
   account: Pick<StoredAccount, "platform" | "platformId" | "handle" | "token">;
   caption: string;
@@ -33,13 +39,14 @@ export interface ReelJob {
 async function meta(job: ReelJob, url: string, init?: RequestInit, timeout = 60_000): Promise<Rec> {
   const res = await fetch(url, { ...init, headers: { Authorization: `OAuth ${job.account.token}`, ...init?.headers }, signal: AbortSignal.timeout(timeout) });
   const body = rec(await res.json().catch(() => null));
-  if (res.ok && !body.error && !body.debug_info) return body;
+  if (res.ok && !body.error && !body.debug_info && body.success !== false) return body;
   const e = rec(body.error);
   const code = Number(e.code);
-  const said = str(e.error_user_msg) || str(e.message) || str(rec(body.debug_info).message) || `HTTP ${res.status}`;
-  if (code === 190) throw new Error(`The sign-in for @${job.account.handle} expired. Sign in again in Settings → Social accounts.`);
-  if (code === 10 || (code >= 200 && code < 300)) throw new Error(`The sign-in for @${job.account.handle} doesn't allow publishing. Sign in again in Settings → Social accounts and allow it. Meta said: ${said}`);
-  throw new Error(said);
+  const said = str(e.error_user_msg) || str(e.message) || str(rec(body.debug_info).message) || (res.ok ? "Meta rejected the request" : `HTTP ${res.status}`);
+  if (code === 190) throw new Rejected(`The sign-in for @${job.account.handle} expired. Sign in again in Settings → Social accounts.`);
+  if (code === 10 || (code >= 200 && code < 300)) throw new Rejected(`The sign-in for @${job.account.handle} doesn't allow publishing. Sign in again in Settings → Social accounts and allow it. Meta said: ${said}`);
+  if (res.status >= 500 || res.status === 408 || e.is_transient) throw new Error(said);
+  throw new Rejected(said);
 }
 const post = (job: ReelJob, path: string, body: Rec) =>
   meta(job, `${META}/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -51,7 +58,7 @@ async function upload(job: ReelJob, to: string): Promise<void> {
   await meta(job, to, { method: "POST", headers: { offset: "0", file_size: String(body.size), "Content-Type": "application/octet-stream" }, body }, 30 * 60_000);
 }
 
-async function instagram(job: ReelJob): Promise<string | undefined> {
+async function instagram(job: ReelJob): Promise<Published> {
   // Meta's upload guide doesn't list trial_params: a trial sent that way could go out to every follower
   if (job.trial && !job.url) throw new Error("Trial reels need a server with a public https address: Instagram fetches the video from it.");
   const made = await post(job, `${job.account.platformId}/media`, {
@@ -66,41 +73,66 @@ async function instagram(job: ReelJob): Promise<string | undefined> {
   const status = () => meta(job, `${META}/${id}?fields=status_code,status`);
   for (let n = 0; ; n++) {
     const s = await status();
+    if (s.status_code === "PUBLISHED") return {};
     if (s.status_code === "FINISHED") break;
     if (s.status_code === "ERROR" || s.status_code === "EXPIRED") throw new Error(`Instagram couldn't process the video. ${str(s.status)}`.trim());
     if (n >= PACE.tries) throw new Error("Instagram took too long to process the video. Nothing was posted.");
     await pause();
   }
   job.posting();
-  let media = "";
+  let result: Rec = {};
   try {
-    media = str((await post(job, `${job.account.platformId}/media_publish`, { creation_id: id })).id);
+    result = await post(job, `${job.account.platformId}/media_publish`, { creation_id: id });
   } catch (e) {
-    // a lost answer is not a failed post: the container says whether it went out
-    if ((await status().catch(() => ({}) as Rec)).status_code !== "PUBLISHED") throw e;
+    if (e instanceof Rejected) throw e;
   }
-  if (!media) return undefined;
-  return str((await meta(job, `${META}/${media}?fields=permalink`).catch(() => ({}) as Rec)).permalink) || undefined;
+  const media = str(result.id);
+  if (!media) {
+    // Check the same container, never repeat the publish request. FINISHED only means ready.
+    for (let n = 0; n < 3; n++) {
+      if (n) await pause();
+      const s = await status().catch(() => null);
+      if (s?.status_code === "PUBLISHED") return {};
+      if (s?.status_code === "ERROR" || s?.status_code === "EXPIRED") throw new Error("Instagram couldn't publish the Reel.");
+    }
+    throw new UnconfirmedPost("Instagram didn't confirm the post. Check the account before publishing it again.");
+  }
+  const link = await meta(job, `${META}/${media}?fields=permalink`).catch(() => null);
+  const warning = result.config_issue === "CAPTION_NOT_ATTACHED" ? "Instagram published the Reel without its caption. Edit the post on Instagram to add it." : undefined;
+  return { url: str(link?.permalink) || undefined, warning };
 }
 
-async function facebook(job: ReelJob): Promise<string> {
+async function facebook(job: ReelJob): Promise<Published> {
   const reels = `${job.account.platformId}/video_reels`;
   const start = await post(job, reels, { upload_phase: "start" });
   const id = str(start.video_id);
   if (!id) throw new Error("Facebook didn't accept the video");
   await upload(job, str(start.upload_url));
   job.posting();
-  await post(job, reels, { upload_phase: "finish", video_id: id, video_state: "PUBLISHED", description: job.caption });
+  try {
+    await post(job, reels, { upload_phase: "finish", video_id: id, video_state: "PUBLISHED", description: job.caption });
+  } catch (e) {
+    // An interrupted response can still mean success. Check the video id returned at the start.
+    if (e instanceof Rejected) throw e;
+  }
   for (let n = 0; n < PACE.tries; n++) {
-    const s = rec((await meta(job, `${META}/${id}?fields=status`).catch(() => ({}) as Rec)).status);
+    const reply = await meta(job, `${META}/${id}?fields=status`).catch((e) => {
+      if (e instanceof Rejected) throw new UnconfirmedPost(`Facebook couldn't confirm the post. Check the Page before publishing it again. ${e.message}`);
+      return null;
+    });
+    const s = rec(reply?.status);
     const phases = [s.uploading_phase, s.processing_phase, s.publishing_phase].map(rec);
+    const phase = phases[2]!;
     const bad = phases.find((p) => p.status === "error" || p.error);
-    if (bad || s.video_status === "error" || s.video_status === "upload_failed") throw new Error(str(rec(bad?.error).message) || "Facebook couldn't process the video");
-    if (/^completed?$/.test(str(phases[2]!.status))) return `https://www.facebook.com/reel/${id}`;
+    if (bad || phase.publish_status === "error" || ["error", "expired", "upload_failed"].includes(str(s.video_status)))
+      throw new Error(str(rec(bad?.error).message) || "Facebook couldn't process the video");
+    if (phase.publish_status === "published" || (!phase.publish_status && /^completed?$/.test(str(phase.status))))
+      return { url: `https://www.facebook.com/reel/${id}` };
+    if (phase.publish_status === "draft" || phase.publish_status === "scheduled")
+      throw new UnconfirmedPost("Facebook reported a draft or scheduled Reel. Check the Page before publishing it again.");
     await pause();
   }
-  throw new Error("Facebook is still processing the video. Check the Page before publishing it again.");
+  throw new UnconfirmedPost("Facebook didn't confirm the post. Check the Page before publishing it again.");
 }
 
-/** Publishes it and answers with the post's link, when the platform gives one. */
-export const publishReel = (job: ReelJob): Promise<string | undefined> => (job.account.platform === "facebook" ? facebook(job) : instagram(job));
+export const publishReel = (job: ReelJob): Promise<Published> => (job.account.platform === "facebook" ? facebook(job) : instagram(job));

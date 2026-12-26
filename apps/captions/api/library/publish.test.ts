@@ -102,7 +102,11 @@ describe("publishing a Finals video", () => {
     process.env.PUBLIC_ORIGIN = "https://studio.example.com";
     const f = await final();
     let fetched = "";
-    const real = async (url: string) => (await app.request(new URL(url).pathname)).text();
+    const real = async (url: string) => {
+      const response = await app.request(new URL(url).pathname);
+      expect(response.headers.get("cache-control")).toContain("no-store");
+      return response.text();
+    };
     let address = "";
     const seen = meta((url, body) => {
       if (url.endsWith("/ig1/media")) {
@@ -144,6 +148,83 @@ describe("publishing a Finals video", () => {
     });
     await f.send({ accounts: ["instagram:ig1"] });
     expect(await settled(f.at)).toMatchObject([{ state: "done" }]);
+    meta();
+    await f.send({ accounts: ["instagram:ig1"] });
+    await settled(f.at);
+    // A later Reel with a link must not take the place of the first Reel without one.
+    expect(((await (await call(f.at)).json()) as Piece).items[0]!.postings).toHaveLength(2);
+  });
+
+  it("doesn't count a ready container as published or send twice when the final reply has no id", async () => {
+    const f = await final();
+    const seen = meta((url) => url.endsWith("/media_publish") ? {} : undefined);
+    await f.send({ accounts: ["instagram:ig1"] });
+    expect(await settled(f.at)).toMatchObject([{ state: "unconfirmed", error: expect.stringContaining("Check the account") }]);
+    expect(seen.filter((s) => s.url.endsWith("/media_publish"))).toHaveLength(1);
+    expect(((await (await call(f.at)).json()) as Piece).items[0]!.postings).toHaveLength(0);
+  });
+
+  it("keeps a confirmed post and tells the creator if Instagram left off its caption", async () => {
+    const f = await final();
+    meta((url) => url.endsWith("/media_publish") ? { id: "post1", config_issue: "CAPTION_NOT_ATTACHED" } : undefined);
+    await f.send({ accounts: ["instagram:ig1"], caption: "Roll slowly" });
+    expect(await settled(f.at)).toMatchObject([{ state: "done", warning: expect.stringContaining("without its caption") }]);
+    expect(((await (await call(f.at)).json()) as Piece).items[0]!.postings).toHaveLength(1);
+  });
+
+  it("checks the original Facebook video after a timeout and never treats a draft as public", async () => {
+    const f = await final();
+    const seen = meta((_, body) => body.upload_phase === "finish" ? new Error("timeout") : undefined);
+    await f.send({ accounts: ["facebook:pg1"] });
+    expect(await settled(f.at)).toMatchObject([{ state: "done" }]);
+    expect(seen.filter((s) => s.body.upload_phase === "finish")).toHaveLength(1);
+    const other = await final();
+    meta((url) => url.includes("/vid1?") ? { status: { publishing_phase: { status: "completed", publish_status: "draft" } } } : undefined);
+    await other.send({ accounts: ["facebook:pg1"] });
+    expect(await settled(other.at)).toMatchObject([{ state: "unconfirmed" }]);
+    expect(((await (await call(other.at)).json()) as Piece).items[0]!.postings).toHaveLength(0);
+  });
+
+  it("stops on an explicit upload failure and removes access details from errors", async () => {
+    const f = await final();
+    const seen = meta((url) => url.includes("rupload") ? { success: false } : undefined);
+    await f.send({ accounts: ["facebook:pg1"] });
+    expect(await settled(f.at)).toMatchObject([{ state: "failed" }]);
+    expect(seen.some((s) => s.body.upload_phase === "finish")).toBe(false);
+    process.env.PUBLIC_ORIGIN = "https://studio.example.com";
+    meta((url, body) => url.endsWith("/media") ? { error: { message: "bad " + body.video_url + " page-token user-grant" } } : undefined);
+    await f.send({ accounts: ["instagram:ig1"] });
+    const error = (await settled(f.at))[0]!.error;
+    expect(error).toContain("bad");
+    expect(error).not.toMatch(/\/publish|page-token|user-grant/);
+  });
+
+  it("rejects stale previews and stops if the piece is trashed during processing", async () => {
+    const f = await final();
+    const seen = meta((url) => {
+      if (url.includes("/box1?")) libraryDb().prepare("UPDATE pieces SET trashed_at=1 WHERE id=?").run(f.piece.id);
+    });
+    const accounts = ["instagram:ig1"];
+    expect((await f.send({ accounts, versionId: "old-file" })).status).toBe(409);
+    expect(seen).toHaveLength(0);
+    await f.send({ accounts, versionId: f.piece.items[0]!.versionId });
+    expect(await settled(f.at)).toMatchObject([{ state: "failed", error: expect.stringContaining("changed") }]);
+    expect(seen.some((s) => s.url.endsWith("/media_publish"))).toBe(false);
+    expect((await f.send({ accounts })).status).toBe(409);
+  });
+
+  it("checks that the Page is still connected immediately before publishing", async () => {
+    const f = await final();
+    const seen = meta((url) => {
+      if (url.includes("rupload")) patchAccount("ana", "facebook:pg1", { loginStatus: "needs_reconnect" });
+    });
+    try {
+      await f.send({ accounts: ["facebook:pg1"] });
+      expect(await settled(f.at)).toMatchObject([{ state: "failed", error: expect.stringContaining("changed") }]);
+      expect(seen.some((s) => s.body.upload_phase === "finish")).toBe(false);
+    } finally {
+      patchAccount("ana", "facebook:pg1", { loginStatus: undefined });
+    }
   });
 
   it("refuses a second press while one runs, other people's pieces, and trials on Facebook", async () => {
@@ -161,10 +242,12 @@ describe("publishing a Finals video", () => {
 
   it("ends what a restart cut off without sending it again", async () => {
     const f = await final();
-    libraryDb().prepare("INSERT INTO publications (id, piece_item_id, account, platform, handle, state, posting, created_by, created_at) VALUES ('pub_x', ?, 'instagram:ig1', 'instagram', 'tinyacrobatics', 'running', 1, 'ana', 5)").run(f.piece.items[0]!.id);
+    const add = libraryDb().prepare("INSERT INTO publications (id, piece_item_id, account, platform, handle, state, posting, created_by, created_at) VALUES (?, ?, 'instagram:ig1', 'instagram', 'tinyacrobatics', 'running', ?, 'ana', ?)");
+    add.run("pub_x", f.piece.items[0]!.id, 1, 5);
+    add.run("pub_y", f.piece.items[0]!.id, 0, 4);
     const seen = meta();
     settleStoppedPublishes(6);
-    expect(await settled(f.at)).toMatchObject([{ state: "failed", error: expect.stringContaining("Check the account") }]);
+    expect(await settled(f.at)).toMatchObject([{ state: "unconfirmed", error: expect.stringContaining("Check the account") }, { state: "failed" }]);
     expect(seen).toEqual([]);
   });
 

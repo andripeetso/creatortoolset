@@ -3,10 +3,10 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import type { AuthVars } from "../auth";
 import { PUBLISH_MOVES, TRIALS, type Publication, type PublishAccount, type PublishInput, type PublishPlatform, type PublishState, type PublishView, type Trial } from "../../contracts/publish";
-import { publishReel } from "../lib/connectors/publish";
-import { publishingPermission, readConnectors, type StoredAccount } from "../lib/connectors/store";
+import { publishReel, UnconfirmedPost } from "../lib/connectors/publish";
+import { findAccount, publishingPermission, readConnectors, type StoredAccount } from "../lib/connectors/store";
 import { canMove } from "../lib/transition";
-import { libraryChanged } from "./access";
+import { libraryChanged, libraryRole } from "./access";
 import { itemIn, POST_LIMIT, savePosting, writablePiece } from "./collections";
 import { blobs, libraryDb } from "./db";
 import { libraryWorkspaceId } from "./describe";
@@ -28,7 +28,7 @@ const db = () => libraryDb();
 const files = new Map<string, { key: string; type: string }>();
 publishFileApp.get("/s/:token/publish", (c) => {
   const f = files.get(c.req.param("token"));
-  return f ? serveBlob(c, f.key, f.type) : c.json({ error: "Not found", code: "not_found" }, 404);
+  return f ? serveBlob(c, f.key, f.type, undefined, "private, no-store") : c.json({ error: "Not found", code: "not_found" }, 404);
 });
 
 interface Row {
@@ -46,7 +46,7 @@ interface Row {
 }
 const shown = (r: Row): Publication => ({
   id: r.id, itemId: r.piece_item_id, account: r.account, platform: r.platform, handle: r.handle, state: r.state, at: r.created_at,
-  ...(r.trial ? { trial: r.trial } : {}), ...(r.error ? { error: r.error } : {}), ...(r.url ? { url: r.url } : {}),
+  ...(r.trial ? { trial: r.trial } : {}), ...(r.error ? (r.state === "done" ? { warning: r.error } : { error: r.error }) : {}), ...(r.url ? { url: r.url } : {}),
 });
 
 const publishable = (a: StoredAccount): boolean => (a.platform === "instagram" || a.platform === "facebook") && a.via === "login" && !!a.token && a.loginStatus !== "needs_reconnect";
@@ -56,7 +56,12 @@ async function viewOf(username: string, libraryId: string, pieceId: string): Pro
   const accounts = readConnectors(username).accounts.filter(publishable)
     .map((a): PublishAccount => ({ key: a.key, platform: a.platform as PublishPlatform, handle: a.handle, ...(a.name ? { name: a.name } : {}), here: a.projectId === workspace, publishingPermission: publishingPermission(a) }))
     .sort((a, b) => Number(b.here) - Number(a.here));
-  const rows = db().prepare("SELECT p.* FROM publications p JOIN piece_items i ON i.id = p.piece_item_id WHERE i.piece_id = ? ORDER BY p.created_at DESC, p.rowid DESC LIMIT 50").all(pieceId) as unknown as Row[];
+  // Keep recent history and the latest result on each destination even for pieces with many versions.
+  const rows = db().prepare(`WITH history AS (
+      SELECT p.*, ROW_NUMBER() OVER (ORDER BY p.created_at DESC, p.rowid DESC) AS recency,
+        ROW_NUMBER() OVER (PARTITION BY p.piece_item_id, p.account ORDER BY p.created_at DESC, p.rowid DESC) AS attempt
+      FROM publications p JOIN piece_items i ON i.id = p.piece_item_id WHERE i.piece_id = ?
+    ) SELECT * FROM history WHERE recency <= 50 OR attempt = 1 OR state = 'running' ORDER BY recency`).all(pieceId) as unknown as Row[];
   return { accounts, publications: rows.map(shown) };
 }
 
@@ -82,23 +87,73 @@ async function addressOf(key: string, type: string): Promise<{ url?: string; don
   return { url: `${origin}/api/library/s/${token}/publish`, done: () => void files.delete(token) };
 }
 
-async function run(id: string, o: { libraryId: string; itemId: string; user: string; account: StoredAccount; caption: string; trial?: Trial; key: string; type: string }): Promise<void> {
+type Target = { user: string; libraryId: string; pieceId: string; itemId: string; versionId: string; key: string; type: string; caption: string; trial?: Trial };
+
+/** Recheck the exact file and connection after every wait that precedes a public post. */
+function current(o: Target, account: StoredAccount): boolean {
+  if (!libraryRole(o.user, o.libraryId)) return false;
+  const now = findAccount(o.user, account.key);
+  if (!now || !publishable(now) || now.token !== account.token || now.instagramPublishing?.token !== account.instagramPublishing?.token ||
+    now.connectedAt !== account.connectedAt || now.projectId !== account.projectId || now.handle !== account.handle) return false;
+  const permission = publishingPermission(now);
+  if (permission === "expired" || permission === "missing") return false;
+  return !!db().prepare(`SELECT 1 FROM piece_items i JOIN pieces p ON p.id=i.piece_id
+    JOIN delivery_versions v ON v.id=i.version_id JOIN delivery_items a ON a.id=v.asset_id
+    WHERE i.id=? AND i.version_id=? AND p.id=? AND p.library_id=? AND a.library_id=p.library_id AND v.source_key=?
+      AND p.trashed_at IS NULL AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL`)
+    .get(o.itemId, o.versionId, o.pieceId, o.libraryId, o.key);
+}
+
+const CHANGED = "The video or social account changed. Check the version and account before publishing again.";
+
+/** Serialize the duplicate check and the whole batch across server processes. No network calls inside. */
+function writeBatch<T>(fn: () => T): T {
+  const d = db();
+  d.exec("BEGIN IMMEDIATE");
+  try {
+    const result = fn();
+    d.exec("COMMIT");
+    return result;
+  } catch (e) {
+    d.exec("ROLLBACK");
+    throw e;
+  }
+}
+
+async function run(id: string, o: Target, account: StoredAccount): Promise<void> {
   running++;
   let at: Awaited<ReturnType<typeof addressOf>> | undefined;
   try {
-    at = await addressOf(o.key, o.type);
-    const { url: address } = at;
-    const url = await withPinnedCache(o.key, () =>
+    if (account.platform === "instagram") at = await addressOf(o.key, o.type);
+    if (!current(o, account)) throw new Error(CHANGED);
+    const { url, warning } = await withPinnedCache(o.key, () =>
       publishReel({
-        account: { ...o.account, token: o.account.instagramPublishing?.token ?? o.account.token },
-        caption: o.caption, trial: o.trial, url: address,
+        account: { ...account, token: account.instagramPublishing?.token ?? account.token },
+        caption: o.caption, trial: o.trial, url: at?.url,
         file: () => blobs.localCopy(o.key),
-        posting: () => void db().prepare("UPDATE publications SET posting = 1 WHERE id = ?").run(id),
+        posting: () => {
+          const active = writeBatch(() => current(o, account) && db().prepare(
+            "UPDATE publications SET posting = 1 WHERE id = ? AND state = 'running' AND posting = 0",
+          ).run(id).changes);
+          if (!active) throw new Error(CHANGED);
+        },
       }),
     );
-    if (settle(id, "done", { url })) savePosting(o.itemId, o.account.platform, url ?? null, o.user);
+    try {
+      writeBatch(() => {
+        if (settle(id, "done", { url, error: warning })) savePosting(o.itemId, account.platform, url ?? null, o.user, "published");
+      });
+    } catch {
+      // A local bookkeeping failure cannot undo a confirmed public post.
+      settle(id, "done", { url, error: [warning, "Published, but the posting could not be saved on the version."].filter(Boolean).join(" ") });
+    }
   } catch (e) {
-    settle(id, "failed", { error: (e instanceof Error ? e.message : String(e)).slice(0, 500) });
+    // A Graph error may echo the temporary download address or the credentials used for this request.
+    let error = e instanceof Error ? e.message : String(e);
+    for (const value of [at?.url, account.token, account.instagramPublishing?.token]) {
+      if (value) error = error.replaceAll(value, "[hidden]").replaceAll(encodeURIComponent(value), "[hidden]");
+    }
+    settle(id, e instanceof UnconfirmedPost ? "unconfirmed" : "failed", { error: error.slice(0, 500) });
   } finally {
     at?.done();
     running--;
@@ -109,7 +164,7 @@ async function run(id: string, o: { libraryId: string; itemId: string; user: str
 /** Once at startup: what the process before this one left unfinished. Never sent again by itself, it may be public already. */
 export function settleStoppedPublishes(before: number): void {
   for (const r of db().prepare("SELECT * FROM publications WHERE state = 'running' AND created_at < ?").all(before) as unknown as Row[])
-    settle(r.id, "failed", { error: r.posting ? "The server restarted while this was being posted. Check the account before publishing it again." : "The server restarted before this was posted." });
+    settle(r.id, r.posting ? "unconfirmed" : "failed", { error: r.posting ? "The server restarted while this was being posted. Check the account before publishing it again." : "The server restarted before this was posted." });
 }
 
 // GET /api/library/:id/pieces/:pid/publish → PublishView: the accounts it can go to, and what went out
@@ -128,6 +183,8 @@ publishApp.post("/:id/pieces/:pid/items/:iid/publish", async (c) => {
   if (!piece || !item?.version_id) return c.json({ error: "Not found", code: "not_found" }, 404);
   const bad = (error: string) => c.json({ error, code: "invalid" }, 400);
   const body = (await c.req.json().catch(() => null)) as Partial<PublishInput> | null;
+  if (piece.trashed_at != null || (body?.versionId !== undefined && body.versionId !== item.version_id))
+    return c.json({ error: CHANGED, code: "conflict" }, 409);
   const wanted = Array.isArray(body?.accounts) ? [...new Set(body.accounts)] : [];
   if (!wanted.length) return bad("Choose at least one account");
   const mine = readConnectors(user).accounts.filter(publishable);
@@ -146,22 +203,25 @@ publishApp.post("/:id/pieces/:pid/items/:iid/publish", async (c) => {
   const caption = (body?.caption ?? item.post_description ?? "").trim();
   if (caption.length > POST_LIMIT) return bad(`The post description is over ${POST_LIMIT} characters`);
 
-  const v = db().prepare("SELECT v.source_key, v.mime, a.kind, a.library_id FROM delivery_versions v JOIN delivery_items a ON a.id = v.asset_id WHERE v.id = ? AND a.trashed_at IS NULL")
-    .get(item.version_id) as { source_key: string; mime: string | null; kind: string; library_id: string } | undefined;
+  const v = db().prepare("SELECT v.source_key, v.mime, a.kind, a.library_id FROM delivery_versions v JOIN delivery_items a ON a.id = v.asset_id WHERE v.id = ? AND a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL")
+    .get(item.version_id, libraryId) as { source_key: string; mime: string | null; kind: string; library_id: string } | undefined;
   if (v?.kind !== "video") return bad("Only a video can be published as a Reel");
   const gate = await mayServe({ id: v.library_id, versionId: item.version_id }, "original");
   if (!gate.ok) return c.json(gate.body, gate.status);
   const at = await blobs.locate(v.source_key, 60).catch(() => null);
   if (!at || !(at.kind === "url" ? await blobs.stat(v.source_key).catch(() => null) : (await stat(at.path).catch(() => null))?.isFile())) return c.json({ error: NOT_HERE, code: "conflict" }, 409);
 
-  // no await from here to the inserts: two presses can't both pass
-  const busy = db().prepare("SELECT 1 FROM publications WHERE piece_item_id = ? AND account = ? AND state = 'running'");
-  if (accounts.some((a) => busy.get(item.id, a.key))) return c.json({ error: "This version is being published there already", code: "conflict" }, 409);
-  for (const account of accounts) {
-    const id = `pub_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
-    db().prepare("INSERT INTO publications (id, piece_item_id, account, platform, handle, trial, state, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)")
-      .run(id, item.id, account.key, account.platform, account.handle, body?.trial ?? null, user, Date.now());
-    void run(id, { libraryId, itemId: item.id, user, account, caption, trial: body?.trial, key: v.source_key, type: v.mime ?? "video/mp4" });
-  }
+  const target: Target = { libraryId, pieceId: piece.id, itemId: item.id, versionId: item.version_id, user, caption, trial: body?.trial, key: v.source_key, type: v.mime ?? "video/mp4" };
+  const jobs = accounts.map((account) => ({ account, id: `pub_${randomUUID().replace(/-/g, "").slice(0, 16)}` }));
+  const conflict = writeBatch(() => {
+    if (!accounts.every((a) => current(target, a))) return CHANGED;
+    const busy = db().prepare(`SELECT 1 FROM publications p JOIN piece_items i ON i.id=p.piece_item_id
+      WHERE (i.id=? OR i.version_id=?) AND p.account=? AND p.state='running'`);
+    if (accounts.some((a) => busy.get(item.id, target.versionId, a.key))) return "This version is being published there already";
+    const add = db().prepare("INSERT INTO publications (id, piece_item_id, account, platform, handle, trial, state, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)");
+    for (const { id, account } of jobs) add.run(id, item.id, account.key, account.platform, account.handle, body?.trial ?? null, user, Date.now());
+  });
+  if (conflict) return c.json({ error: conflict, code: "conflict" }, 409);
+  for (const { id, account } of jobs) void run(id, target, account);
   return c.json(await viewOf(user, libraryId, piece.id), 202);
 });

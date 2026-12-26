@@ -136,7 +136,7 @@ export const finalsTools: ToolModule = {
     {
       name: "finals_publish",
       description:
-        "Publish a Finals video as a Reel on the user's connected Instagram accounts or Facebook Pages (piece: its id). Call it with no accounts first: it lists the ones it can go to and what was published before. accounts takes their handles or keys. version is the version's id (default: the winner). caption is the post text (default: the version's post description). trial makes an Instagram trial reel, shown only to non-followers: \"manual\" (the user shares it with followers in the Instagram app) or \"auto\" (Instagram does if it performs well). It is public at once and can't be undone here, so publish only when the user asked for it. It runs in the background: call again with no accounts to see how it went.",
+        "Publish a Finals video as a Reel on the user's connected Instagram accounts or Facebook Pages (piece: its id). Call it with no accounts first: it lists the ones it can go to and what was published before. accounts takes their handles or keys. version is the version's id (default: the winner). caption is the post text (default: the version's post description). trial makes an Instagram trial reel, shown to non-followers first: \"manual\" (the user shares it with followers in the Instagram app) or \"auto\" (Instagram does if it performs well). It is public at once and can't be undone here, so publish only when the user asked for it. Call again with no accounts to check the result. An unconfirmed post may be live. Check the account before retrying.",
       inputSchema: { type: "object", properties: { piece: str, version: str, accounts: { type: "array", items: str }, trial: { type: "string", enum: [...TRIALS] }, caption: str }, required: ["piece"] },
     },
     {
@@ -379,27 +379,40 @@ export const finalsTools: ToolModule = {
         id: piece.id,
         name: piece.label,
         accounts: v.accounts.map((x) => ({ key: x.key, platform: x.platform, handle: x.handle, publishing_permission: x.publishingPermission ?? "unknown", ...(x.here ? {} : { other_workspace: true }) })),
-        published: v.publications.map((p) => ({ version: p.itemId, platform: p.platform, handle: p.handle, state: p.state, ...(p.trial ? { trial: p.trial } : {}), ...(p.url ? { url: p.url } : {}), ...(p.error ? { error: p.error } : {}), at: when(p.at) })),
+        published: v.publications.map((p) => ({ version: p.itemId, platform: p.platform, handle: p.handle, state: p.state, ...(p.trial ? { trial: p.trial } : {}), ...(p.url ? { url: p.url } : {}), ...(p.warning ? { warning: p.warning } : {}), ...(p.error ? { error: p.error } : {}), at: when(p.at) })),
         link: `${ctx.origin}/finals/${piece.id}`,
       });
       const view = await ctx.json<PublishView>(`${at}/publish`);
       const asked = Array.isArray(a.accounts) ? a.accounts.map((x) => String(x).trim().replace(/^@/, "").toLowerCase()).filter(Boolean) : [];
       if (!asked.length) return { ...said(view), ...(view.accounts.length ? {} : { note: "No Instagram or Facebook account is connected: the user adds one in Settings → Social accounts." }) };
+      if (a.trial !== undefined && !TRIALS.some((mode) => mode === a.trial)) throw new ToolError("Choose manual or auto for an Instagram trial reel.");
       const picked = asked.map((x) => {
         const hits = view.accounts.filter((y) => y.key.toLowerCase() === x || (y.handle.toLowerCase() === x && (!a.trial || y.platform === "instagram")));
         if (hits.length !== 1) throw new ToolError(hits.length ? `"${x}" is more than one account: give its key (${hits.map((h) => h.key).join(", ")}).` : `No connected account "${x}": call finals_publish with no accounts to list them.`);
-        return hits[0]!;
+        const hit = hits[0]!;
+        if (a.trial && hit.platform !== "instagram") throw new ToolError("Trial reels are only for Instagram.");
+        return hit;
       });
       const item = given(a, "version") ? piece.items.find((i) => i.id === String(a.version).trim()) : (piece.items.find((i) => i.winner) ?? piece.items[0]);
       if (!item) throw new ToolError("This piece has no such version: finals_pieces with piece lists its versions.");
-      const linked = (await ctx.json<{ pieces: Record<string, Linked> }>("/api/library/workshop")).pieces[piece.id];
-      const caption = given(a, "caption") ? String(a.caption) : item.postDescription?.trim() || linked?.versions?.[item.id]?.text || linked?.description || "";
+      if (!item.versionId || (a.sourceVersion !== undefined && a.sourceVersion !== item.versionId))
+        throw new ToolError("The video changed. Check the version before publishing again.");
+      let caption = given(a, "caption") ? String(a.caption).trim() : (item.postDescription?.trim() ?? "");
+      if (!caption && !given(a, "caption")) {
+        const linked = (await ctx.json<{ pieces: Record<string, Linked> }>("/api/library/workshop")).pieces[piece.id];
+        caption = (linked?.versions?.[item.id]?.text || linked?.description || "").trim();
+      }
+      const accounts = [...new Set(picked.map((p) => p.key))];
+      // The confirmation card replays these arguments. Resolve defaults and handles once, before asking.
+      Object.assign(a, { piece: piece.id, version: item.id, sourceVersion: item.versionId, caption, accounts });
+      const audience = a.trial === "auto" ? " as a trial reel with automatic sharing to followers if it does well"
+        : a.trial === "manual" ? " as a trial reel with manual sharing to followers" : "";
       await ctx.sure(
-        `Publish "${piece.label}"${item.label ? ` (${item.label})` : ""} ${a.trial ? "as a trial reel " : ""}on ${picked.map((p) => `@${p.handle} (${p.platform === "instagram" ? "Instagram" : "Facebook"})`).join(", ")}? ${caption ? `Post description: ${caption}` : "It has no post description."}`,
+        `Publish "${piece.label}" (${item.label || `version ${item.position}`})${audience} on ${picked.map((p) => `@${p.handle} (${p.platform === "instagram" ? "Instagram" : "Facebook"})`).join(", ")}?\n\n${caption || "It has no post description."}`,
         { yes: "Publish", no: "Not now" },
       );
-      const now = await ctx.json<PublishView>(`${at}/items/${enc(item.id)}/publish`, "POST", { accounts: picked.map((p) => p.key), caption, ...(given(a, "trial") ? { trial: a.trial } : {}) });
-      return { ...said(now), note: "Publishing now, usually a few minutes. Call finals_publish with only piece to see when it is done." };
+      const now = await ctx.json<PublishView>(`${at}/items/${enc(item.id)}/publish`, "POST", { accounts, versionId: item.versionId, caption, trial: a.trial });
+      return { note: "Publishing requested. Check the status in Finals or call finals_publish with only piece. If unconfirmed, check the account before retrying.", ...said(now) };
     },
     finals_piece_trash: async (a, ctx) => {
       const libs = await allLibraries(ctx);
