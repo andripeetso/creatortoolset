@@ -167,6 +167,126 @@ final class AssistantTests: XCTestCase {
         XCTAssertEqual(outbox.items.first, first)
     }
 
+    func testDraftMigrationKeepsDifferentDraftsSeparateAndRestoresEachOnce() throws {
+        let a = scratch(), b = scratch(), destination = scratch()
+        defer { for file in [a, b, destination] { try? FileManager.default.removeItem(at: file) } }
+        let first = QueuedMessage(text: "one", images: [.init(name: "one.jpg", jpeg: Data([1]))])
+        let second = QueuedMessage(text: "two")
+        try JSONEncoder().encode(first).write(to: a)
+        try JSONEncoder().encode(second).write(to: b)
+        let draft = AssistantDraft()
+        draft.keep(at: destination, migrating: [a, b])
+        XCTAssertEqual(draft.text, "one")
+        XCTAssertNotNil(draft.notice)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: b.path))
+        draft.keep(at: nil)
+        try JSONEncoder().encode(first).write(to: a) // an earlier copy interrupted before removal
+        draft.keep(at: destination, migrating: [a, b])
+        XCTAssertEqual(draft.text, "one")
+        XCTAssertEqual(draft.pictures.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: a.path))
+        _ = draft.take()
+        draft.keep(at: nil)
+        draft.keep(at: destination, migrating: [a, b])
+        XCTAssertEqual(draft.text, "two")
+    }
+
+    func testFailedQueueWriteDoesNotOfferImportedMessagesForSending() async throws {
+        let fm = FileManager.default
+        let a = scratch(), folder = scratch(), file = folder.appendingPathComponent("queue.json")
+        defer { for url in [a, folder] { try? fm.removeItem(at: url) } }
+        try JSONEncoder().encode([QueuedMessage(text: "one")]).write(to: a)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        let box = AssistantOutbox()
+        box.open(file, migrating: [a])
+        XCTAssertFalse(box.waiting)
+        XCTAssertNotNil(box.recoveryNotice)
+        XCTAssertTrue(fm.fileExists(atPath: a.path))
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        box.open(file, migrating: [a])
+        XCTAssertEqual(box.items.map(\.text), ["one"])
+        await box.drain { _ in .sent }
+        box.open(nil)
+        box.open(file, migrating: [a])
+        XCTAssertTrue(box.items.isEmpty)
+    }
+
+    func testOldQueueLeftAfterSendingDoesNotSendTwice() async throws {
+        let fm = FileManager.default
+        let folder = scratch(), file = scratch(), a = folder.appendingPathComponent("old.json")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+            for url in [folder, file] { try? fm.removeItem(at: url) }
+        }
+        try JSONEncoder().encode([QueuedMessage(text: "one")]).write(to: a)
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        let box = AssistantOutbox()
+        box.open(file, migrating: [a])
+        XCTAssertTrue(fm.fileExists(atPath: a.path))
+        XCTAssertTrue(box.waiting)
+        await box.drain { _ in .sent }
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        let again = AssistantOutbox()
+        again.open(file, migrating: [a])
+        XCTAssertTrue(again.items.isEmpty)
+        XCTAssertFalse(fm.fileExists(atPath: a.path))
+    }
+
+    func testMissingPhotoDefersMigrationUntilTheOriginalCanBeRead() throws {
+        let fm = FileManager.default
+        let a = scratch(), file = scratch()
+        defer {
+            for url in [a, file] {
+                try? fm.removeItem(at: url)
+                try? fm.removeItem(at: AssistantOutbox.picturesDir(for: url))
+            }
+        }
+        let photo = AssistantOutbox.picturesDir(for: a).appendingPathComponent("one.jpg")
+        let message = QueuedMessage(text: "one", images: [.init(id: "one", name: "one.jpg", jpeg: Data([1]))])
+        let box = AssistantOutbox()
+        box.open(a)
+        box.add(message)
+        try fm.removeItem(at: photo)
+        box.open(file, migrating: [a])
+        XCTAssertFalse(box.waiting)
+        XCTAssertNotNil(box.recoveryNotice)
+        XCTAssertTrue(fm.fileExists(atPath: a.path))
+        try Data([1]).write(to: photo)
+        box.open(file, migrating: [a])
+        XCTAssertEqual(box.items, [message])
+        XCTAssertNil(box.recoveryNotice)
+        XCTAssertFalse(fm.fileExists(atPath: a.path))
+
+        // A later write must also preserve an unreadable photo in the current queue.
+        let current = AssistantOutbox.picturesDir(for: file).appendingPathComponent("one.jpg")
+        try fm.removeItem(at: current)
+        box.open(nil)
+        box.open(file)
+        XCTAssertFalse(box.waiting)
+        box.add(QueuedMessage(text: "two"))
+        try Data([1]).write(to: current)
+        box.open(nil)
+        box.open(file)
+        XCTAssertEqual(box.items.map(\.text), ["one", "two"])
+        XCTAssertEqual(box.items.first, message)
+    }
+
+    func testMalformedConversationKeepsTheLastGoodHistory() async {
+        let model = AssistantModel()
+        XCTAssertTrue(model.take(Data(Self.none.utf8)))
+        let before = model.view
+        for bad in [#"{}"#, #"{"messages":[]}"#, #"{"messages":{},"past":[]}"#, #"{"messages":[],"past":[null]}"#] {
+            model.server = { AssistantServer(queue: nil, call: { _, _, _ in Data(bad.utf8) }) }
+            await model.load()
+            XCTAssertTrue(model.loadFailed)
+            XCTAssertEqual(model.view, before)
+        }
+        XCTAssertTrue(model.take(Data(#"{"messages":[],"past":[]}"#.utf8)))
+        XCTAssertEqual(model.view?.past, [])
+    }
+
     func testAssistantReadFailureIsDistinctFromAnEmptyConversation() async {
         let model = AssistantModel()
         model.server = { AssistantServer(queue: nil, call: { _, _, _ in throw URLError(.timedOut) }) }

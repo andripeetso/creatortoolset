@@ -96,6 +96,11 @@ final class AssistantOutbox: ObservableObject {
     /// older server: a message waits on the phone for its videos and for the reply before it.
     var serverWaits = false
     private var file: URL?
+    @Published private(set) var recoveryNotice: String?
+    // Written atomically with the messages, retained if the old queue cannot be removed after a copy.
+    private var imported: [String: Set<String>] = [:]
+    private var missingPictures: [StoredMessage] = []
+    private var unreadable = false
     /// How the videos went up last: the same way takes them over when the app leaves the front.
     private var uploader: Uploader?
     private var uploading: Task<Void, Never>?
@@ -291,7 +296,10 @@ final class AssistantOutbox: ObservableObject {
 
     /// Reads the queue kept in `file`; nil is no account: nothing queued, nothing saved.
     func open(_ file: URL?, migrating old: [URL] = []) {
-        guard file != self.file else { return }
+        guard file != self.file else {
+            if let file, recoveryNotice != nil { recover(file, from: old) }
+            return
+        }
         stopUploading()
         beginning?.cancel()
         beginning = nil
@@ -305,23 +313,84 @@ final class AssistantOutbox: ObservableObject {
         self.file = file
         sending = nil
         items = []
-        guard let file else { return }
-        func read(_ source: URL) -> [QueuedMessage]? {
-            guard let data = try? Data(contentsOf: source),
-                  let stored = try? JSONDecoder().decode([StoredMessage].self, from: data) else { return nil }
-            return stored.map { Self.afterRestart($0.load(from: Self.picturesDir(for: source))) }
-        }
-        if let saved = read(file) { items = saved }
-        else if FileManager.default.fileExists(atPath: file.path) { return }
-        var seen = Set(items.map(\.id))
-        for source in old where source != file {
-            guard let previous = read(source) else { continue }
-            items += previous.filter { seen.insert($0.id).inserted }
-            // Copy the photo data before retiring a route's queue. A retry merges by message ID.
-            guard save() else { continue }
+        imported = [:]
+        missingPictures = []
+        recoveryNotice = nil
+        unreadable = true
+        if let file { recover(file, from: old) }
+    }
+
+    private struct Queue: Codable {
+        var messages: [StoredMessage]
+        var imported: [String: Set<String>]
+    }
+
+    private func read(_ source: URL) throws -> Queue {
+        let data = try Data(contentsOf: source)
+        let decoder = JSONDecoder()
+        if let queue = try? decoder.decode(Queue.self, from: data) { return queue }
+        return Queue(messages: try decoder.decode([StoredMessage].self, from: data), imported: [:])
+    }
+
+    private func recover(_ file: URL, from old: [URL]) {
+        recoveryNotice = nil
+        let fm = FileManager.default
+        if unreadable {
             do {
-                try FileManager.default.removeItem(at: source)
-                try? FileManager.default.removeItem(at: Self.picturesDir(for: source))
+                let saved = try read(file)
+                imported = saved.imported
+                missingPictures = saved.messages
+            } catch CocoaError.fileReadNoSuchFile {
+                // First use of this account.
+            } catch {
+                recoveryNotice = "Not sent. The saved queue couldn’t be read."
+                return
+            }
+            unreadable = false
+        }
+        var seen = Set(items.map(\.id))
+        let dir = Self.picturesDir(for: file)
+        var restored: [QueuedMessage] = []
+        missingPictures.removeAll { stored in
+            guard let message = stored.load(from: dir) else {
+                recoveryNotice = "Not sent. A saved photo couldn’t be read."
+                seen.insert(stored.id)
+                return false
+            }
+            if seen.insert(message.id).inserted { restored.append(Self.afterRestart(message)) }
+            return true
+        }
+        items.insert(contentsOf: restored, at: 0)
+        for source in old where source != file && fm.fileExists(atPath: source.path) {
+            let name = source.lastPathComponent
+            guard let saved = try? read(source) else {
+                recoveryNotice = "Not sent. An earlier queue couldn’t be read."
+                continue
+            }
+            let previous = saved.messages.filter { imported[name]?.contains($0.id) != true }
+            let messages = previous.compactMap { $0.load(from: Self.picturesDir(for: source)) }
+            guard messages.count == previous.count,
+                  !missingPictures.contains(where: { missing in messages.contains { $0.id == missing.id } }) else {
+                recoveryNotice = "Not sent. A saved photo couldn’t be read."
+                continue
+            }
+            if !messages.isEmpty {
+                var ids = seen
+                let added = messages.filter { ids.insert($0.id).inserted }.map(Self.afterRestart)
+                let receipt = imported[name]
+                imported[name, default: []].formUnion(messages.map(\.id))
+                guard save(items + added) else {
+                    imported[name] = receipt
+                    recoveryNotice = "Not sent. An earlier queue couldn’t be restored."
+                    continue
+                }
+                items += added
+                seen = ids
+            }
+            do {
+                try fm.removeItem(at: source)
+                imported[name] = nil
+                try? fm.removeItem(at: Self.picturesDir(for: source))
             } catch { continue }
         }
     }
@@ -610,17 +679,18 @@ final class AssistantOutbox: ObservableObject {
         save()
     }
 
-    @discardableResult private func save() -> Bool {
-        guard let file else { return false }
+    @discardableResult private func save(_ proposed: [QueuedMessage]? = nil) -> Bool {
+        guard let file, !unreadable else { return false }
+        let items = proposed ?? self.items
         let fm = FileManager.default
         let dir = Self.picturesDir(for: file)
-        if items.isEmpty {
+        if items.isEmpty && missingPictures.isEmpty && imported.isEmpty {
             try? fm.removeItem(at: file)
             try? fm.removeItem(at: dir)
             return true
         }
-        var keptFiles = Set<String>()
-        var stored: [StoredMessage] = []
+        var keptFiles = Set(missingPictures.flatMap { $0.images.compactMap(\.file) })
+        var stored = missingPictures
         stored.reserveCapacity(items.count)
         let hasPictures = items.contains { !$0.images.isEmpty }
         if hasPictures {
@@ -642,7 +712,8 @@ final class AssistantOutbox: ObservableObject {
             }
             stored.append(StoredMessage(message: item, images: pictures))
         }
-        guard let data = try? JSONEncoder().encode(stored) else { return false }
+        let encoder = JSONEncoder()
+        guard let data = try? (imported.isEmpty ? encoder.encode(stored) : encoder.encode(Queue(messages: stored, imported: imported))) else { return false }
         try? fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         guard (try? data.write(to: file, options: .atomic)) != nil else { return false }
         // Remove orphaned sidecar files after the new JSON is atomically in place.
@@ -672,10 +743,10 @@ final class AssistantOutbox: ObservableObject {
 
         func load(from dir: URL) -> QueuedMessage.Picture? {
             if let file, !file.isEmpty, URL(fileURLWithPath: file).lastPathComponent == file,
-               let data = try? Data(contentsOf: dir.appendingPathComponent(file)) {
+               let data = try? Data(contentsOf: dir.appendingPathComponent(file)), !data.isEmpty {
                 return QueuedMessage.Picture(id: id, name: name, jpeg: data, copy: copy)
             }
-            if let jpeg {
+            if let jpeg, !jpeg.isEmpty {
                 return QueuedMessage.Picture(id: id, name: name, jpeg: jpeg, copy: copy)
             }
             return nil
@@ -705,11 +776,13 @@ final class AssistantOutbox: ObservableObject {
             self.reply = message.reply
         }
 
-        func load(from dir: URL) -> QueuedMessage {
-            QueuedMessage(
+        func load(from dir: URL) -> QueuedMessage? {
+            let loaded = images.compactMap { $0.load(from: dir) }
+            guard loaded.count == images.count else { return nil }
+            return QueuedMessage(
                 id: id,
                 text: text,
-                images: images.compactMap { $0.load(from: dir) },
+                images: loaded,
                 files: files,
                 videos: videos,
                 quote: quote,

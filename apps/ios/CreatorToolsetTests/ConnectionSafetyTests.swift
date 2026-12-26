@@ -56,6 +56,46 @@ final class ConnectionSafetyTests: XCTestCase {
         XCTAssertNotEqual(remote.accountKey, API.connected(entry).accountKey)
     }
 
+    func testHostedSignInsWithoutUsernamesKeepSeparateWorkAcrossRenewals() throws {
+        let route = Route.account(url("https://studio.example/"))
+        let id = UUID().uuidString
+        let connections = Connections(saved: .init(), live: false)
+        func signIn(_ claims: String) throws -> API {
+            let token = "header." + Data(claims.utf8).base64EncodedString().replacingOccurrences(of: "=", with: "") + ".signature"
+            let owner = try XCTUnwrap(AccountServers.storageOwner(token))
+            connections.add(serverId: id, label: "Studio", route: route, credential: nil, username: nil, accountOwner: owner)
+            let saved = try JSONEncoder().encode(connections.saved)
+            return API.connected(try XCTUnwrap(JSONDecoder().decode(ServerRegistry.Saved.self, from: saved).current))
+        }
+        let first = try signIn(#"{"sub":"one","exp":1}"#)
+        connections.accountSignedOut()
+        let second = try signIn(#"{"sub":"two","exp":2}"#)
+        XCTAssertNotEqual(first.accountKey, second.accountKey)
+        XCTAssertNotEqual(first.cacheKey, second.cacheKey)
+        XCTAssertTrue(second.oldAccountKeys.isEmpty)
+        connections.accountSignedOut()
+        let again = try signIn(#"{"sub":"one","exp":3}"#)
+        XCTAssertEqual(again.accountKey, first.accountKey)
+    }
+
+    func testAnOldRenewalCannotSignInAfterTheAccountChanges() async throws {
+        let (entry, connections, _) = accountServer()
+        var resume: CheckedContinuation<Void, Never>?
+        connections.mint = { _ in
+            await withCheckedContinuation { resume = $0 }
+            return (entry.home, Credential(kind: .dpop, token: "old"))
+        }
+        let pending = Task { try await connections.renew(entry) }
+        while resume == nil { await Task.yield() }
+        connections.accountSignedOut()
+        connections.add(serverId: entry.serverId, label: "Studio", route: entry.routes[0], credential: nil,
+                        username: nil, accountOwner: "second")
+        resume?.resume()
+        let answer = try? await pending.value
+        XCTAssertNil(answer)
+        XCTAssertNil(ServerRegistry.credential(entry.serverId, route: entry.routes[0]))
+    }
+
     func testARouteIsOpenedOnlyOnceItSaysItIsThisServer() async throws {
         let lan = Route.paired(url("http://10.0.0.20:43190/"))
         // one route alone is checked too: another machine at that address gets nothing

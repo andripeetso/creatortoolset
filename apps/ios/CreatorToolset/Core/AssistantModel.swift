@@ -12,6 +12,9 @@ struct AssistantView: Decodable, Equatable {
     var aiName: String
     var messages: [AssistantMessage]
     var past: [AssistantPast]
+    /// Older previews can omit lists. Only a complete conversation can replace saved chat history.
+    let hasMessages: Bool
+    let hasHistory: Bool
     /// A page the assistant opened for the person; the first screen that reads it goes there and says so.
     var navigate: String?
     /// The server takes a message whose videos are still going up, and messages while a reply is being
@@ -33,8 +36,10 @@ struct AssistantView: Decodable, Equatable {
         id = (try? c.decode(String.self, forKey: .id)) ?? ""
         provider = (try? c.decode(String.self, forKey: .provider)) ?? "none"
         aiName = (try? c.decode(String.self, forKey: .aiName)) ?? ""
-        messages = (try? c.decode([AssistantMessage].self, forKey: .messages)) ?? []
-        past = (try? c.decode([AssistantPast].self, forKey: .past)) ?? []
+        hasMessages = c.contains(.messages)
+        hasHistory = c.contains(.past)
+        messages = hasMessages ? try c.decode([AssistantMessage].self, forKey: .messages) : []
+        past = hasHistory ? try c.decode([AssistantPast].self, forKey: .past) : []
         navigate = try? c.decodeIfPresent(String.self, forKey: .navigate)
         sendNow = (try? c.decode(Bool.self, forKey: .sendNow)) ?? false
         videosLater = (try? c.decode(Bool.self, forKey: .videosLater)) ?? false
@@ -389,7 +394,8 @@ final class AssistantModel: ObservableObject {
     /// The server's answer, however it was got: every route of the assistant answers with the whole view.
     @discardableResult
     func take(_ data: Data) -> Bool {
-        guard let fresh = try? JSONDecoder().decode(AssistantView.self, from: data) else { return false }
+        guard let fresh = try? JSONDecoder().decode(AssistantView.self, from: data),
+              fresh.hasMessages, fresh.hasHistory || !fresh.id.isEmpty else { return false }
         readNumber += 1
         loadFailed = false
         if fresh != view { view = fresh }
@@ -409,7 +415,7 @@ final class AssistantModel: ObservableObject {
         }
         #endif
         guard let server = server() else { return }
-        if openQueue != server.queue {
+        if openQueue != server.queue || outbox.recoveryNotice != nil {
             openQueue = server.queue
             let previous = server.oldQueues()
             outbox.open(server.queue, migrating: previous)
@@ -421,7 +427,10 @@ final class AssistantModel: ObservableObject {
         do {
             let answer = try await server.call("/api/assistant", "GET", nil)
             guard asked == readNumber, !Task.isCancelled else { return }
-            if !take(answer) { loadFailed = true }
+            if !take(answer) {
+                loadFailed = true
+                if view == nil { error = "Couldn’t read chats. Try again." }
+            }
         } catch {
             guard asked == readNumber, !Task.isCancelled else { return }
             loadFailed = true
@@ -636,7 +645,7 @@ final class AssistantModel: ObservableObject {
     /// oldest waiting message goes when it is ready and the assistant is free, and the chat is read
     /// again while something is expected. A video up may let a message go: that comes back here.
     private func carryOn() {
-        if !Self.pretend, let server = server() {
+        if !Self.pretend, let server = server(), server.queue == openQueue {
             // first what is over, so the video after a dropped one starts now and not at the next read
             if let view { release(view) }
             outbox.upload(routed(server.uploader)) { [weak self] in self?.carryOn() }
@@ -698,7 +707,7 @@ final class AssistantModel: ObservableObject {
     /// One message to the server. No answer, busy or a server restarting: it waits and goes later.
     /// Any other refusal (a picture it won't take, a video gone after 7 days) would never pass: not sent.
     private func post(_ message: QueuedMessage) async -> AssistantOutbox.Outcome {
-        guard let server = server() else { return .later }
+        guard let server = server(), server.queue == openQueue else { return .later }
         // its videos are not all up: only a server that waits for them takes it, and holds its reply
         let early = !AssistantOutbox.ready(message, serverWaits: false)
         // tried before and the answer was lost on the way: if it is in the conversation, it went

@@ -41,6 +41,8 @@ struct ServerEntry: Codable, Identifiable, Hashable {
     var signedOut: Bool?
     /// Who it signed in as (what is kept on disk is kept per account).
     var username: String?
+    /// A server added through account sign-in has no local username. Keep its owner across offline launches.
+    var accountOwner: String?
     var version: String?
     var platform: String?
     /// "mac", "server" or "cloud" as the server says; nil for an older server.
@@ -61,6 +63,9 @@ struct ServerEntry: Codable, Identifiable, Hashable {
     var provisional: Bool { serverId.hasPrefix("url:") }
     /// On the person's account: the computer decides that (Reach from anywhere), so the phone never removes it.
     var onAccount: Bool { routes.contains { $0.authorization == .account } }
+
+    /// A separately signed-in route may belong to a different person on the same server.
+    var storageOwner: String? { activeRoute?.authorization == .account || activeRoute == nil ? accountOwner : nil }
 
     var server: Server { Server(url: home, username: username, label: label) }
 

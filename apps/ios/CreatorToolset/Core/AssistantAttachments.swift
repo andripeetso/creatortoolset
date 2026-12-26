@@ -646,22 +646,34 @@ final class AssistantDraft: ObservableObject {
         about = nil
         notice = nil
         reading = false
-        if let file, let data = try? Data(contentsOf: file), var kept = try? JSONDecoder().decode(QueuedMessage.self, from: data) {
+        guard let file else { return }
+        let fm = FileManager.default
+        for source in old where source != file && fm.fileExists(atPath: source.path) {
+            guard let data = try? Data(contentsOf: source),
+                  let draft = try? JSONDecoder().decode(QueuedMessage.self, from: data) else {
+                notice = "An earlier draft couldn’t be read. It’s still saved."
+                continue
+            }
+            if fm.fileExists(atPath: file.path) {
+                if let current = try? JSONDecoder().decode(QueuedMessage.self, from: Data(contentsOf: file)), current == draft {
+                    try? fm.removeItem(at: source)
+                } else {
+                    notice = "Another draft is saved separately. Reopen the app with an empty message box to restore it."
+                }
+                continue
+            }
+            do {
+                try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.moveItem(at: source, to: file)
+            } catch {
+                notice = "An earlier draft couldn’t be restored. It’s still saved."
+            }
+        }
+        if let data = try? Data(contentsOf: file), var kept = try? JSONDecoder().decode(QueuedMessage.self, from: data) {
             kept.videos = kept.videos?.filter { $0.pending != true }
             putBack(kept)
         }
         self.file = file
-        guard let file else { return }
-        for source in old where source != file {
-            guard let data = try? Data(contentsOf: source),
-                  var box = try? JSONDecoder().decode(QueuedMessage.self, from: data),
-                  pictures.count + box.images.count <= Self.maxPictures else { continue }
-            box.videos = box.videos?.filter { $0.pending != true }
-            self.file = nil
-            putBack(box)
-            self.file = file
-            if save(file) { try? FileManager.default.removeItem(at: source) }
-        }
     }
 
     /// Saved a moment after the last change (not on every key), or removed once the box is empty.

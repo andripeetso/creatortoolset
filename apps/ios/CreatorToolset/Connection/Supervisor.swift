@@ -697,6 +697,16 @@ final class Connections: ObservableObject {
         self.live = live
         #endif
         guard self.live else { return }
+        // Older account registrations have no owner tag. Isolate their new work from unowned files.
+        var upgraded = false
+        for i in self.saved.servers.indices {
+            let entry = self.saved.servers[i]
+            if entry.onAccount && entry.username == nil && entry.accountOwner == nil {
+                self.saved.servers[i].accountOwner = UUID().uuidString
+                upgraded = true
+            }
+        }
+        if upgraded { ServerRegistry.write(self.saved) }
         if background ?? (UIApplication.shared.applicationState == .background) { backgroundAt = Date() }
         path.pathUpdateHandler = { [weak self] path in
             let shape = "\(path.status) \(path.availableInterfaces.map(\.name).sorted()) \(path.gateways.map(\.debugDescription).sorted())"
@@ -798,17 +808,22 @@ final class Connections: ObservableObject {
     /// (first among its kind) and credential, signed in again; a new one is saved and connected. It becomes the one
     /// shown, unless `shown` is false and another one already is.
     func add(serverId: String, label: String, route: Route, credential: Credential?, username: String?,
-             descriptor: ServerDescriptor? = nil, updateRequired: Bool = false, shown: Bool = true) {
+             accountOwner: String? = nil, descriptor: ServerDescriptor? = nil, updateRequired: Bool = false, shown: Bool = true) {
         if let i = saved.servers.firstIndex(where: { $0.serverId == serverId }) {
             saved.servers[i].routes = Routes.upsert(saved.servers[i].routes, route)
             saved.servers[i].signedOut = nil
             if let username { saved.servers[i].username = username }
+            if route.authorization == .account {
+                saved.servers[i].accountOwner = accountOwner ?? saved.servers[i].accountOwner ?? UUID().uuidString
+            }
             saved.servers[i].updateRequired = updateRequired ? true : nil
             saved.servers[i].unsupportedReason = nil
             if let publicUrl = descriptor?.canonicalPublicUrl { saved.servers[i].publicUrl = publicUrl }
         } else {
             saved.servers.append(ServerEntry(serverId: serverId, label: label, routes: [route], updateRequired: updateRequired ? true : nil,
-                                             username: username, version: descriptor?.version, platform: descriptor?.platform,
+                                             username: username,
+                                             accountOwner: route.authorization == .account ? (accountOwner ?? UUID().uuidString) : nil,
+                                             version: descriptor?.version, platform: descriptor?.platform,
                                              kind: descriptor?.kind, publicUrl: descriptor?.canonicalPublicUrl, home: route.url))
         }
         if let credential { ServerRegistry.setCredential(serverId, routeId: route.authorization == .account ? Route.accountId : route.id, credential) }
@@ -830,8 +845,10 @@ final class Connections: ObservableObject {
     /// another way stays saved.
     func accountSignedOut() {
         for entry in saved.servers where entry.routes.contains(where: { $0.authorization == .account }) {
+            renewing.removeValue(forKey: entry.serverId)?.cancel()
+            renewals.removeValue(forKey: entry.serverId)?.cancel()
             let left = Routes.removing(entry.routes, Route.accountId).filter { $0.authorization != .account }
-            if left.isEmpty { remove(entry.serverId) } else { update(entry.serverId) { $0.routes = left } }
+            if left.isEmpty { remove(entry.serverId) } else { update(entry.serverId) { $0.routes = left; $0.accountOwner = nil } }
             ServerRegistry.setCredential(entry.serverId, routeId: Route.accountId, nil)
         }
     }
@@ -925,11 +942,21 @@ final class Connections: ObservableObject {
     /// A new account session for a server (one at a time per server).
     @discardableResult
     func renew(_ entry: ServerEntry) async throws -> Credential {
+        guard let current = self.entry(entry.serverId), current.onAccount, current.accountOwner == entry.accountOwner else {
+            throw AccountError.signedOut
+        }
         if let running = renewing[entry.serverId] { return try await running.value.1 }
-        let task = Task { try await mint(entry.serverId) }
+        let task = Task {
+            let answer = try await mint(entry.serverId)
+            try Task.checkCancellation()
+            return answer
+        }
         renewing[entry.serverId] = task
-        defer { renewing[entry.serverId] = nil }
+        defer { if renewing[entry.serverId] == task { renewing[entry.serverId] = nil } }
         let (endpoint, credential) = try await task.value
+        guard !task.isCancelled, let active = self.entry(entry.serverId), active.onAccount, active.accountOwner == entry.accountOwner else {
+            throw AccountError.signedOut
+        }
         ServerRegistry.setCredential(entry.serverId, routeId: Route.accountId, credential)
         renewBefore(entry.serverId, credential)
         if let i = saved.servers.firstIndex(where: { $0.serverId == entry.serverId }),
@@ -959,7 +986,9 @@ final class Connections: ObservableObject {
             try? await Task.sleep(for: .seconds(max(0, at.timeIntervalSinceNow)))
             guard !Task.isCancelled, let self, let entry = self.entry(serverId), self.state(serverId).phase == .connected,
                   entry.activeRoute?.authorization == .account else { return }
-            if (try? await self.renew(entry)) == nil { self.armRenewal(serverId, at: Date().addingTimeInterval(30)) }
+            if (try? await self.renew(entry)) == nil, !Task.isCancelled {
+                self.armRenewal(serverId, at: Date().addingTimeInterval(30))
+            }
         }
     }
 
@@ -968,7 +997,7 @@ final class Connections: ObservableObject {
     func renewedIfEnding(_ api: API) async -> API {
         guard let credential = api.credential, credential.kind == .dpop,
               credential.expired(Date().addingTimeInterval(ConnectionTiming.renewBefore)),
-              let key = api.key, let entry = entry(key: key), let fresh = try? await renew(entry) else { return api }
+              let key = api.key, let entry = entry(key: key), entry.storageOwner == api.accountOwner, let fresh = try? await renew(entry) else { return api }
         var out = api
         out.credential = fresh
         return out
@@ -1049,6 +1078,7 @@ extension API {
         api.unrouted = route == nil
         api.key = entry.key
         api.serverId = entry.provisional ? nil : entry.serverId
+        api.accountOwner = entry.storageOwner
         api.previousRoutes = [entry.home] + entry.routes.map(\.url)
         api.publicUrl = entry.publicUrl
         // the phone's own pick of workspace on this server (`WorkspacePick`), on every request

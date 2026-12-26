@@ -220,6 +220,7 @@ struct AssistantChatView: View {
                 .padding(.horizontal, 12)
             }
             if model.offline { ConnectionHeaderStatus(fallback: "No connection").padding(.horizontal, 12) }
+            if let notice = outbox.recoveryNotice { QuietNotice(text: notice).padding(.horizontal, 22) }
             if let notice = draft.notice { QuietNotice(text: notice).padding(.horizontal, 22) }
             if let notice = voice.notice { QuietNotice(text: notice, fix: voice.fix).padding(.horizontal, 22) }
             if let thinking {

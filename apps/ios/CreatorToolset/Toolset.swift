@@ -46,13 +46,15 @@ extension API {
     /// The server and account, whatever workspace: the assistant's one outbox, the change stream.
     var accountKey: String {
         guard let serverId else { return oldKey(server) }
-        let bytes = Data("\(serverId.utf8.count):\(serverId)\(username.map { ":" + $0 } ?? "")".utf8)
+        let owner = accountOwner.map { "@" + $0 } ?? username.map { ":" + $0 } ?? ""
+        let bytes = Data("\(serverId.utf8.count):\(serverId)\(owner)".utf8)
         return "account-" + SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
     }
 
     /// Earlier versions used the active address. Only import addresses belonging to this saved computer.
     var oldAccountKeys: [String] {
-        guard let serverId, !previousRoutes.isEmpty else { return [] }
+        // Old "local" files have no proof of ownership. Leave them on disk, never send them under a new login.
+        guard let serverId, accountOwner == nil, username != nil, !previousRoutes.isEmpty else { return [] }
         // A reused LAN address alone cannot tell us which of two saved computers owns an old queue.
         var seen: Set<String> = [accountKey]
         for other in ServerRegistry.read().servers where other.serverId != serverId && other.username == username {

@@ -404,7 +404,7 @@ final class ChatsModel: ObservableObject {
             .store(in: &bag)
         // another server picked (or the last one removed): its own conversation, change line and list
         Connections.shared.$saved.map { saved in
-            saved.current.map { [$0.serverId, $0.username] }
+            saved.current.map { [$0.serverId, $0.username, $0.storageOwner] }
         }.removeDuplicates().dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.watching != nil else { return }
@@ -417,7 +417,7 @@ final class ChatsModel: ObservableObject {
     func showConversation(_ view: AssistantView?, account: String?) {
         guard account == chatAccount else { return }
         assistant = view
-        if let view, let account {
+        if let view, let account, view.hasHistory && view.hasMessages {
             savedChats = ChatList.chats(view)
             DiskCache.write("assistant-\(account)", savedChats.map(SavedRow.init))
         }
@@ -714,8 +714,13 @@ final class ChatsModel: ObservableObject {
             return row
         }
         // every workspace's chats, each in its own
+        var chats = ChatList.chats(assistant)
+        if assistant?.hasHistory != true {
+            let open = chats.first?.id
+            chats += savedChats.filter { $0.id != open }
+        }
         let fresh: [ChatRow] = link == .none ? [] : ChatList.arrange(
-            rows: edits + ChatList.placed(assistant == nil ? savedChats : ChatList.chats(assistant), spaces: chatSpaces, chats: chatInfo, open: assistant),
+            rows: edits + ChatList.placed(chats, spaces: chatSpaces, chats: chatInfo, open: assistant),
             opened: opened.mapValues(Date.init(timeIntervalSince1970:)), since: since)
         if fresh != rows { rows = fresh }
     }

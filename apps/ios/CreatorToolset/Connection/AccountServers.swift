@@ -1,3 +1,4 @@
+import CreatorToolsetShared
 import Foundation
 
 /// A computer linked to the person's account, as the connect service lists it, with its live status.
@@ -42,6 +43,18 @@ final class AccountServers: ObservableObject {
     @Published private(set) var traceId: String?
 
     private var relay: Credential?
+
+    /// Only for local storage, from the relay's own HTTPS token response. The subject survives token rotation.
+    nonisolated static func storageOwner(_ token: String) -> String? {
+        struct Claims: Decodable { let sub: String }
+        let parts = token.split(separator: ".")
+        guard parts.count == 3, let data = Base64URL.decode(String(parts[1])),
+              let claims = try? JSONDecoder().decode(Claims.self, from: data), !claims.sub.isEmpty else { return nil }
+        return "account-" + claims.sub
+    }
+
+    private var owner: String? { relay.flatMap { Self.storageOwner($0.token) } }
+
     /// Monotonic counter bumped on sign-out so in-flight refreshes never resurrect a signed-out account's servers.
     private var generation: UInt64 = 0
     /// Lists that failed in a row, and the quiet retry after the last one.
@@ -147,14 +160,15 @@ final class AccountServers: ObservableObject {
         defer { loading = false }
         if let listed = try? await Account.shared.hosted() {
             guard generation == gen, Account.shared.profile != nil else { return }
-            await adoptHosted(listed)
-            guard generation == gen, Account.shared.profile != nil else { return }
             hosted = listed
         }
         guard generation == gen, Account.shared.profile != nil else { return }
         var step = "/v1/client/dpop-token" // which call failed, for the trace
         do {
             _ = try await relayAccess()
+            guard generation == gen, Account.shared.profile != nil else { return }
+            await adoptHosted(hosted)
+            guard generation == gen, Account.shared.profile != nil else { return }
             step = "/v1/computers"
             let listed = try JSONDecoder().decode(Listed.self, from: try await call(step))
             guard generation == gen, Account.shared.profile != nil else { return }
@@ -166,6 +180,9 @@ final class AccountServers: ObservableObject {
                                        linkedAt: one.created_at)
             }
         } catch {
+            guard generation == gen, Account.shared.profile != nil else { return }
+            // Hosted servers also work without a relay. In that case keep a private key for this sign-in.
+            if step == "/v1/client/dpop-token" { await adoptHosted(hosted) }
             guard generation == gen, Account.shared.profile != nil else { return }
             failures += 1
             traceId = "\(step) \(Self.trace(error))"
@@ -325,7 +342,7 @@ final class AccountServers: ObservableObject {
         guard generation == gen, Account.shared.profile != nil else { return }
         for (server, d) in found {
             Connections.shared.add(serverId: d.serverId, label: d.label, route: .account(server.url), credential: nil, username: nil,
-                                   descriptor: d, shown: false)
+                                   accountOwner: owner, descriptor: d, shown: false)
         }
     }
 
@@ -359,7 +376,7 @@ final class AccountServers: ObservableObject {
         for computer in computers where Connections.shared.entry(computer.id) == nil {
             guard let endpoint = computer.endpoint else { continue }
             Connections.shared.add(serverId: computer.id, label: computer.name, route: .account(endpoint), credential: nil,
-                                   username: nil, shown: false)
+                                   username: nil, accountOwner: owner, shown: false)
         }
     }
 

@@ -138,6 +138,7 @@ struct API {
     /// The saved server this client is for (`Server.id`): its route can change, this stays.
     var key: String? = nil
     var serverId: String?
+    var accountOwner: String?
     var previousRoutes: [URL] = []
     /// The workspace every request works in (`X-CT-Workspace`): the phone's pick on this server (`API.connected`), or
     /// a chat's own for that chat's calls. nil: the server's own rule.
