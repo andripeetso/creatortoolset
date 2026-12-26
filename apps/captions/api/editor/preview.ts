@@ -1052,7 +1052,8 @@ export async function renderPreview(
     const overlays = overlaySpans(tl, files);
     // his voice goes with his shot where it lies exactly under it; any other clip on A1 (unlinked, or slid or trimmed
     // apart from its picture: an L or a J cut) is mixed in at its own place, as the music is
-    const silent = await soundless(tl, files);
+    const audioEnds = new Map<string, number>();
+    const silent = await soundless(tl, files, audioEnds);
     const a1 = tl.tracks.A1.mute ? [] : (tl.tracks.A1.items.filter((x) => on(x) && !silent.has(x.src)) as RenderItem[]);
     const voiceOf = (v: Pick<RenderItem, "src" | "link" | "rec" | "len">) => (v.src && v.link ? a1.find((x) => x.link === v.link && x.rec === v.rec && x.len === v.len) : undefined);
     const under = new Set(shots.map(voiceOf));
@@ -1226,8 +1227,10 @@ export async function renderPreview(
 
         // 2. Voice input + filter chain -> [pa{pi}]
         const aSrc = a ? tl.sources[a.src]! : undefined;
-        const aInIdx = a
-          ? addInput(["-ss", Math.max(0, a.in / aSrc!.fps + aOff).toFixed(6), "-i", files[a.src]!], files[a.src]!)
+        // apad needs an input frame. A seek past the last audio sample leaves the filter graph empty.
+        const audioStart = a ? Math.max(0, a.in / aSrc!.fps + aOff) : 0;
+        const aInIdx = a && audioStart < (audioEnds.get(a.src) ?? Infinity)
+          ? addInput(["-ss", audioStart.toFixed(6), "-i", files[a.src]!], files[a.src]!)
           : addInput(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]);
         const aStartSf = a ? a.in + aOff * aSrc!.fps : 0;
         const aGain = a ? gainFilter(a, aStartSf, aSrc!.fps * aSpeed, effFrames / tl.fps) : null;

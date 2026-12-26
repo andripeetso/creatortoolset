@@ -309,14 +309,19 @@ describe("AI Editor preview", () => {
     const out = path.join(dir, "reaction.mp4");
     await renderPreview(t, { ver_a: fixture, ver_b: blue }, out);
     expect(Number(ffprobe(out, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(30);
-    const f = frame(out, 25);
+    // Compare the encoded luma plane directly. Converting to gray can remap an untagged
+    // source and a tagged output differently even when their YUV samples are identical.
+    const luma = (file: string, n: number) => execFileSync(ffmpegCommand(), [
+      "-v", "error", "-i", file, "-vf", `select=eq(n\\,${n}),extractplanes=y`, "-frames:v", "1", "-f", "rawvideo", "-",
+    ]);
+    const f = luma(out, 25);
     const at = (x: number, y: number) => f[y * 360 + x]!;
-    const blueGrey = frame(blue, 0)[0]!;
+    const blueGrey = luma(blue, 0)[0]!;
     expect(Math.abs(at(60, 520) - blueGrey)).toBeLessThanOrEqual(3); // inside the corner: the reaction
     // around it, his picture as it is without the reaction (never a black frame the corner sits in)
     const plain = path.join(dir, "reaction-none.mp4");
     await renderPreview(timeline(), { ver_a: fixture }, plain);
-    const g = frame(plain, 25);
+    const g = luma(plain, 25);
     for (const [x, y] of [[300, 100], [200, 300], [300, 600], [20, 300]] as const) expect(Math.abs(at(x, y) - g[y * 360 + x]!)).toBeLessThanOrEqual(12);
   }, 60_000);
 

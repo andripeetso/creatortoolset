@@ -4,7 +4,7 @@ import { isVertical } from "../../contracts/design";
 import type { PlanEffect, PlanText } from "../../contracts/edit-plan";
 import { isStillSource, trackIdsOf, type AnyTrackId, type Item, type Timeline } from "../../contracts/editor";
 import { filterEscape, requireFontsDir } from "../export";
-import { hasSound } from "../library/media/probe";
+import { ffprobe } from "../library/media/probe";
 import { ffmpeg, ffmpegTo, withSignal } from "../library/media/run";
 import { hasActiveMusicBed, hasIntentionalVoiceAttenuation, masterAudioChain, measureAudioFileLufs, measureConcatVoiceLufs, measureMixedLufs, renderVoiceBusWav, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
 import { frameDuration } from "./fcpxml";
@@ -456,11 +456,20 @@ export function v2OverlayFilter(tl: Timeline, files: Record<string, string>, fir
  * The sources on the sound tracks whose file has no sound (a screen recording made with no microphone): ffmpeg fails on
  * a map of a stream that is not there, so their clips are silence.
  */
-export async function soundless(tl: Timeline, files: Record<string, string>): Promise<Set<string>> {
+export async function soundless(tl: Timeline, files: Record<string, string>, audioEnds?: Map<string, number>): Promise<Set<string>> {
   const out = new Set<string>();
   const audioTracks = trackIdsOf(tl.tracks, "A");
   for (const src of new Set(audioTracks.flatMap((t) => (tl.tracks[t]?.items ?? []).map((i) => i.src))))
-    if (files[src] && !(await hasSound(files[src]!))) out.add(src);
+    if (files[src]) {
+      const info = await ffprobe(files[src]!, ["-select_streams", "a:0", "-show_entries", "stream=start_time,duration:format=start_time"]).catch(() => null);
+      if (!info) continue; // Unknown until decode.
+      const stream = info.streams?.[0];
+      if (!stream) { out.add(src); continue; }
+      // Input seeks are relative to the container start. A camera can keep recording after its audio ends.
+      const duration = Number(stream.duration);
+      const end = Number(stream.start_time) - Number(info.format?.start_time) + duration;
+      if (duration > 0 && Number.isFinite(end)) audioEnds?.set(src, end);
+    }
   return out;
 }
 
