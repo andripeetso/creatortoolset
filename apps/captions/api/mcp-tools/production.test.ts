@@ -1,0 +1,62 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterAll, expect, it } from "vitest";
+
+const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "production-"));
+process.env.DATA_DIR = dir;
+process.env.APP_SECRET = "production-test-secret";
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+const { createUser, newApiKey } = await import("../users");
+const app = (await import("../boot")).default;
+const { addVersion, reviewJobsDone } = await import("../review");
+const account = (username: string) => `Bearer ${newApiKey(createUser(username, "password1"), "full")}`;
+const owner = account("creator");
+const other = account("other");
+function request(url: string, body?: unknown, authorization = owner) {
+  return app.request(url, {
+    method: body ? "POST" : "GET",
+    headers: { authorization, "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+async function tool(name: string, args: Record<string, unknown>) {
+  const r = await request("/api/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
+  const value = await r.json() as { result: { isError?: boolean; content: { text: string }[] } };
+  expect(value.result?.isError, JSON.stringify(value)).toBeFalsy();
+  return JSON.parse(value.result.content[0].text);
+}
+
+it("attaches to existing Review versions without an edit, checks stale updates and keeps the map with the version after reordering", async () => {
+  const add = async (name: string, id?: string) => {
+    const result = await addVersion(id, { owner: "creator", name, mime: "video/mp4", bytes: 1 }, async () => {});
+    await reviewJobsDone();
+    return result!;
+  };
+  const first = await add("opening.mp4");
+  const link = first.meta.id;
+  const second = await add("revision.mp4", link);
+  const root = "/api/review/assets/" + link;
+  const url = root + "/production";
+  const note = await (await request(root + "/comments", { version: 1, t: 1, text: "Stay on the photograph." })).json() as { id: string };
+  const map = { version: 1, groups: [{ start: 0, end: 2, key: "photograph" }] };
+  expect((await request(url, map, other)).status).toBe(404);
+  expect((await request(url, map)).status).toBe(200);
+  expect((await request(url, { ...map, revision: 0 })).status).toBe(409);
+  expect((await request(url, { ...map, version_id: second.versionId })).status).toBe(409);
+  expect((await request(url + "?version=1", undefined, other)).status).toBe(404);
+  expect(await tool("production_attach", {
+    link, version: 2, groups: "key,start,end\nphotograph,1,4",
+    responses: [{ comment_id: note.id, text: "Extended", at: 3 }],
+  })).toMatchObject({ revision: 1, version: 2 });
+  expect(await tool("feedback_trace", { link, comment_id: note.id })).toMatchObject({
+    notes: [{ original: { text: "Stay on the photograph." }, destinations: [
+      { version: 2, responses: [{ at: 3 }], layers: [{ match: "beat" }] },
+    ] }],
+  });
+  expect((await request(root + "/order", { order: [2, 1] })).status).toBe(200);
+  expect(await tool("production_history", { link, version: 1 })).toMatchObject({
+    versions: [{ version_id: second.versionId }, { version_id: first.versionId }],
+    map: { groups: [{ key: "photograph", start: 1 }] },
+  });
+});

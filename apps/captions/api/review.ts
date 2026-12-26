@@ -1,4 +1,5 @@
 import { decisionCut } from "./review-decisions";
+import { attachMap, MapError, productionHistory, type Production } from "./editor/production-map";
 import { Hono, type Context } from "hono";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
@@ -43,7 +44,7 @@ import { reserveUpload, withUploadInitLock } from "./lib/upload-reserve";
 import { env } from "./lib/env";
 import { clipReadyToEdit, createProjectFromFile, linkOrCopy } from "./projects";
 import { findUser, mayChange, mayUse, USERNAME_RE, type SessionUser } from "./users";
-import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
+import { currentWorkspaceId, explicitWorkspaceId, inCurrentWorkspace, workspaceScope } from "./lib/workspace-scope";
 import { inProjectOf, projectOf, sharedTo } from "./lib/project-of";
 import { memberIn, memberRbacRole, workspacePermissionsOf, workspacesOf, type WorkspaceMember } from "./lib/workspaces";
 import { canMove, type Moves } from "./lib/transition";
@@ -2551,6 +2552,59 @@ export async function fileTimelineView(id: string, n: number, name: string, view
     : undefined;
   await setVersion(id, n, symbolic ? { timelineFile: name, symbolic } : { timelineFile: name });
 }
+
+// Review reorders and stacks whole version directories. Keep the private production
+// records alongside the version so they follow the same moves as its frames and comments.
+reviewApp.on(["GET", "POST"], "/assets/:id/production", async (c) => {
+  const write = c.req.method === "POST";
+  const body = write ? await c.req.json<Record<string, unknown>>().catch(() => null) : null;
+  const user = c.get("user");
+  if (write && !mayChange(user, "review")) return c.json({ error: "Read only" }, 403);
+  if (write && (!body || Array.isArray(body) || typeof body !== "object")) return c.json({ error: "Expected a map" }, 400);
+  const id = c.req.param("id");
+  return withLock(id, async () => {
+    const v = await viewer(c);
+    if (!v?.manage || !(await inWorkspace(user.username)).video(v.meta)) return c.json({ error: "Not found" }, 404);
+    const workspace = await workspaceOfVideo(v.meta);
+    if (workspaceScope.getStore()?.id) {
+      const scoped = await explicitWorkspaceId(user);
+      if (!scoped || (workspace && scoped !== workspace)) return c.json({ error: "Not found" }, 404);
+    }
+    const comments = (await readComments(id)).map(cm => publicComment(v, cm));
+    const file = (n: number) => path.join(versionDir(id, n), "production.json");
+    const load = async (n: number): Promise<Production["map"]> => {
+      try {
+        return JSON.parse(await readFile(file(n), "utf-8"));
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      }
+    };
+    try {
+      if (body) {
+        const version = v.meta.versions.find(x => x.n === body.version);
+        if (!version) return c.json({ error: "No such Review version" }, 404);
+        const old = await load(version.n);
+        if ((body.version_id != null && body.version_id !== version.versionId) ||
+          (body.revision != null && body.revision !== (old?.revision ?? 0)))
+          return c.json({ error: "The version or map changed. Refresh production_history." }, 409);
+        const map = attachMap(old, body, version, comments, Date.now());
+        await writeJson(file(version.n), map);
+        return c.json({ version: version.n, version_id: version.versionId, revision: map.revision, updated: map.updated });
+      }
+      const cuts: Production[] = [];
+      for (const version of v.meta.versions) {
+        const report = version.versionId && mayUse(user, "editor") && libraryDb()
+          .prepare("SELECT data FROM filed_shots WHERE version_id=? AND owner=? AND workspace=?")
+          .get(version.versionId, v.meta.owner, workspace ?? "");
+        cuts.push({ version, map: await load(version.n), filed: report ? JSON.parse(String(report.data)).usage : undefined });
+      }
+      return c.json(productionHistory(cuts, c.req.query(), comments));
+    } catch (e) {
+      if (e instanceof MapError) return c.json({ error: e.message }, 400);
+      throw e;
+    }
+  });
+});
 
 /** A version's timeline from the editing app (OTIO, FCP 7 XML, FCPXML or EDL), owners only.
  *  The file is kept as sent and read on each GET: an EDL needs the video's frame rate. */
