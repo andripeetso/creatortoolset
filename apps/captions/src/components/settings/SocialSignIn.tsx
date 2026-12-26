@@ -31,21 +31,22 @@ async function copyLink(link: Promise<string>) {
 export function CopySignInLink({ href, platform, onStart, disabled, compact }: {
   href: string;
   platform: SocialPlatform;
-  onStart: () => void;
+  onStart: (closeNotice: () => void) => void;
   disabled?: boolean;
   compact?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ manual?: string }>();
+  const closeNotice = () => setNotice(undefined);
   const meta = platform === "instagram" || platform === "facebook";
   const copy = async (button: HTMLButtonElement) => {
     setBusy(true);
-    setNotice(undefined);
+    closeNotice();
     const link = loginLink(href);
     try {
       const [url, copied] = await Promise.all([link, copyLink(link).then(() => true, () => false)]);
       if (!button.isConnected) return;
-      onStart();
+      onStart(closeNotice);
       if (!copied) setNotice({ manual: url });
       // An icon on a standalone row has no Add dialog to keep beside the other browser.
       else if (meta && compact) setNotice({});
@@ -64,7 +65,7 @@ export function CopySignInLink({ href, platform, onStart, disabled, compact }: {
         {!compact && (busy ? "Copying" : "Copy sign-in link")}
       </Button>
       {notice && (
-        <SettingsDialog open onOpenChange={(open) => !open && setNotice(undefined)}>
+        <SettingsDialog open onOpenChange={(open) => !open && closeNotice()}>
           <SettingsDialogContent aria-describedby={undefined} className="max-h-[90dvh] overflow-y-auto sm:max-w-md">
             <DialogHeader><DialogTitle>{notice.manual ? "Sign-in link" : "Sign-in link copied"}</DialogTitle></DialogHeader>
             <p className="text-sm">{notice.manual ? "Copy this link and open it in another browser within 15 minutes." : "Open the link in another browser within 15 minutes."}</p>

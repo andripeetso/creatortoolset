@@ -20,6 +20,9 @@ const page = { platform: "facebook" as const, platformId: "page", handle: "tinya
 const render = () => act(async () => {
   root.render(<MemoryRouter><ConnectorsSection projectId="new" back="/?setup=social" /></MemoryRouter>);
 });
+const refocus = () => act(async () => {
+  window.dispatchEvent(new Event("focus"));
+});
 const click = async (name: string) => {
   const button = Array.from(document.querySelectorAll("button")).find((b) => (b.getAttribute("aria-label") || b.textContent) === name);
   expect(button, name).toBeTruthy();
@@ -91,6 +94,38 @@ it("shows the guide from compact setup and lets the person leave without startin
   expect(writes).toEqual([]);
 });
 
+it("replaces the copied Instagram link guide with the account picker", async () => {
+  await act(async () => root.render(<MemoryRouter><ConnectorsSection projectId="new" compact /></MemoryRouter>));
+  await click("Copy sign-in link");
+  expect(document.body.textContent).toContain("Sign-in link copied");
+
+  const account = { ...page, platform: "instagram" as const };
+  view.choose = { id: "pick", platform: "instagram", projectId: "new", options: [account, { ...account, platformId: "second", handle: "studio" }] };
+  await refocus();
+  expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1);
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Choose an account");
+});
+
+it.each(["copied", "manual"])("closes the %s link guide only when the requested Page reconnects", async (mode) => {
+  if (mode === "manual") writeText.mockRejectedValue(new Error("denied"));
+  const first = { ...page, key: "facebook:page", via: "login" as const, connectedAt: 1, projectId: "new" };
+  view.accounts = [first];
+  view.elsewhere = [];
+  await render();
+  await click("Copy sign-in link");
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Sign-in link");
+
+  view.accounts.push({ ...first, key: "facebook:other", platformId: "other", handle: "studio", connectedAt: 2 });
+  await refocus();
+  expect(document.body.textContent).toContain("@studio");
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Sign-in link");
+
+  view.accounts[0] = { ...first, connectedAt: 3, publishingPermission: "granted" };
+  await refocus();
+  expect(document.body.textContent).toContain("Publishing permission granted");
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+});
+
 it("distinguishes an old Page login from verified publishing access", async () => {
   view.accounts = [{ ...page, key: "facebook:page", via: "login", connectedAt: 1, projectId: "new", loginStatus: "connected" }];
   await render();
@@ -113,6 +148,20 @@ it.each(["facebook", "instagram"] as const)("offers a new sign-in for an already
   await click("Close");
   await click("Copy sign-in link");
   expect(writes[0]?.url).toBe(link.getAttribute("href"));
+});
+
+it.each(["facebook", "instagram"] as const)("keeps one working %s reconnect button after a workspace move", async (platform) => {
+  const account = { ...page, platform, key: platform + ":page", via: "login" as const, connectedAt: 1 };
+  view.accounts = [{ ...account, projectId: "old" }];
+  await act(async () => root.render(<MemoryRouter><ConnectorsSection /></MemoryRouter>));
+  view.accounts = [{ ...account, projectId: "new" }];
+  await refocus();
+
+  expect(Array.from(document.querySelectorAll("button")).filter((b) => b.textContent === "Sign in again")).toHaveLength(1);
+  await click("Sign in again");
+  const link = document.querySelector<HTMLAnchorElement>('a[href*="/login/meta"]')!;
+  expect(new URL(link.href).searchParams.get("projectId")).toBe("new");
+  expect(new URL(link.href).searchParams.get("reconnect")).toBe(account.key);
 });
 
 it("offers a Page from another workspace before sign-in and only moves the chosen Page", async () => {
@@ -140,6 +189,20 @@ it("shows both workspaces and lets the person retry or explicitly move an existi
   expect(writes[0].url).toContain("platform=facebook");
   await click("Move Tiny Acrobatics to Studio");
   expect(writes[1]).toEqual({ url: "/api/connectors/choose?choice=pick&projectId=new", method: "POST", body: { key: "facebook:page", moveFrom: "old" } });
+});
+
+it("keeps a manual retry link available when the same Page picker refreshes", async () => {
+  writeText.mockRejectedValue(new Error("denied"));
+  view.choose = { id: "pick", platform: "facebook", projectId: "new", options: [page] };
+  await render();
+  await click("Copy sign-in link");
+  await refocus();
+  expect(document.querySelector<HTMLInputElement>('[aria-label="Sign-in link"]')?.value).toBe(url);
+
+  view.choose = { ...view.choose, id: "retry" };
+  await refocus();
+  expect(document.querySelector('[aria-label="Sign-in link"]')).toBeNull();
+  expect(document.body.textContent).toContain("Choose a Page");
 });
 
 it.each([["YouTube", "google"], ["Instagram", "meta"], ["Facebook", "meta"], ["TikTok", "tiktok"]])("copies the %s sign-in for the original workspace without navigating", async (label, kind) => {
