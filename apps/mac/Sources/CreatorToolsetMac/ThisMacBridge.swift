@@ -79,8 +79,24 @@ func installInAI(app: String, name: String = "creator-toolset", url: String, key
     let label = app == "claude" ? "Claude Code" : "Codex"
     guard let bin = binary(app, home: home) else { return "\(label) isn't on this Mac." }
     if app == "claude" {
+        // Keep the credential off the process command line and out of project files.
+        let folder = home.appendingPathComponent(".config/creator-toolset")
+        let file = folder.appendingPathComponent(name + "-claude.json")
+        let entry: String
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            let headers = try JSONSerialization.data(withJSONObject: ["Authorization": "Bearer " + key])
+            try headers.write(to: file, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            let helper = "cat '" + file.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            let settings = ["type": "http", "url": url, "headersHelper": helper]
+            entry = String(decoding: try JSONSerialization.data(withJSONObject: settings), as: UTF8.self)
+        } catch {
+            return "Could not save the private connection for Claude Code."
+        }
         _ = runResult(bin, ["mcp", "remove", "--scope", "user", name], seconds: 20)
-        guard let added = runResult(bin, ["mcp", "add", "--transport", "http", "--scope", "user", name, url, "--header", "Authorization: Bearer \(key)"], seconds: 30) else {
+        guard let added = runResult(bin, ["mcp", "add-json", "--scope", "user", name, entry], seconds: 30) else {
             return "Claude Code did not answer. Try again."
         }
         if added.status == 0 { return nil }
@@ -89,10 +105,14 @@ func installInAI(app: String, name: String = "creator-toolset", url: String, key
         return said.isEmpty ? "Claude Code could not add it." : String(said.prefix(200))
     }
     let file = home.appendingPathComponent(".codex/config.toml")
-    let old = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
     do {
+        let old = FileManager.default.fileExists(atPath: file.path) ? try String(contentsOf: file, encoding: .utf8) : ""
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try codexConfig(old, name: name, url: url, key: key).write(to: file, atomically: true, encoding: .utf8)
+        let next = codexConfig(old, name: name, url: url, key: key)
+        let current = FileManager.default.fileExists(atPath: file.path) ? try String(contentsOf: file, encoding: .utf8) : ""
+        guard current == old else { return "Codex settings changed. Try again." }
+        try next.write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         return nil
     } catch {
         return "Could not write Codex's settings at ~/.codex/config.toml."

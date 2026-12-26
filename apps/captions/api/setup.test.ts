@@ -8,7 +8,7 @@ process.env.DATA_DIR = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdi
 process.env.APP_SECRET = "test-secret";
 const { setupApp } = await import("./setup");
 const { claimFirstCreation, recordFirstCreation } = await import("./lib/setup-store");
-const { claudeMcpAdd, codexMcpAdd, codexWithKey, shellLine } = await import("./lib/local-ai");
+const { claudeMcpAdd, codexMcpAdd, codexWithKey } = await import("./lib/local-ai");
 const { saveMyKey } = await import("./my-keys");
 const { pairDevice, saveReport } = await import("./lib/devices");
 const { definePlugin, mountPlugins } = await import("./lib/plugin");
@@ -163,11 +163,17 @@ describe("setup: my tools, my plan, what is set up", () => {
   });
 });
 
-it("adds this Mac's own server to Claude Code, the key only in the header", () => {
-  const key = `ctk_${"a".repeat(48)}`;
-  const args = claudeMcpAdd(4123, key);
-  expect(args).toEqual(["mcp", "add", "--transport", "http", "--scope", "user", "creator-toolset", "http://127.0.0.1:4123/api/mcp", "--header", `Authorization: Bearer ${key}`]);
-  expect(shellLine("claude", args)).toBe(`claude mcp add --transport http --scope user creator-toolset http://127.0.0.1:4123/api/mcp --header "Authorization: Bearer ${key}"`);
+it("adds Claude Code with a private header helper", () => {
+  const args = claudeMcpAdd(4123);
+  expect(args.slice(0, 5)).toEqual(["mcp", "add-json", "--scope", "user", "creator-toolset"]);
+  expect(JSON.parse(args.at(-1)!)).toMatchObject({ type: "http", url: "http://127.0.0.1:4123/api/mcp", headersHelper: expect.stringContaining("creator-toolset-claude.json") });
+});
+
+it("rotates only this connection's address and credential, keeping other headers", () => {
+  const other = '[mcp_servers.other]\nhttp_headers = { Authorization = "Bearer ctk_other" }\n';
+  const old = '[mcp_servers.creator-toolset]\nurl = "old"\nhttp_headers = { Authorization = "Bearer ctk_old", Extra = "mine" }\n';
+  const result = codexWithKey(other + old, "ctk_new", 5199);
+  expect(result).toBe(other + old.replace('"old"', '"http://127.0.0.1:5199/api/mcp"').replace("ctk_old", "ctk_new"));
 });
 
 it("adds this Mac's own server to Codex by address, the key as a header on its entry only", () => {

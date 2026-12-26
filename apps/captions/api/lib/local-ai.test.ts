@@ -587,14 +587,19 @@ describe("the plan an account's AIs are on", () => {
 });
 
 describe("Creator Toolset in each CLI", () => {
-  const keyIn = (calls: string[]) => calls.find((c) => c.includes("mcp add --transport"))?.match(/ctk_[0-9a-f]+/)?.[0];
+
 
   it("makes the CLI a key of its own and writes it in", async () => {
     const calls = world(["claude"], () => undefined);
     const { result, mcpTo } = await local.addMcp("ana", "claude", [], 4123);
     expect(result).toEqual({ ok: true, added: ["claude"], failed: [] });
     expect(mcpTo).toEqual(["claude"]);
-    const key = keyIn(calls);
+    const key = JSON.parse(readFileSync(local.headlessFile("claude"), "utf8")).Authorization.slice(7);
+    expect(calls.join(" ")).not.toContain(key);
+    const launch = local.projectLaunch("claude", 4123, "tiny", "links");
+    expect(launch).toContain("--capture links");
+    expect(launch).toContain(local.headlessFile("claude"));
+    expect(launch).not.toContain(key);
     expect(key).toMatch(/^ctk_[0-9a-f]{48}$/);
     expect(findUser("ana")?.aiKeys?.map((k) => k.name)).toEqual(["Claude Code"]);
     expect(findUser("ana")?.aiKeys?.[0]?.last4).toBe(key?.slice(-4));
@@ -615,14 +620,14 @@ describe("Creator Toolset in each CLI", () => {
     expect(findUser("ben")?.aiKeys?.map((k) => k.name)).toEqual(["Claude Code", "Codex"]);
     const codexKey = readFileSync(path.join(codexHome, "config.toml"), "utf8").match(/Bearer (ctk_[0-9a-f]+)/)?.[1];
     expect(codexKey?.slice(-4)).toBe(findUser("ben")?.aiKeys?.[1]?.last4);
-    expect(calls.filter((c) => c.includes("mcp add --transport")).length).toBe(1);
+    expect(calls.filter((c) => c.includes("mcp add-json --scope")).length).toBe(1);
     expect(readdirSync(codexHome).filter((f) => f.includes("tmp"))).toEqual([]);
   });
 
   it("when Claude refuses the add because the name exists: remove, then add again, in that order", async () => {
     let adds = 0;
     const calls = world(["claude"], (_f, args) => {
-      if (args[0] === "mcp" && args[1] === "add") {
+      if (args[0] === "mcp" && args[1] === "add-json") {
         adds++;
         return adds === 1 ? { code: 1, stderr: "MCP server creator-toolset already exists in user config" } : { code: 0 };
       }
@@ -631,7 +636,7 @@ describe("Creator Toolset in each CLI", () => {
     const r = await local.addMcp("dee", "claude", [], 4123);
     expect(r.result.ok).toBe(true);
     const mcp = calls.filter((c) => c.includes(" mcp ")).map((c) => c.replace("/fake/bin/claude ", "").split(" ").slice(0, 3).join(" "));
-    expect(mcp).toEqual(["mcp add --transport", "mcp remove --scope", "mcp add --transport"]);
+    expect(mcp).toEqual(["mcp add-json --scope", "mcp remove --scope", "mcp add-json --scope"]);
   });
 
   it("a failed CLI is not listed as added, so its row offers the action again", async () => {
@@ -725,7 +730,7 @@ describe("Creator Toolset in each CLI", () => {
 
   it("writes the entry's header with the key in it, and Codex's key header under the entry", () => {
     const key = `ctk_${"b".repeat(48)}`;
-    expect(claudeMcpAdd(4123, key)).toContain(`Authorization: Bearer ${key}`);
+    expect(claudeMcpAdd(4123).join(" ")).not.toContain("Bearer");
     expect(codexWithKey('[mcp_servers.creator-toolset]\nurl = "x"\n', key)).toContain(`http_headers = { Authorization = "Bearer ${key}" }`);
   });
 });

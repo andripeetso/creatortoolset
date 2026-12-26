@@ -130,6 +130,10 @@ NODE_VERSION=v22.23.4
 NODE_SHA=c9e1dbc748b33ed2d14f42445191ecaf14c56259c7a9a26d0042c49ec2b66428
 server="$app/Contents/Resources/server"
 mkdir -p "$server/bin" "$server/runtime"
+# Headless project profiles use the bundled Node and the same skill projection as the server.
+mkdir -p "$server/scripts" "$server/apps/captions/contracts"
+cp "$repo/scripts/ct-context.mjs" "$repo/scripts/ct-context-harness.mjs" "$server/scripts/"
+cp "$captions/contracts/skill-markdown.mjs" "$captions/contracts/reference-links.mjs" "$server/apps/captions/contracts/"
 
 # CT_PLUGIN_HOST=1: the build lists every module of the app (scripts/plugins.mjs), so a plug-in from the person's own
 # plug-ins folder, built by itself on their Mac, can use the app's one copy of each (api/lib/folder-plugins.ts)

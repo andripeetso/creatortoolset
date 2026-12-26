@@ -1,5 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
+import { env } from "./env";
+import { createHash, randomUUID } from "node:crypto";
 import { accessSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1385,14 +1386,35 @@ export async function connectCli(username: string, id: Driver, home = os.homedir
 
 /* ---- Creator Toolset in each CLI ---- */
 
-/** `claude mcp add` for this server on this Mac, for every project of the person's (user scope), as an argument list. */
-export function claudeMcpAdd(port: number, key: string): string[] {
-  return ["mcp", "add", "--transport", "http", "--scope", "user", MCP_NAME, `http://127.0.0.1:${port}/api/mcp`, "--header", `Authorization: Bearer ${key}`];
+/** Private, per-app credential. The host gets a helper path, never a key on its command line. */
+export const headlessFile = (id: CliId) => path.resolve(env.dataDir, "headless", MCP_NAME + "-" + id + ".json");
+export function claudeMcpAdd(port: number): string[] {
+  const headersHelper = "cat '" + headlessFile("claude").replaceAll("'", "'\\''") + "'";
+  return ["mcp", "add-json", "--scope", "user", MCP_NAME, JSON.stringify({ type: "http", url: `http://127.0.0.1:${port}/api/mcp`, headersHelper })];
 }
 
-/** The same, typed into a terminal: each argument with a space in quotes. */
-export const shellLine = (bin: string, args: string[]) =>
-  [bin, ...args].map((a) => (/[^\w@%+=:,./-]/.test(a) ? `"${a}"` : a)).join(" ");
+/** A launch command carries only the path to the credential that Headless access already installed. */
+export function projectLaunch(id: CliId, port: number, workspace: string, capture: "links" | "prompts" | "off") {
+  const helper = ["scripts/ct-context.mjs", "../../scripts/ct-context.mjs"].map(s => path.resolve(s)).find(f => existsSync(f));
+  if (!helper || !existsSync(headlessFile(id))) return undefined;
+  const quote = (v: string) => "'" + v.replaceAll("'", "'\\''") + "'";
+  const cli = quote(process.execPath) + " " + quote(helper);
+  const identity = createHash("sha256").update(JSON.stringify([MCP_NAME, port, workspace, id])).digest("hex").slice(0, 16);
+  return [
+    `profile="$HOME/.config/creator-toolset/projects/${identity}-$(pwd -P | cksum | cut -d ' ' -f1)"`,
+    `${cli} connect "$profile" --client ${id} --root "$PWD" --server http://127.0.0.1:${port} --workspace ${quote(workspace)} --key-file ${quote(headlessFile(id))} --capture ${capture} &&`,
+    `${cli} launch "$profile"`,
+  ].join("\n");
+}
+
+function savePrivate(file: string, contents: string) {
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = file + "." + randomUUID();
+  try {
+    writeFileSync(tmp, contents, { mode: 0o600, flag: "wx" });
+    renameSync(tmp, file);
+  } finally { rmSync(tmp, { force: true }); }
+}
 
 /** `codex mcp add` for this server: Codex 0.40+ takes an address; the key goes into its config (codexWithKey). */
 export const codexMcpAdd = (port: number): string[] => ["mcp", "add", MCP_NAME, "--url", `http://127.0.0.1:${port}/api/mcp`];
@@ -1401,12 +1423,26 @@ export const codexMcpAdd = (port: number): string[] => ["mcp", "add", MCP_NAME, 
  * Codex's config.toml with the key header on this server's entry. `codex mcp add` takes a key only from an
  * environment variable, so it goes in as `http_headers` right under the header.
  */
-export function codexWithKey(toml: string, key: string): string {
-  const head = `[mcp_servers.${MCP_NAME}]`;
-  const lines = toml.split("\n").filter((l) => !/^http_headers\s*=.*ctk_/.test(l)); // an earlier key of ours
-  const at = lines.findIndex((l) => l.trim() === head);
+export function codexWithKey(toml: string, key: string, port?: number): string {
+  const lines = toml.split("\n");
+  const at = lines.findIndex(l => l.trim() === `[mcp_servers.${MCP_NAME}]`);
   if (at < 0) throw new Error("Codex didn't save the server");
-  lines.splice(at + 1, 0, `http_headers = { Authorization = "Bearer ${key}" }`);
+  let updated = false;
+  let address = false;
+  for (let i = at + 1; i < lines.length && !lines[i]!.trim().startsWith("["); i++) {
+    const line = lines[i]!;
+    if (port && /^\s*url\s*=/.test(line)) {
+      lines[i] = `url = "http://127.0.0.1:${port}/api/mcp"`;
+      address = true;
+    }
+    if (!/^\s*http_headers\s*=/.test(line)) continue;
+    const auth = /((?:^|[{,])\s*"?Authorization"?\s*=\s*)"Bearer ctk_[^"]*"/i;
+    if (!auth.test(line)) throw new Error("Check the custom headers on this connection before replacing it.");
+    lines[i] = line.replace(auth, `$1"Bearer ${key}"`);
+    updated = true;
+  }
+  if (port && !address) throw new Error("Check the address on this connection.");
+  if (!updated) lines.splice(at + 1, 0, `http_headers = { Authorization = "Bearer ${key}" }`);
   return lines.join("\n");
 }
 
@@ -1419,12 +1455,12 @@ const reason = (out: Out | null, key: string): string => {
 /** Writes this server's entry, with `key`, into one CLI. A claude entry refused as existing is removed and added again. */
 async function writeEntry(id: CliId, key: string, port: number): Promise<void> {
   if (id === "claude") {
-    const first = await runCli("claude", claudeMcpAdd(port, key), 30_000);
+    const first = await runCli("claude", claudeMcpAdd(port), 30_000);
     if (first?.code === 0) return;
     if (first && /already exists/i.test(first.stdout + first.stderr)) {
       // refused by name: only now is the old entry removed, then the new one added
       await runCli("claude", ["mcp", "remove", "--scope", "user", MCP_NAME], 30_000);
-      const again = await runCli("claude", claudeMcpAdd(port, key), 30_000);
+      const again = await runCli("claude", claudeMcpAdd(port), 30_000);
       if (again?.code === 0) return;
       throw new Error(reason(again, key));
     }
@@ -1439,10 +1475,9 @@ async function writeEntry(id: CliId, key: string, port: number): Promise<void> {
       if (r?.code !== 0) throw new Error(reason(r, key));
       toml = readFileSync(file, "utf8");
     }
-    // the new file is written beside the old one and renamed over it: the old entry is never gone before the new one exists
-    const tmp = `${file}.tmp-${process.pid}`;
-    writeFileSync(tmp, codexWithKey(toml, key), { mode: 0o600 });
-    renameSync(tmp, file);
+    const next = codexWithKey(toml, key, port);
+    if (readFileSync(file, "utf8") !== toml) throw new Error("Codex settings changed. Retry the connection.");
+    savePrivate(file, next);
     return;
   }
   throw new Error("Creator Toolset isn't added to Gemini CLI in this release.");
@@ -1468,7 +1503,13 @@ export async function addMcp(username: string, id: CliId, mcpTo: CliId[], port: 
   const earlier = (user.aiKeys ?? []).filter((k) => k.name === NAMES[id]);
   const { id: keyId, key } = newAiKey(user, NAMES[id]);
   try {
-    await writeEntry(id, key, port);
+    const file = headlessFile(id);
+    const pending = file + "." + randomUUID();
+    try {
+      savePrivate(pending, JSON.stringify({ Authorization: "Bearer " + key }));
+      await writeEntry(id, key, port);
+      renameSync(pending, file);
+    } finally { rmSync(pending, { force: true }); }
   } catch (e) {
     dropAiKey(user, keyId);
     return { result: { ok: false, added: [], failed: [{ id, message: `Creator Toolset couldn't be added to ${NAMES[id]}: ${plainError(errText(e)).message}` }] }, mcpTo: others };

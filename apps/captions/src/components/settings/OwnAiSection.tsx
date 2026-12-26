@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { CliId, LocalAiRow, LocalAiView } from "@contracts/local-ai";
 import { KeyRound } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -64,13 +64,22 @@ const NAME = "creator-toolset";
 
 /** What to paste into Terminal for one AI app: it adds this server to that app, with the key in it. Pure, so it is tested. */
 export function commandFor(app: AiApp, url: string, key: string): string {
-  if (app === "claude")
+  if (app === "claude") {
+    const file = '"$HOME/.config/creator-toolset/creator-toolset-claude.json"';
+    const entry = JSON.stringify({ type: "http", url, headersHelper: "cat " + file });
     return [
+      `(umask 077 && mkdir -p "$HOME/.config/creator-toolset" && cat > ${file} <<'EOF'`,
+      JSON.stringify({ Authorization: "Bearer " + key }),
+      "EOF",
+      `) && chmod 600 ${file} && (`,
       `claude mcp remove --scope user ${NAME} 2>/dev/null`,
-      `claude mcp add --transport http --scope user ${NAME} ${url} --header "Authorization: Bearer ${key}"`,
+      `claude mcp add-json --scope user ${NAME} '${entry.replaceAll("'", "'\\''")}'`,
+      ")",
     ].join("\n");
+  }
   if (app === "codex")
     return [
+      `mkdir -p ~/.codex && touch ~/.codex/config.toml && chmod 600 ~/.codex/config.toml`,
       `codex mcp remove ${NAME} >/dev/null 2>&1`,
       `cat >> ~/.codex/config.toml <<'EOF'`,
       ``,
@@ -242,6 +251,26 @@ export function LocalAppRow({ row, aiKey, onDone, onDisconnect }: { row: LocalAi
     }
   };
 
+  const [command, setCommand] = useState<string>();
+  const [loading, setLoading] = useState(false);
+  const currentRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => currentRequest.current?.abort(), [row.id, aiKey?.id]);
+  const project = async (capture: "links" | "prompts" | "off") => {
+    setFailed(null);
+    setCommand(undefined);
+    const controller = new AbortController();
+    currentRequest.current = controller;
+    setLoading(true);
+    try {
+      const response = await fetch(`/api/setup/ai/project?id=${row.id}&capture=${capture}`, { signal: controller.signal });
+      const data = await json<{ command: string }>(response);
+      if (!controller.signal.aborted) setCommand(data.command);
+    } catch (e) {
+      if (!controller.signal.aborted) setFailed(msg(e));
+    } finally {
+      if (currentRequest.current === controller) setLoading(false);
+    }
+  };
   const version = shortVersion(row.version);
   const subtitle =
     step === "connected" && aiKey ? usedText(aiKey)
@@ -249,24 +278,38 @@ export function LocalAppRow({ row, aiKey, onDone, onDisconnect }: { row: LocalAi
     : step === "signin" ? "Needs sign-in"
     : version ? `Version ${version}` : undefined;
   return (
-    <ListRow
-      icon={<ProviderLogo driver={row.id} className="size-4" />}
-      title={row.name}
-      subtitle={subtitle}
-      status={failed ? <Status tone="broken">{failed}</Status> : undefined}
-      actions={
-        step === "connected" && aiKey ? (
-          <>
-            <InUse>Installed</InUse>
-            <DisconnectMenu k={aiKey} onDisconnect={onDisconnect} />
-          </>
-        ) : step !== "connected" ? (
-          <Button size="sm" disabled={!!busy} onClick={() => void go(step)}>
-            {busy ? STEP_LABEL[busy][1] : failed ? "Retry" : STEP_LABEL[step][0]}
-          </Button>
-        ) : null
-      }
-    />
+    <div>
+      <ListRow
+        icon={<ProviderLogo driver={row.id} className="size-4" />}
+        title={row.name}
+        subtitle={subtitle}
+        status={failed ? <Status tone="broken">{failed}</Status> : undefined}
+        actions={
+          step === "connected" && aiKey ? (
+            <>
+              <InUse>Installed</InUse>
+              <DisconnectMenu k={aiKey} onDisconnect={onDisconnect} />
+            </>
+          ) : step !== "connected" ? (
+            <Button size="sm" disabled={!!busy} onClick={() => void go(step)}>
+              {busy ? STEP_LABEL[busy][1] : failed ? "Retry" : STEP_LABEL[step][0]}
+            </Button>
+          ) : null
+        }
+      />
+      {step === "connected" && row.mcp === "added" && (
+        <details className="px-4 pb-3 text-sm" onToggle={e => { if (!e.currentTarget.open) { currentRequest.current?.abort(); setCommand(undefined); } }}>
+          <summary className="cursor-pointer text-muted-foreground">Project connection</summary>
+          <p className="my-2">Choose what to save from prompts in this workspace, then run the command in the project folder.</p>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="outline" disabled={loading} onClick={() => void project("off")}>No capture</Button>
+            <Button size="sm" variant="outline" disabled={loading} onClick={() => void project("links")}>Links only</Button>
+            <Button size="sm" variant="outline" disabled={loading} onClick={() => void project("prompts")}>Full prompts</Button>
+          </div>
+          {command && <CopyBox text={command} />}
+        </details>
+      )}
+    </div>
   );
 }
 

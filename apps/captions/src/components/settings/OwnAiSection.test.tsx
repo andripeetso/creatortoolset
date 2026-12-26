@@ -22,7 +22,12 @@ it("on this computer the button does the next thing: sign in, update, install", 
 it("Claude Code: one paste replaces an earlier entry and adds this server with its key", () => {
   const cmd = commandFor("claude", url, key);
   expect(cmd).toContain("claude mcp remove --scope user creator-toolset");
-  expect(cmd).toContain(`claude mcp add --transport http --scope user creator-toolset ${url} --header "Authorization: Bearer ${key}"`);
+  expect(cmd).toContain("chmod 600");
+  expect(cmd).toContain(JSON.stringify({ Authorization: "Bearer " + key }));
+  const install = cmd.split("\n").find(line => line.startsWith("claude mcp add-json"));
+  expect(install).toContain(url);
+  expect(install).toContain("headersHelper");
+  expect(install).not.toContain(key);
 });
 
 it("Codex: the entry goes into its config with the key as a header", () => {

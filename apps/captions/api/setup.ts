@@ -11,7 +11,7 @@ import { publicApifyStatus, readApify } from "./lib/instagram/apify";
 import { deviceEmbeds } from "./lib/device-embed";
 import { availableEngines } from "./lib/speech";
 import { agyProgress, removeAgy } from "./lib/antigravity";
-import { accountFolder, addMcp, connectCli, installCli, localAiView, planOf, setsUp, signIn, updateCli, CLI_IDS, MAC_ONLY, OTHER_AIS } from "./lib/local-ai";
+import { accountFolder, addMcp, projectLaunch, connectCli, installCli, localAiView, planOf, setsUp, signIn, updateCli, CLI_IDS, MAC_ONLY, OTHER_AIS } from "./lib/local-ai";
 import { pluginsOffIn } from "./lib/plugin-workspaces";
 import { getWorkspace, ownedProjects } from "./lib/workshop/workspace";
 import { ensureLibrary, mediaReady } from "./library/access";
@@ -281,6 +281,21 @@ setupApp.post("/ai/update", async (c) => {
   const id = ((await c.req.json().catch(() => null)) as { id?: unknown } | null)?.id;
   if (!canUpdateProgram(id)) return c.json({ error: "Pick a program this Mac can update" }, 400);
   return c.json(await updateCli(id));
+});
+
+/** Optional project launch through an installed connection. No credential or prompt is returned. */
+setupApp.get("/ai/project", async c => {
+  const user = c.get("user");
+  if (!ownComputer(user)) return c.json({ error: MAC_ONLY }, 403);
+  const id = cliOf(c.req.query("id"));
+  const capture = c.req.query("capture") ?? "off";
+  const workspace = await currentWorkspaceId(user);
+  if (!id || id === "gemini" || !workspace || !mcpToOf(user.username).includes(id) ||
+      (capture !== "links" && capture !== "prompts" && capture !== "off"))
+    return c.json({ error: "Pick a workspace and an installed app." }, 400);
+  const command = projectLaunch(id, port(), workspace, capture);
+  if (!command) return c.json({ error: "Reconnect this app with the latest Creator Toolset." }, 409);
+  return c.json({ command, workspace });
 });
 
 setupApp.post("/ai/mcp", async (c) => {
