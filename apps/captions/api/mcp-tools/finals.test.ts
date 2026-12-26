@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AssistantView } from "../../contracts/assistant";
 import type { Design } from "../../contracts/design";
 import type { Piece } from "../../contracts/library";
@@ -12,7 +12,8 @@ process.env.APP_SECRET = "mcp-finals-secret";
 
 const { createUser, newApiKey } = await import("../users");
 const app = (await import("../boot")).default;
-const { libraryDb } = await import("../library/db");
+const { libraryDb, blobs } = await import("../library/db");
+const { saveAccounts, patchAccount } = await import("../lib/connectors/store");
 const { indexAsset } = await import("../library/query");
 const { addToFinals } = await import("../library/finals");
 const { pairDevice } = await import("../lib/devices");
@@ -448,5 +449,63 @@ describe("finals_add", () => {
       error: true,
       text: "Give either design or versions, not both.",
     });
+  });
+});
+
+describe("finals_publish approval", () => {
+  it("stops a pending approval if the video is replaced in the same Finals item", async () => {
+    const pid = await final("In place", "V1A");
+    const original = (await onPage(pid)).items[0]!;
+    const replacement = (await onPage(KEPT)).items[0]!;
+    saveAccounts("ana", [{ platform: "instagram", platformId: "replaced", handle: "rolls", via: "login", token: "page" }]);
+    const t = await turn("Publish this Reel");
+    await tool(t.token, "finals_publish", { piece: pid, accounts: ["@rolls"] });
+    await t.end();
+    const card = (await lastReply()).confirms![0]!;
+    await site(anaCookie, `/api/library/${LIB}/pieces/${pid}/items/${original.id}`, "PATCH", { versionId: replacement.versionId });
+    await site(anaCookie, `/api/assistant/confirms/${card.id}`, "POST", { yes: true });
+    expect((await lastReply()).confirms![0]).toMatchObject({ status: "failed", result: expect.stringContaining("video changed") });
+    expect((await tool(anaKey, "finals_publish", { piece: pid })).value.published).toEqual([]);
+  });
+
+  it("uses the caption, version and account shown on the card even if the winner and handle change", async () => {
+    const pid = await final("Slow roll", "V1A");
+    await final("Slow roll", "V1B");
+    const [a, b] = (await onPage(pid)).items;
+    const caption = "A long description\n" + "Step by step. ".repeat(30) + "The end.";
+    const edit = (id: string, body: unknown) => site(anaCookie, `/api/library/${LIB}/pieces/${pid}/items/${id}`, "PATCH", body);
+    await edit(a!.id, { winner: true, postDescription: caption });
+    saveAccounts("ana", [{ platform: "instagram", platformId: "ig1", handle: "tinyacrobatics", via: "login", token: "page" }]);
+    const file = path.join(process.env.DATA_DIR!, "source.mp4");
+    writeFileSync(file, "video");
+    await blobs.put("k", file);
+    const sent: { url: string; body: unknown }[] = [];
+    vi.stubEnv("PUBLIC_ORIGIN", "https://studio.example.com");
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      sent.push({ url, body: JSON.parse(String(init.body)) });
+      return Response.json({ error: { message: "test complete" } }, { status: 400 });
+    });
+    try {
+      const t = await turn("Publish the winner as an automatic trial");
+      const asked = await tool(t.token, "finals_publish", { piece: pid, accounts: ["@tinyacrobatics"], trial: "auto" });
+      expect(asked.text).toContain("Asked the user");
+      await t.end();
+      const card = (await lastReply()).confirms![0]!;
+      expect(card.question).toContain("automatic sharing");
+      expect(card.question).toContain(caption);
+      expect(card.doneLabel).toContain("Check Finals");
+      expect(sent).toEqual([]);
+      await edit(b!.id, { winner: true });
+      await edit(a!.id, { postDescription: "A different caption" });
+      patchAccount("ana", "instagram:ig1", { handle: "renamed" });
+      saveAccounts("ana", [{ platform: "instagram", platformId: "ig2", handle: "tinyacrobatics", via: "login", token: "other" }]);
+      await site(anaCookie, `/api/assistant/confirms/${card.id}`, "POST", { yes: true });
+      await vi.waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).toMatchObject({ url: expect.stringMatching(/\/ig1\/media$/), body: { caption, trial_params: { graduation_strategy: "SS_PERFORMANCE" } } });
+      expect((await tool(anaKey, "finals_publish", { piece: pid })).value.published).toMatchObject([{ version: a!.id, state: "failed" }]);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
   });
 });

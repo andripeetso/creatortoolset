@@ -27,9 +27,10 @@ it("publishes the version as a trial reel on the workspace's one account, and sh
   });
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
-  await act(async () => root.render(<PublishRow libraryId="lib" pieceId="pce" itemId="i1" text="Roll slowly" disabled={false} />));
+  await act(async () => root.render(<PublishRow libraryId="lib" pieceId="pce" itemId="i1" versionId="v1" text="Roll slowly" disabled={false} />));
   const press = (name: string) => act(async () => [...document.querySelectorAll("button")].filter((b) => b.textContent?.trim() === name).at(-1)!.click());
   await press("Publish");
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("hasn’t been verified");
   const audience = document.querySelector("select")!;
   const page = [...document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].at(-1)!;
   await act(async () => page.click());
@@ -42,7 +43,33 @@ it("publishes the version as a trial reel on the workspace's one account, and sh
   });
   expect(page.disabled).toBe(true);
   await press("Publish");
-  expect(sent).toEqual([{ accounts: ["instagram:ig1"], caption: "Roll slowly", trial: "manual" }]);
+  expect(sent).toEqual([{ accounts: ["instagram:ig1"], versionId: "v1", caption: "Roll slowly", trial: "manual" }]);
   expect(host.textContent).toContain("Publishing · Trial reel");
   act(() => root.unmount());
+  host.remove();
+});
+
+it("recovers from a failed load and warns before reusing an account with an uncertain post", async () => {
+  const view: PublishView = {
+    accounts: [{ key: "instagram:ig1", platform: "instagram", handle: "tinyacrobatics", here: true, publishingPermission: "granted" }],
+    publications: [{ id: "p", itemId: "i1", account: "instagram:ig1", platform: "instagram", handle: "tinyacrobatics", state: "unconfirmed", at: 1 }],
+  };
+  vi.stubGlobal("fetch", vi.fn().mockRejectedValueOnce(new Error("Disconnected")).mockImplementation(async () => Response.json(view)));
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  await act(async () => root.render(<PublishRow libraryId="lib" pieceId="pce" itemId="i1" versionId="v1" text="" disabled={false} />));
+  expect(host.textContent).toContain("Could not check publishing");
+  await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === "Retry")!.click());
+  expect(host.textContent).toContain("Check the account");
+  await act(async () => host.querySelector("button")!.click());
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("may already be live");
+  await act(async () => {
+    view.accounts = [];
+    window.dispatchEvent(new Event("focus"));
+    await new Promise((resolve) => setTimeout(resolve, 350));
+  });
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("disconnected");
+  expect([...document.querySelectorAll("button")].filter((b) => b.textContent === "Publish").at(-1)?.disabled).toBe(true);
+  act(() => root.unmount());
+  host.remove();
 });

@@ -557,7 +557,7 @@ const PieceRow = memo(function PieceRow({
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm font-medium">{over ? "Stack into this piece" : piece.label}</span>
         <span className="mt-0.5 block truncate text-xs text-zinc-500">
-          {versions} {versions === 1 ? noun : `${noun}s`} · {posted ? "Posted" : "Not posted"}
+          {versions} {versions === 1 ? noun : `${noun}s`} · {posted ? "Posted" : "No saved posts"}
         </span>
       </span>
       {!posted && work?.status === "toPost" && <span className="shrink-0 rounded bg-emerald-600/90 px-1.5 py-0.5 text-[11px] font-medium text-white">Ready to post</span>}
@@ -643,7 +643,7 @@ const PieceCard = memo(function PieceCard({
       </div>
       <div className="px-2 py-1.5 sm:px-3 sm:py-2.5">
         <p className="truncate text-xs font-medium sm:text-sm">{piece.label}</p>
-        <p className="mt-0.5 truncate text-[10px] text-zinc-500 sm:text-xs">{posted ? "Posted" : "Not posted"}</p>
+        <p className="mt-0.5 truncate text-[10px] text-zinc-500 sm:text-xs">{posted ? "Posted" : "No saved posts"}</p>
         {description && <p className="mt-1 line-clamp-2 text-[10px] text-zinc-400 sm:text-xs">{description}</p>}
       </div>
     </CardLink>

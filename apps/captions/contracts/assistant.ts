@@ -270,6 +270,8 @@ export interface AssistantConfirm {
   /** The buttons' words when Yes / No would read wrong. */
   yes?: string;
   no?: string;
+  /** What the confirmed call started when its work continues in the background. */
+  doneLabel?: string;
 }
 
 /** A key the assistant asked for (ask_secret): shown as a password box in the dock. */

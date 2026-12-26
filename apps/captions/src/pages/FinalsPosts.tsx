@@ -154,7 +154,7 @@ export function PostsCard({
     <Card
       icon={Send}
       title="Posts"
-      status={posts.length ? `Posted on ${[...new Set(posts.map((p) => platformLabel(p.platform)))].join(", ")}` : "Not posted"}
+      status={posts.length ? `Posted on ${[...new Set(posts.map((p) => platformLabel(p.platform)))].join(", ")}` : "No saved posts"}
       actions={
         !adding && (
           <>
@@ -177,7 +177,9 @@ export function PostsCard({
     >
       {(posts.length > 0 || adding || hinting || (video && !readOnly)) && (
         <>
-          {video && !readOnly && <PublishRow libraryId={libraryId} pieceId={piece.id} itemId={item.id} text={text} disabled={locked} />}
+          {video && item.versionId && !readOnly && (
+            <PublishRow key={item.versionId} libraryId={libraryId} pieceId={piece.id} itemId={item.id} versionId={item.versionId} text={text} disabled={locked} />
+          )}
           {posts.map((p) => (
             <div key={p.id} className="flex items-center gap-2 text-sm">
               <span className="shrink-0">{platformLabel(p.platform)}</span>

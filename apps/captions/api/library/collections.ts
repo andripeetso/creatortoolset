@@ -1370,10 +1370,10 @@ collectionApp.delete("/:id/pieces/:pid/items/:iid", async (c) => {
   return c.json(pieceOf(next));
 });
 
-/** One more place an item went. A link fills the item's "posted, no link yet" row on that platform instead of adding a second one, and is never added twice. */
-export function savePosting(itemId: string, platform: string, url: string | null, username: string): void {
+/** A manual link can fill an earlier "posted, no link yet" row. A newly published Reel is a separate post. */
+export function savePosting(itemId: string, platform: string, url: string | null, username: string, mode: "manual" | "published"): void {
   if (url && db().prepare("SELECT 1 FROM postings WHERE piece_item_id = ? AND url = ?").get(itemId, url)) return;
-  const empty = url ? (db().prepare("SELECT id FROM postings WHERE piece_item_id = ? AND platform = ? AND url IS NULL ORDER BY id LIMIT 1").get(itemId, platform) as { id: number } | undefined) : undefined;
+  const empty = mode === "manual" && url ? (db().prepare("SELECT id FROM postings WHERE piece_item_id = ? AND platform = ? AND url IS NULL ORDER BY id LIMIT 1").get(itemId, platform) as { id: number } | undefined) : undefined;
   if (empty) db().prepare("UPDATE postings SET url = ? WHERE id = ?").run(url, empty.id);
   else db().prepare("INSERT INTO postings (piece_item_id, platform, url, posted_at, created_by) VALUES (?, ?, ?, ?, ?)").run(itemId, platform, url, Date.now(), username);
 }
@@ -1390,7 +1390,7 @@ collectionApp.post("/:id/pieces/:pid/items/:iid/postings", async (c) => {
   if (!platform) return c.json({ error: "A platform is needed", code: "invalid" }, 400);
   const url = typeof body?.url === "string" && body.url.trim() ? body.url.trim().slice(0, 500) : null;
   if (url && !/^https?:\/\//.test(url)) return c.json({ error: "A posting link starts with http:// or https://", code: "invalid" }, 400);
-  savePosting(item.id, platform, url, user.username);
+  savePosting(item.id, platform, url, user.username, "manual");
   return c.json(pieceOf(piece), 201);
 });
 

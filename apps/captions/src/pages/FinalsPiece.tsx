@@ -605,7 +605,7 @@ export function PieceEditor({
           />
           <p className="mt-0.5 flex items-center gap-1.5 text-xs text-zinc-500">
             <span className={cn("rounded px-1.5 py-0.5 text-[11px] font-medium", KIND_BADGE[kind])}>{KIND_LABEL[kind]}</span>
-            {piece.items.length} {piece.items.length === 1 ? noun : `${noun}s`} · {posted ? "Posted" : "Not posted"}
+            {piece.items.length} {piece.items.length === 1 ? noun : `${noun}s`} · {posted ? "Posted" : "No saved posts"}
           </p>
         </div>
         {piece.items.length > 0 && (

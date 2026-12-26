@@ -55,7 +55,7 @@ function Confirm({ q, onView }: { q: AssistantConfirm; onView: (v: AssistantView
           <CircleHelp className="size-3.5" />
         </span>
         <div className="min-w-0 flex-1">
-          <p className="text-sm font-medium text-foreground">{q.question}</p>
+          <p className="max-h-64 overflow-y-auto text-sm font-medium whitespace-pre-wrap break-words text-foreground">{q.question}</p>
           {q.skill && <p className="text-xs text-muted-foreground">{q.skill.suggested ? "Suggestion" : "Personal skill"} · {q.skill.scope}</p>}
           {q.skill && waiting && review && (
             <FormDialog open wide title={q.question} description={`Personal Assistant skill · ${q.skill.scope}`}
@@ -104,7 +104,7 @@ function Confirm({ q, onView }: { q: AssistantConfirm; onView: (v: AssistantView
             <p className="mt-1.5 flex items-start gap-1 text-xs text-muted-foreground">
               {q.status === "done" ? (
                 <>
-                  <Check className="size-3.5 shrink-0 text-emerald-500" /> {q.skill ? q.result : "Done"}
+                  <Check className="size-3.5 shrink-0 text-emerald-500" /> {q.skill ? q.result : q.doneLabel ?? "Done"}
                 </>
               ) : q.status === "no" ? (
                 <>Skipped</>

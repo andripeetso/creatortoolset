@@ -11,6 +11,7 @@ import { PieceEditor } from "./FinalsPiece";
 
 vi.mock("@/lib/library", async (real) => ({
   ...(await real<typeof import("@/lib/library")>()),
+  getPublish: async () => ({ accounts: [], publications: [] }),
   uploadFile: vi.fn(),
   getAsset: vi.fn(),
   addPieceItem: vi.fn(),
