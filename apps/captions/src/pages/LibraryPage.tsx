@@ -1094,13 +1094,17 @@ export default function LibraryPage() {
     picks.clear();
     replaceCards(done);
   };
-  const downloadLabel = (cards: AssetCard[]) => cards.length === 1 ? clipDownload(cards[0]!).label
-    : cards.some(needsProxyDownload) ? "Download with proxies" : "Download";
-  const download = (cards: AssetCard[]) => {
-    if (!libId || !cards.length) return;
-    const href = cards.length === 1 ? clipDownload(cards[0]!).href
-      : libraryZipUrl(libId, cards.map((a) => a.id)) + (cards.some(needsProxyDownload) ? "&includeProxies=1" : "");
-    void saveChecked(href).then((said) => said && setError(said));
+  const downloadMoves = (cards: AssetCard[]) => {
+    const single = cards.length === 1 ? clipDownload(cards[0]!) : null;
+    const proxies = !single && cards.some(needsProxyDownload);
+    return {
+      downloadLabel: single?.label ?? (proxies ? "Download with proxies" : "Download"),
+      download: () => {
+        if (!libId || !cards.length) return;
+        const href = single?.href ?? libraryZipUrl(libId, cards.map((a) => a.id)) + (proxies ? "&includeProxies=1" : "");
+        void saveChecked(href).then((said) => said && setError(said));
+      },
+    };
   };
   const redo = (cards: AssetCard[], kind: string) => {
     if (!libId || !library) return;
@@ -1169,8 +1173,7 @@ export default function LibraryPage() {
           open: () => openClip(a),
           reprocess: carried(a).some(isBroken) ? () => reprocessMany(carried(a)) : undefined,
           share: () => setSharing(a),
-          downloadLabel: downloadLabel(carried(a)),
-          download: () => download(carried(a)),
+          ...downloadMoves(carried(a)),
           copyLink: () => void copyLink(a),
           move: (to) => void move(carried(a).map((x) => x.id), to),
           folder: smart ? undefined : () => void folderWith(carried(a).map((x) => x.id)),
@@ -1702,8 +1705,7 @@ export default function LibraryPage() {
           tags={tags}
           redo={redoKinds(library.settings)}
           on={{
-            downloadLabel: downloadLabel(pickedCards),
-            download: () => download(pickedCards),
+            ...downloadMoves(pickedCards),
             move: (to) => void move(pickedCards.map((a) => a.id), to),
             tag: (t) => void tagMany(pickedCards, t),
             reprocess: pickedCards.some(isBroken) ? () => reprocessMany(pickedCards) : undefined,

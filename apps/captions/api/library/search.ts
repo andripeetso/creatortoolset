@@ -1,4 +1,6 @@
 import { Hono, type Context } from "hono";
+import { DOWNLOAD_KEYS_SQL } from "./availability";
+import { downloadKind } from "./upload-gate";
 import { turnVersion } from "./turn";
 import { emitEvent } from "../lib/events";
 import { learnSoon } from "./learn";
@@ -161,13 +163,15 @@ export function assetDetail(libraryId: string, assetId: string, user?: Pick<Sess
     .get(assetId, libraryId) as CardRow | undefined;
   if (!row) return null;
   const rows = db()
-    .prepare("SELECT id, n, bytes, created_at AS createdAt, created_by AS createdBy, state, blurred_of, sha256, full_sha256 FROM asset_versions WHERE asset_id = ? ORDER BY n DESC")
-    .all(assetId) as unknown as (AssetDetail["versions"][number] & { blurred_of: string | null; sha256: string; full_sha256: string | null })[];
-  const versions = rows.map(({ blurred_of, sha256: _s, full_sha256: _f, ...v }) => {
+    .prepare(`SELECT id, n, bytes, created_at AS createdAt, created_by AS createdBy, state, blurred_of, sha256, full_sha256,
+      ${DOWNLOAD_KEYS_SQL} FROM asset_versions v WHERE asset_id = ? ORDER BY n DESC`)
+    .all(assetId) as unknown as (AssetDetail["versions"][number] & { blurred_of: string | null; sha256: string; full_sha256: string | null; originalKey: string | null; proxyKey: string | null })[];
+  const versions = rows.map<AssetDetail["versions"][number]>(({ blurred_of, sha256: _s, full_sha256: _f, originalKey, proxyKey, ...v }) => {
+    const download = downloadKind({ id: libraryId, versionId: v.id }, !!originalKey, !!proxyKey);
     const path = sourcePathFor(libraryId, v.id, user, device);
     // a blurred render names its original by SHA-256 (the computer that made it said so): that version, when it is in this clip
     const of = blurred_of ? rows.find((o) => !o.blurred_of && (o.full_sha256 === blurred_of || o.sha256 === blurred_of))?.id : undefined;
-    return { ...v, ...(blurred_of ? { blurred: true as const } : {}), ...(of ? { of } : {}), ...(path ? { path } : {}) };
+    return { ...v, download, ...(blurred_of ? { blurred: true as const } : {}), ...(of ? { of } : {}), ...(path ? { path } : {}) };
   });
   const collections = db()
     .prepare("SELECT c.id, c.name FROM collection_items i JOIN collections c ON c.id = i.collection_id WHERE i.asset_id = ? ORDER BY c.name")
@@ -194,6 +198,7 @@ export function assetDetail(libraryId: string, assetId: string, user?: Pick<Sess
   const timeline = timelineOf(db(), row.version_id);
   return {
     ...toCard(row),
+    ...(versions.find((v) => v.id === row.version_id)?.download === "proxy" ? { proxyOnly: true } : {}),
     versions,
     collections,
     jobs,

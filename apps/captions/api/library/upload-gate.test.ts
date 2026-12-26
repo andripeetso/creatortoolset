@@ -710,7 +710,7 @@ describe("A11: nothing streams an original under none (decision 5, R2)", () => {
   it("every file that streams or reads a server copy of a clip asks mayServe, or is named with its reason (PASS, OPEN)", () => {
     const streams = filesMatching("apps/captions/api", /mediaFile\(|serveBlob\(|localCopy\(|blobs\.locate\(/, /\.ts$/);
     expect(streams).toEqual(Object.keys(STREAMS).sort());
-    for (const [f, why] of Object.entries(STREAMS)) if (why.startsWith("mayServe")) expect(readFileSync(path.join(repo, f), "utf8"), f).toMatch(/mayServe\(|serveGate\(/);
+    for (const [f, why] of Object.entries(STREAMS)) if (why.startsWith("mayServe")) expect(readFileSync(path.join(repo, f), "utf8"), f).toMatch(/mayServe\(|serveGate\(|downloadKind\(/);
   });
 });
 
@@ -720,7 +720,7 @@ const STREAMS: Record<string, string> = {
   "apps/captions/api/library/routes.ts": "mayServe: GET /media/:versionId/:kind (serveGate); finishDirect hashes an upload just taken; serveBlob is asked by its callers",
   "apps/captions/api/library/publish.ts": "mayServe: the original a person publishes to their own social account; its open address lives only while the post is being made",
   "apps/captions/api/library/shares.ts": "mayServe: a shared link's media route (serveGate)",
-  "apps/captions/api/library/bulk.ts": "mayServe: the library's zip of originals (skips any the Upload refuses)",
+  "apps/captions/api/library/bulk.ts": "mayServe: downloadKind checks each original or requested proxy in the library zip",
   "apps/captions/api/library/collections.ts": "mayServe: pieces zip (Save all). PASS: the cover frame and cover picture are pictures",
   "apps/captions/api/mcp-tools/library.ts": "mayServe: media_look checks serveGate before reading a clip's play copy; thumb fallback is a derivative picture",
   "apps/captions/api/editor/voice.ts": "PASS: reads only a visible take's derived waveform JSON, never its original or proxy",

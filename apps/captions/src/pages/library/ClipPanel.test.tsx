@@ -642,12 +642,15 @@ it("saves the proxy and the whole timestamped transcript when the original is mi
   const missing = { ...card, proxyOnly: true as const, state: "missing" as const, onMac: "Studio", placeWord: { word: "missing" as const, computer: "Studio" }, proxy: { w: 1280, h: 720, server: true as const } };
   server.detail = {
     ...detail, ...missing, sourcePath: undefined,
+    versions: detail.versions.map((v) => ({ ...v, download: v.id === "v2" ? "proxy" : "original" })),
     transcript: { provider: "local", segments: [{ start: 83, end: 85, text: "First line" }, { start: 4262, end: 4263, text: "Last line" }] },
   };
   await open(false, true, missing);
-  const download = document.querySelector<HTMLAnchorElement>('a[download][href*="/proxy"]');
+  const download = document.querySelector<HTMLAnchorElement>('a[download][href*="/proxy"]:not([aria-label])');
   expect(download?.textContent).toContain("Download proxy");
   expect(download?.getAttribute("href")).toBe("/api/library/media/v2/proxy?download=1");
+  expect(document.querySelector('[aria-label="Download proxy version 2"]')?.getAttribute("href")).toBe("/api/library/media/v2/proxy?download=1");
+  expect(document.querySelector('[aria-label="Download version 1"]')?.getAttribute("href")).toBe("/api/library/media/v1/source");
   const save = [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Save transcript");
   await act(async () => save!.click());
   expect(downloadText).toHaveBeenCalledWith("Beach run transcript.txt", "[1:23] First line\n[71:02] Last line", "text/plain;charset=utf-8");

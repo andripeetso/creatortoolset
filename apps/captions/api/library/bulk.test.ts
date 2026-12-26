@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { AuthVars } from "../auth";
 
 // Many clips at once: the zip of their originals (what the caller may see, each named as it downloads alone), Redo on
@@ -12,7 +12,8 @@ const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
 mkdirSync(scratch, { recursive: true });
 const dir = mkdtempSync(path.join(scratch, "library-bulk-"));
 process.env.DATA_DIR = dir;
-const { libraryDb } = await import("./db");
+const { evictCache, isCachePinned } = await import("./storage/cache");
+const { blobs, libraryDb } = await import("./db");
 const { libraryApp } = await import("./routes");
 const { searchApp } = await import("./search");
 const { bulkApp, uniqueName } = await import("./bulk");
@@ -232,4 +233,66 @@ it("saves an explicitly requested proxy as a named MP4, alone or alongside origi
   expect(names(Buffer.from(await (await call("owner-z", "GET", zip)).arrayBuffer()))).toEqual(["Clip.mp4"]);
   const both = await call("owner-z", "GET", zip + "&includeProxies=1");
   expect(names(Buffer.from(await both.arrayBuffer()))).toEqual(["Clip.mp4", "Take (proxy).mp4"]);
+});
+
+it("offers only the allowed proxy when a library retains an original for processing", async () => {
+  seed("retained", "Notes", "private original");
+  const db = libraryDb();
+  const key = "libraries/lib_z/v/retained-v1/proxy";
+  writeFileSync(path.join(dir, "library", "blobs", key), "proxy content");
+  db.prepare("INSERT INTO derivatives (version_id, kind, storage_key, bytes) VALUES ('retained-v1', 'proxy', ?, 13)").run(key);
+  const upload = db.prepare("UPDATE libraries SET settings = json_set(settings, '$.upload', ?) WHERE id = 'lib_z'");
+  const get = (url: string) => call("owner-z", "GET", "/api/library/" + url);
+  const zip = "lib_z/zip?ids=retained";
+  upload.run("proxies");
+  try {
+    const page = await (await get("lib_z/assets")).json();
+    expect(page).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ id: "retained", proxyOnly: true })]) });
+    expect(await (await get("lib_z/assets/retained")).json()).toMatchObject({ proxyOnly: true, versions: [{ download: "proxy" }] });
+    expect((await get("media/retained-v1/source")).status).toBe(409);
+    expect((await get(zip)).status).toBe(404);
+    const copy = Buffer.from(await (await get(zip + "&includeProxies=1")).arrayBuffer());
+    expect(names(copy)).toEqual(["Notes (proxy).mp4"]);
+    expect(copy.includes("proxy content")).toBe(true);
+    expect(copy.includes("private original")).toBe(false);
+    upload.run("none");
+    expect((await get(zip + "&includeProxies=1")).status).toBe(404);
+    const detail = await (await get("lib_z/assets/retained")).json();
+    expect(detail).not.toHaveProperty("proxyOnly");
+    expect(detail).toMatchObject({ versions: [{ download: null }] });
+  } finally {
+    upload.run("all");
+  }
+});
+
+it("protects earlier ZIP entries from eviction and releases them on completion, cancellation or read failure", async () => {
+  const cache = path.join(dir, "small-cache");
+  const first = "libraries/lib_z/v/c1-v1/source";
+  const second = "libraries/lib_z/v/c2-v1/source";
+  const url = "/api/library/lib_z/zip?ids=c1,c2";
+  let loseFirst = false;
+  const copy = vi.spyOn(blobs, "localCopy").mockImplementation(async (key) => {
+    const file = path.join(cache, key);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, key);
+    await evictCache(cache, file, 1);
+    if (key === second && loseFirst) rmSync(path.join(cache, first));
+    return file;
+  });
+  const released = () => expect.poll(() => isCachePinned(first) || isCachePinned(second)).toBe(false);
+  try {
+    expect((await call("owner-z", "GET", url + "&check=1")).status).toBe(200);
+    expect(copy).not.toHaveBeenCalled();
+    const zip = await call("owner-z", "GET", url);
+    expect(isCachePinned(first)).toBe(true);
+    expect(names(Buffer.from(await zip.arrayBuffer()))).toHaveLength(2);
+    await released();
+    await (await call("owner-z", "GET", url)).body!.cancel();
+    await released();
+    loseFirst = true;
+    await expect((await call("owner-z", "GET", url)).arrayBuffer()).rejects.toThrow();
+    await released();
+  } finally {
+    copy.mockRestore();
+  }
 });

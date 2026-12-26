@@ -203,11 +203,21 @@ extension Shell {
         open.canChooseFiles = false
         open.canCreateDirectories = true
         open.prompt = "Choose"
+        var notes: [String] = []
+        if let old = DownloadLocation.chosen(), DownloadLocation.path() == nil {
+            notes.append("Existing downloads will stay on the disconnected drive at \(old). Reconnect it and choose that folder again to use them.")
+        }
+        let prior = DownloadLocation.previous()
+        if !prior.isEmpty {
+            notes.append("To use previous downloads, reconnect their drive and select the folder below.\n" + prior.joined(separator: "\n"))
+        }
+        if !notes.isEmpty { open.message = notes.joined(separator: "\n\n") }
         guard open.runModal() == .OK, let url = open.url else { return ["path": NSNull()] }
         // a disk event while the panel was open may have started one (from here on the main thread, none can start)
         if DownloadLocation.isMoving { return ["path": NSNull(), "error": "Your downloads are being moved. Try again in a minute."] }
         // the cache's files come along first (a kept proxy may be the only copy); the new folder is kept only once they are there
-        let moves = DownloadLocation.path().map { [(URL(fileURLWithPath: $0), url)] } ?? cacheRoots(into: url.path)
+        let from = DownloadLocation.path()
+        let moves = from.map { [(URL(fileURLWithPath: $0), url)] } ?? cacheRoots(into: url.path)
         do {
             for (root, to) in moves { try ProxyCacheMove.move(from: root, to: to) }
         } catch ProxyCacheMoveError.noSpace(let needed, let free) {
@@ -217,7 +227,7 @@ extension Shell {
         } catch {
             return ["path": NSNull(), "error": error.localizedDescription]
         }
-        UserDefaults.standard.set(url.path, forKey: DownloadLocation.key)
+        DownloadLocation.didChoose(url.path, movedFrom: from)
         locationMoved()
         return ["path": url.path]
     }

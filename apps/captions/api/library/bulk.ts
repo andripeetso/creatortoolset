@@ -1,9 +1,10 @@
-import { storedOriginal } from "./availability";
+import { DOWNLOAD_KEYS_SQL } from "./availability";
 import { hostingApp } from "./hosting";
 import { Hono } from "hono";
+import { createReadStream, type ReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import path from "node:path";
-import { Readable } from "node:stream";
+import type { Readable } from "node:stream";
 import { ZipFile } from "yazl";
 import type { AuthVars } from "../auth";
 import { notifyLibraryChanges } from "../lib/events";
@@ -11,8 +12,9 @@ import { libraryRole, mayWrite } from "./access";
 import { blobs, libraryDb, librarySetting } from "./db";
 import { enqueueJob } from "./jobs";
 import { downloadName, NOT_HERE, proxyDownloadName } from "./helpers";
-import { mediaFile, readerOf } from "./routes";
-import { mayServe } from "./upload-gate";
+import { readerOf } from "./routes";
+import { pinCache, unpinCache } from "./storage/cache";
+import { downloadKind } from "./upload-gate";
 import { assetRef, canSee } from "./sources";
 import { learnAll } from "./learn";
 import { lookable } from "./shots";
@@ -51,37 +53,86 @@ bulkApp.get("/:id/zip", async (c) => {
   const asked = [...new Set((c.req.query("ids") ?? "").split(",").filter(Boolean))];
   const ids = asked.slice(0, MAX_IDS);
   const includeProxies = c.req.query("includeProxies") === "1";
-  const files: { path: string; name: string }[] = [];
+  const check = c.req.query("check") !== undefined;
+  const files: { path: string; name: string; size: number; mtime: Date }[] = [];
   const taken = new Set<string>();
-  for (const id of ids) {
-    const a = db()
-      .prepare("SELECT a.current_version_id AS v, s.source_key AS key, s.mac_path FROM assets a JOIN asset_versions s ON s.id = a.current_version_id WHERE a.id = ? AND a.library_id = ? AND a.left_hidden_at IS NULL")
-      .get(id, libraryId) as { v: string; key: string; mac_path: string | null } | undefined;
-    if (!a || !(await canSee(viewer, assetRef(libraryId, id, a.v)))) continue;
-    // Only a selection that asks for recovery copies may include a proxy in place of a missing original.
-    const original = !a.mac_path && storedOriginal(a.v);
-    const key = original ? a.key : includeProxies ? mediaFile(a.v, "proxy")?.key : undefined;
-    if (!key || !(await mayServe({ id: libraryId, versionId: a.v }, original ? "original" : "proxy")).ok) continue;
-    // a file read where it is may be on a drive that is away: stat first, so one gone file never breaks the zip midway
-    const file = await blobs.localCopy(key).catch(() => null);
-    if (!file || !(await stat(file).catch(() => null))?.isFile()) continue;
-    files.push({ path: file, name: uniqueName(original ? downloadName(a.v) : proxyDownloadName(a.v), taken) });
+  const pinned = new Set<string>();
+  let reading: ReadStream | undefined;
+  const release = () => {
+    reading?.destroy();
+    for (const key of pinned) unpinCache(key);
+    pinned.clear();
+  };
+  const lookup = db().prepare(`SELECT v.id, ${DOWNLOAD_KEYS_SQL} FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
+    WHERE a.id = ? AND a.library_id = ? AND a.left_hidden_at IS NULL`);
+  let streaming = false;
+  try {
+    let count = 0;
+    for (const id of ids) {
+      const v = lookup.get(id, libraryId) as { id: string; originalKey: string | null; proxyKey: string | null } | undefined;
+      if (!v || !(await canSee(viewer, assetRef(libraryId, id, v.id)))) continue;
+      const kind = downloadKind({ id: libraryId, versionId: v.id }, !!v.originalKey, includeProxies && !!v.proxyKey);
+      if (!kind) continue;
+      const key = kind === "original" ? v.originalKey! : v.proxyKey!;
+      if (check) {
+        if (await blobs.stat(key).catch(() => null)) count++;
+        continue;
+      }
+      // A later download can evict an earlier copy before the ZIP has read it.
+      if (!pinned.has(key)) {
+        pinCache(key);
+        pinned.add(key);
+      }
+      const file = await blobs.localCopy(key).catch(() => null);
+      if (!file) continue;
+      const info = await stat(file).catch(() => null);
+      if (!info?.isFile()) continue;
+      files.push({ path: file, size: info.size, mtime: info.mtime, name: uniqueName(kind === "original" ? downloadName(v.id) : proxyDownloadName(v.id), taken) });
+    }
+    if (check ? !count : !files.length) return c.json({ error: NOT_HERE, code: "not_found" }, 404);
+    if (check) return c.json({ files: count, leftOut: ids.length - count, over: asked.length - ids.length });
+    const zip = new ZipFile();
+    const output = zip.outputStream as Readable;
+    zip.on("error", (err) => output.destroy(err));
+    output.once("close", release);
+    // Open only the current file so a cancelled response also closes its reader.
+    for (const f of files) {
+      zip.addReadStreamLazy(f.name, { compress: false, size: f.size, mtime: f.mtime }, (start) => {
+        if (output.destroyed) return;
+        reading = createReadStream(f.path);
+        reading.once("error", (err) => output.destroy(err));
+        start(null, reading);
+      });
+    }
+    zip.end();
+    // Cancellation can arrive before the first read, while the ZIP header is already buffered.
+    const chunks = output[Symbol.asyncIterator]();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        output.once("error", (err) => controller.error(err));
+      },
+      async pull(controller) {
+        const chunk = await chunks.next();
+        if (controller.desiredSize === null || controller.desiredSize === 0) return;
+        if (chunk.done) controller.close();
+        else controller.enqueue(chunk.value);
+      },
+      cancel() {
+        output.destroy();
+      },
+    });
+    const response = new Response(body, {
+      headers: {
+        "Content-Type": "application/zip",
+        "Content-Disposition": `attachment; filename="Media Library ${files.length} clips.zip"`,
+        "Cache-Control": "no-store",
+      },
+    });
+    streaming = true;
+    return response;
+  } finally {
+    if (!streaming) release();
   }
-  if (!files.length) return c.json({ error: NOT_HERE, code: "not_found" }, 404);
-  // asked first by the page (saveChecked): what the zip would hold, with nothing zipped
-  // (`over`: the clips past the most one zip holds, which it leaves out too)
-  if (c.req.query("check") !== undefined) return c.json({ files: files.length, leftOut: ids.length - files.length, over: asked.length - ids.length });
-  const zip = new ZipFile();
-  // stored, not compressed: video does not shrink, and the zip starts at once
-  for (const f of files) zip.addFile(f.path, f.name, { compress: false });
-  zip.end();
-  return new Response(Readable.toWeb(zip.outputStream as Readable) as never, {
-    headers: {
-      "Content-Type": "application/zip",
-      "Content-Disposition": `attachment; filename="Media Library ${files.length} clips.zip"`,
-      "Cache-Control": "no-store",
-    },
-  });
 });
 
 /**

@@ -15,7 +15,7 @@ import { forgetPhoto, photoKey, PhotoSizeMismatch, readPhoto } from "@/lib/photo
 import { macPlaces, placesConnect } from "@/lib/thisMac";
 import { placeLine } from "@/lib/wording";
 import { cn } from "@/lib/utils";
-import { copyReady, original, playerNote, type PlayerNote } from "./clip";
+import { clipDownload, copyReady, playerNote, type PlayerNote } from "./clip";
 
 // the player's skin is its own chunk, loaded when a clip opens (SkinPlayer.tsx)
 const SkinPlayer = lazy(() => import("./SkinPlayer"));
@@ -242,6 +242,7 @@ export function ClipPlayer({
   const noUpload = !isMac && !!upload?.owner && !hostsProxies(upload.upload) && !hostsOriginals(upload.upload);
   const awayNote = stuck ? <Stuck onTry={() => void again().then(() => setTries((n) => n + 1))} /> : away && <Away line={away} noUpload={noUpload} />;
 
+  const failure = note && <Note note={note} file={clipDownload(a, detail, "Download original")} error={playbackError} />;
   const placed = actions && createPortal(
     <FileAccess check={check} refresh={async () => take(pick((await again())[a.versionId], a.versionId))} />,
     actions,
@@ -302,7 +303,7 @@ export function ClipPlayer({
     return (
       <>
         <audio key={src} ref={bind} src={src || undefined} controls preload="auto" className="w-full" {...events} />
-        {note && <Note note={note} file={original(a, detail)} error={playbackError} />}
+        {failure}
         {awayNote}
         {placed}
       </>
@@ -366,7 +367,7 @@ export function ClipPlayer({
         )}
         {(note || awayNote) && (
           <div className="absolute inset-0 flex items-center justify-center bg-black/65 p-6 text-center text-white">
-            {note ? <Note note={note} file={original(a, detail)} error={playbackError} /> : awayNote}
+            {failure ?? awayNote}
           </div>
         )}
         {/* the badge first: it is there before Sound on, which then never moves */}
@@ -658,7 +659,7 @@ function Stuck({ onTry }: { onTry: () => void }) {
   );
 }
 
-function Note({ note, file, error }: { note: PlayerNote; error: string; file: { href: string; name: string } }) {
+function Note({ note, file, error }: { note: PlayerNote; error: string; file: ReturnType<typeof clipDownload> }) {
   if (note === "unknown") return <Loader2 aria-label="Loading" className="h-6 w-6 animate-spin" />;
   if (note === "preparing")
     return (
@@ -673,7 +674,7 @@ function Note({ note, file, error }: { note: PlayerNote; error: string; file: { 
       <Button size="sm" variant="secondary" asChild>
         <a href={file.href} download={file.name}>
           <Download className="h-4 w-4" />
-          Download original
+          {file.label}
         </a>
       </Button>
       {error && (

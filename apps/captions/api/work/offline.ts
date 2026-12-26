@@ -10,6 +10,8 @@ import type { AuthVars } from "../auth";
 import { env } from "../lib/env";
 import { deviceOf, listDevices, setDeviceWork } from "../lib/devices";
 import { libraryDb, libraryUpload } from "../library/db";
+import { SERVER_PROXY_SQL, STORED_ORIGINAL_SQL } from "../library/availability";
+import { mayServe } from "../library/upload-gate";
 import { readerOf } from "../library/reader";
 import { assetRef, canSee } from "../library/sources";
 
@@ -93,7 +95,7 @@ export async function mayRead(user: string, libraryId: string, assetId: string, 
  * libraries the owner can still read, that have a proxy and whose file is not already on that computer.
  * ponytail: a folder's own clips, not its subfolders' or a smart folder's query; read on every claim
  */
-export async function offlineFor(d: Pick<Device, "id" | "owner">): Promise<WorkOffline[]> {
+export async function offlineFor(d: Pick<Device, "id" | "owner">, cached = new Set<string>()): Promise<WorkOffline[]> {
   const list = offlineOf(d.owner);
   const all = [...new Set([...(list.libraries ?? []), ...Object.keys(list.downloads ?? {})])].filter((id) => downloadsOf(list, id).mode === "all");
   const libraries = all.filter((id) => !!downloadsOf(list, id).proxies);
@@ -103,9 +105,11 @@ export async function offlineFor(d: Pick<Device, "id" | "owner">): Promise<WorkO
   // mac_device records who indexed it. Only a current place can say that computer still has the original.
   const rows = db()
     .prepare(
-      `SELECT v.id, a.id AS asset_id, a.title, a.library_id, p.bytes FROM asset_versions v JOIN assets a ON a.id = v.asset_id
-       JOIN derivatives p ON p.version_id = v.id AND p.kind = 'proxy'
-       WHERE a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND p.storage_key IS NOT NULL
+      `SELECT v.id, a.id AS asset_id, a.title, a.library_id,
+         CASE WHEN ${SERVER_PROXY_SQL} THEN p.bytes ELSE 0 END AS bytes
+       FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+       LEFT JOIN derivatives p ON p.version_id = v.id AND p.kind = 'proxy'
+       WHERE a.trashed_at IS NULL AND a.left_hidden_at IS NULL
          AND NOT EXISTS (SELECT 1 FROM version_places vp WHERE vp.version_id = v.id AND vp.device = ? AND vp.kind = 'original' AND vp.state IN ('verified', 'found'))
          AND (v.id IN (SELECT value FROM json_each(?))
            OR (v.id = a.current_version_id AND (a.library_id IN (SELECT value FROM json_each(?))
@@ -113,17 +117,25 @@ export async function offlineFor(d: Pick<Device, "id" | "owner">): Promise<WorkO
     )
     .all(d.id, JSON.stringify(list.versions), JSON.stringify(libraries), JSON.stringify(list.collections)) as { id: string; asset_id: string; title: string; library_id: string; bytes: number }[];
   const out: WorkOffline[] = [];
-  for (const r of rows) if (await mayRead(d.owner, r.library_id, r.asset_id, r.id)) out.push({ id: r.id, title: r.title, bytes: r.bytes });
+  for (const r of rows) {
+    // Zero keeps an already cached copy safe from trimming without asking for another transfer.
+    const bytes = r.bytes > 0 && mayServe({ id: r.library_id, versionId: r.id }, "proxy").ok ? r.bytes : 0;
+    if (!bytes && !cached.has(r.id)) continue;
+    if (await mayRead(d.owner, r.library_id, r.asset_id, r.id)) out.push({ id: r.id, title: r.title, bytes });
+  }
   if (originals.length) {
     const files = db()
       .prepare(
         `SELECT v.id, a.id AS asset_id, a.title, a.library_id, v.bytes FROM asset_versions v JOIN assets a ON a.id = v.asset_id
-         WHERE a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND v.id = a.current_version_id AND v.bytes > 0 AND v.mac_path IS NULL AND v.source_key NOT LIKE 'mac:%'
+         WHERE a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND v.id = a.current_version_id AND v.bytes > 0 AND v.mac_path IS NULL AND ${STORED_ORIGINAL_SQL}
            AND a.library_id IN (SELECT value FROM json_each(?))
            AND NOT EXISTS (SELECT 1 FROM version_places vp WHERE vp.version_id = v.id AND vp.device = ? AND vp.kind = 'original' AND vp.state IN ('verified', 'found'))`,
       )
       .all(JSON.stringify(originals), d.id) as { id: string; asset_id: string; title: string; library_id: string; bytes: number }[];
-    for (const r of files) if (await mayRead(d.owner, r.library_id, r.asset_id, r.id)) out.push({ id: r.id, title: r.title, bytes: r.bytes, kind: "original" });
+    for (const r of files) {
+      if (!mayServe({ id: r.library_id, versionId: r.id }, "original").ok) continue;
+      if (await mayRead(d.owner, r.library_id, r.asset_id, r.id)) out.push({ id: r.id, title: r.title, bytes: r.bytes, kind: "original" });
+    }
   }
   return out;
 }
@@ -167,7 +179,7 @@ const someAsync = async <T>(xs: T[], f: (x: T) => Promise<boolean>) => {
 export async function claimExtras(deviceId: string, kept?: string[], cached?: string[]): Promise<{ empty?: true; offline?: WorkOffline[]; drop?: string[]; make?: ComputerProxy[] }> {
   const d = deviceOf(deviceId);
   if (!d) return {};
-  const list = await offlineFor(d);
+  const list = await offlineFor(d, new Set(cached));
   // a plug-in's own proxies (lib/plugin.ts computerProxies) are no versions here: kept, and the ones it wants made asked for
   const slots = pluginComputerProxies();
   const gone: string[] = [];

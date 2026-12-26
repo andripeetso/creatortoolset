@@ -54,8 +54,8 @@ const open = async (a: AssetCard = card) => {
   await act(async () => r.render(<ClipPlayer asset={a} detail={null} media={createRef()} startAt={0} actions={slot} />));
   await skin();
 };
-const openWith = async (detail: unknown) => {
-  await act(async () => r.render(<ClipPlayer asset={card} detail={detail as AssetDetail} media={createRef()} startAt={0} actions={slot} />));
+const openWith = async (detail: unknown, asset = card) => {
+  await act(async () => r.render(<ClipPlayer asset={asset} detail={detail as AssetDetail} media={createRef()} startAt={0} actions={slot} />));
   await skin();
 };
 const video = () => host.querySelector("video")!;
@@ -226,6 +226,16 @@ describe("under Originals hosted", () => {
     await fire("error");
     expect(host.textContent).not.toContain("The original is on footage (office-nas), which isn't connected");
     expect(host.textContent).not.toContain("Proxies aren't uploaded");
+  });
+
+  it("links to the proxy when the player fails and the original cannot be downloaded", async () => {
+    answer = undefined;
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ libraries: [{ id: "lib", settings: { upload: "all" } }] })));
+    await openWith({ state: "ready", jobs: [] }, { ...card, proxyOnly: true });
+    await fire("error");
+    const link = host.querySelector("a[download]");
+    expect(link?.textContent).toContain("Download proxy");
+    expect(link?.getAttribute("href")).toBe("/api/library/media/v1/proxy?download=1");
   });
 
   it("an address that failed before the player was on the page (no error event to hear) is said all the same", async () => {

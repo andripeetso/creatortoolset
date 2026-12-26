@@ -123,19 +123,21 @@ export function playerNote(state: AssetCard["state"], detail: AssetDetail | null
 /** The lighter copy is there: a file that failed is worth one more try. */
 export const copyReady = (detail: AssetDetail | null) => !!detail?.jobs.some((j) => j.kind === "proxy" && j.state === "done");
 
+type DownloadClip = Pick<AssetCard, "versionId" | "title" | "proxyOnly">;
+
 /** The original's address and the name it is saved under: the title, with the file's own extension when its path is known. */
-export function original(a: AssetCard, detail: AssetDetail | null) {
+export function original(a: DownloadClip, detail: AssetDetail | null) {
   const ext = /\.[A-Za-z0-9]{1,5}$/.exec(detail?.sourcePath ?? "")?.[0] ?? "";
   return { href: `/api/library/media/${a.versionId}/source`, name: `${a.title}${ext}` };
 }
 
 /** The server can still have a proxy after the original on a computer goes missing. */
-export const needsProxyDownload = (a: AssetCard) => !!a.proxyOnly;
+export const needsProxyDownload = (a: DownloadClip) => !!a.proxyOnly;
 
-export function clipDownload(a: AssetCard, detail: AssetDetail | null = null) {
+export function clipDownload(a: DownloadClip, detail: AssetDetail | null = null, originalLabel = "Download") {
   return needsProxyDownload(a)
     ? { href: `/api/library/media/${a.versionId}/proxy?download=1`, name: `${a.title} (proxy).mp4`, label: "Download proxy" }
-    : { ...original(a, detail), label: "Download" };
+    : { ...original(a, detail), label: originalLabel };
 }
 
 /** The library's live links that open this clip (the list is the whole library's). */

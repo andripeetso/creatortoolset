@@ -16,6 +16,7 @@ it("offers to change the offline folder on a disconnected drive without cancelli
   }));
   expect(choose).not.toHaveBeenCalled();
   expect(notice.mock.calls[0]![0]).toContain("isn’t connected");
+  expect(notice.mock.calls[0]![1].description).toContain("existing downloads stay on the disconnected drive");
   choose.mockResolvedValue({ path: null });
   await notice.mock.calls[0]![1].action.onClick();
   expect(choose).toHaveBeenCalledOnce();

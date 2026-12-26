@@ -62,7 +62,7 @@ export async function setOffline(target: { version: string } | { collection: str
   put(norm(result));
   if (on && result.diskAway) {
     toast("The drive for offline downloads isn’t connected", {
-      description: "Downloads will resume when you reconnect it. You can also choose a new download location for this Mac.",
+      description: "Reconnect the drive to resume. If you choose a new folder, existing downloads stay on the disconnected drive.",
       duration: 15000,
       action: {
         label: "Choose folder…",

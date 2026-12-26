@@ -191,6 +191,7 @@ async function claimLoop(o: WorkerOptions, jobs: Set<Promise<unknown>>): Promise
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
   await reportLeftover(o).catch((e) => console.warn("[work] leftover step:", e));
   if (only) await sweepScratch();
+  const offline = { next: 0 };
   let idleSince = Date.now();
   let refusedSince: number | undefined;
   let refusedWait = 0;
@@ -300,7 +301,7 @@ async function claimLoop(o: WorkerOptions, jobs: Set<Promise<unknown>>): Promise
     } else if ("update" in claim && claim.update) {
       console.log("[work] the server needs a newer Creator Toolset to hand it steps");
       return "update";
-    } else if (claim.offline && (await keepOffline(claim.offline, o))) idleSince = Date.now();
+    } else if (claim.offline && (await keepOffline(claim.offline, o, offline))) idleSince = Date.now();
     else if (claim.make && (await makeKept(claim.make))) idleSince = Date.now();
   }
   return "idle";
@@ -365,9 +366,19 @@ const okId = (id: string) => /^[\w-]{1,100}$/.test(id);
  * Downloads one proxy kept offline that the cache lacks, from the server's offline route; the next claim comes first,
  * so a step never waits for more than one. Cancel (the menu) stops it and keeps the `.part`. True when it downloaded one.
  */
-export async function keepOffline(list: WorkOffline[], o: WorkerOptions): Promise<boolean> {
+export async function keepOffline(list: WorkOffline[], o: WorkerOptions, cursor = { next: 0 }): Promise<boolean> {
   if (cacheAway()) return false; // nothing is downloaded while the Download location's disk is not connected
-  const f = list.find((x) => x.bytes > 0 && sizeOf(keptPath(x)) !== x.bytes);
+  // Try at most one file per claim. A failed transfer gets another turn after the other files.
+  let f: WorkOffline | undefined;
+  for (let n = 0; n < list.length; n++) {
+    const i = (cursor.next + n) % list.length;
+    const x = list[i]!;
+    if (x.bytes > 0 && sizeOf(keptPath(x)) !== x.bytes) {
+      cursor.next = i + 1;
+      f = x;
+      break;
+    }
+  }
   if (!f) return false;
   const c = client(o);
   const ctl = new AbortController();

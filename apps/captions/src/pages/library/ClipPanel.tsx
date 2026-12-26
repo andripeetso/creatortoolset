@@ -291,8 +291,8 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
     edits.current++;
     // the PATCH answers with the whole detail, but for its proxy, which only the read says: kept, so the File row and a
     // playing proxy stay as they are
-    setDetail((d) => ({ ...(x as AssetDetail), ...(d?.proxy ? { proxy: d.proxy } : {}), ...(d?.proxyOnly ? { proxyOnly: true } : {}) }));
-    onSaved(detail?.proxyOnly ? { ...x, proxyOnly: true } : x);
+    setDetail((d) => ({ ...(x as AssetDetail), ...(d?.proxy ? { proxy: d.proxy } : {}) }));
+    onSaved(x);
   };
   const seek = (s: number) => {
     const v = media.current;
@@ -762,20 +762,24 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
     <section aria-label="Versions" className="flex flex-col gap-1">
       <span className="text-xs text-zinc-500">Versions</span>
       <ul className="-mx-1 flex flex-col">
-        {detail.versions.map((v) => (
-          <li key={v.id} className="flex items-center gap-2 rounded px-1 text-sm hover:bg-zinc-500/10">
-            <span className="w-5 shrink-0 tabular-nums text-zinc-500">{v.n}</span>
-            <span className="min-w-0 flex-1 truncate tabular-nums">
-              {day(v.createdAt)}
-              <span className="text-zinc-500">{` · ${fmtBytes(v.bytes)} · ${v.createdBy}${detail.versions.some((x) => x.blurred) ? (v.blurred ? " · Blurred" : " · Original") : ""}`}</span>
-            </span>
-            <Button size="icon" variant="ghost" className="h-7 w-7 shrink-0" asChild>
-              <a href={`/api/library/media/${v.id}/source`} download={`${a.title} v${v.n}`} aria-label={`Download version ${v.n}`} title={`Download version ${v.n}`}>
-                <Download className="h-3.5 w-3.5" />
-              </a>
-            </Button>
-          </li>
-        ))}
+        {detail.versions.map((v) => {
+          const file = clipDownload({ title: `${a.title} v${v.n}`, versionId: v.id, proxyOnly: v.download === "proxy" || undefined });
+          const label = `${file.label} version ${v.n}`;
+          return (
+            <li key={v.id} className="flex items-center gap-2 rounded px-1 text-sm hover:bg-zinc-500/10">
+              <span className="w-5 shrink-0 tabular-nums text-zinc-500">{v.n}</span>
+              <span className="min-w-0 flex-1 truncate tabular-nums">
+                {day(v.createdAt)}
+                <span className="text-zinc-500">{` · ${fmtBytes(v.bytes)} · ${v.createdBy}${detail.versions.some((x) => x.blurred) ? (v.blurred ? " · Blurred" : " · Original") : ""}`}</span>
+              </span>
+              {v.download !== null && <Button size="icon" variant="ghost" className="h-7 w-7 shrink-0" asChild>
+                <a href={file.href} download={file.name} aria-label={label} title={label}>
+                  <Download className="h-3.5 w-3.5" />
+                </a>
+              </Button>}
+            </li>
+          );
+        })}
       </ul>
     </section>
   );
@@ -803,7 +807,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
     <ClipPlayer
       // a pick remounts the player; with none it takes the proxy by itself where the clip's own file isn't here
       key={showOriginal ? filmed.id : picked === "proxy" && showProxy ? `${a.versionId}:proxy` : a.versionId}
-      asset={showOriginal ? { ...a, versionId: filmed.id } : a}
+      asset={showOriginal ? { ...a, versionId: filmed.id, proxyOnly: filmed.download === "proxy" || undefined } : a}
       file={picked === "proxy" && showProxy ? "proxy" : undefined}
       detail={detail}
       media={media}

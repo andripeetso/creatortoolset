@@ -7,8 +7,15 @@ export const PROXY_SOURCE_SQL = "EXISTS (SELECT 1 FROM derivatives dx WHERE dx.v
 export const STORED_ORIGINAL_SQL = `(v.source_key NOT LIKE 'mac:%' AND NOT ${PROXY_SOURCE_SQL}
   AND (v.source_path IS NULL OR v.state <> 'missing')
   AND NOT EXISTS (SELECT 1 FROM library_object_checks oc WHERE oc.storage_key = v.source_key AND oc.bytes IS NULL))`;
-export const SERVER_PROXY_SQL = `EXISTS (SELECT 1 FROM derivatives dp WHERE dp.version_id = v.id AND dp.kind = 'proxy'
-  AND dp.storage_key IS NOT NULL AND NOT EXISTS (SELECT 1 FROM library_object_checks oc WHERE oc.storage_key = dp.storage_key AND oc.bytes IS NULL))`;
+const SERVER_PROXY_KEY_SQL = `(SELECT dp.storage_key FROM derivatives dp WHERE dp.version_id = v.id AND dp.kind = 'proxy'
+  AND NOT EXISTS (SELECT 1 FROM library_object_checks oc WHERE oc.storage_key = dp.storage_key AND oc.bytes IS NULL))`;
+export const SERVER_PROXY_SQL = `(${SERVER_PROXY_KEY_SQL} IS NOT NULL)`;
+
+/** Candidate download keys for one version. The caller still checks the library's serving policy. */
+export const DOWNLOAD_KEYS_SQL = `CASE WHEN v.mac_path IS NULL AND ${STORED_ORIGINAL_SQL}
+    AND NOT EXISTS (SELECT 1 FROM phone_receipts r WHERE r.version_id = v.id AND r.source_key = v.source_key AND r.removed_at IS NULL)
+    THEN v.source_key END AS originalKey,
+  ${SERVER_PROXY_KEY_SQL} AS proxyKey`;
 
 export function storedOriginal(versionId: string): boolean {
   return !!libraryDb().prepare(`SELECT 1 FROM asset_versions v WHERE v.id = ? AND ${STORED_ORIGINAL_SQL}`).get(versionId);

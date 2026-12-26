@@ -12,7 +12,7 @@ process.env.APP_SECRET = "work-offline-test-secret";
 
 const { createUser, setOff } = await import("../users");
 const app = (await import("../boot")).default;
-const { libraryDb, blobs } = await import("../library/db");
+const { libraryDb, blobs, rememberObject } = await import("../library/db");
 const { indexAsset } = await import("../library/query");
 const { pairDevice } = await import("../lib/devices");
 const { LIBRARY_SOURCE, registerLibrarySlot } = await import("../library/sources");
@@ -69,6 +69,13 @@ beforeAll(async () => {
   `);
 });
 
+const setUpload = (u: string) => libraryDb().prepare("UPDATE libraries SET settings = json_set(settings, '$.upload', ?) WHERE id = 'lib_tiny'").run(u);
+const selectTrips = async () => {
+  setUpload("proxies");
+  await as("tiny", "/api/library/offline", { version: "va", on: true });
+  await as("tiny", "/api/library/offline", { collection: "col_t", on: true });
+};
+
 describe("Available offline", () => {
   it("is kept per person: a clip or a folder they can see, never someone else's", async () => {
     expect((await as("tiny", "/api/library/offline", { version: "va", on: true })).status).toBe(200);
@@ -79,6 +86,7 @@ describe("Available offline", () => {
   });
 
   it("each of their computers is sent the proxies to keep, without a file already on it", async () => {
+    await selectTrips();
     const off = (await claim(mac.token)).offline!.map((f) => f.id).sort();
     expect(off).toEqual(["va", "vb"]); // vm's file is on this Mac
     expect((await claim(mac.token)).account).toBe("tiny"); // whose cache it is on that computer
@@ -89,6 +97,8 @@ describe("Available offline", () => {
   });
 
   it("Keep on this computer (library-wide): keeps every current clip in the library when Upload allows proxies, and refuses under Upload: Off", async () => {
+    await selectTrips();
+    setUpload("none");
     // default upload is none: refused with D8 message
     const refused = await as("tiny", "/api/library/offline", { library: "lib_tiny", on: true });
     expect(refused.status).toBe(409);
@@ -98,7 +108,7 @@ describe("Available offline", () => {
     });
 
     // switch library to proxies: Keep on this computer turns on and sends all current clips (including vc)
-    libraryDb().prepare("UPDATE libraries SET settings = json_set(settings, '$.upload', 'proxies') WHERE id = 'lib_tiny'").run();
+    setUpload("proxies");
     const on = await as("tiny", "/api/library/offline", { library: "lib_tiny", on: true });
     expect(on.status).toBe(200);
     expect(await on.json()).toEqual({ versions: ["va"], collections: ["col_t"], libraries: ["lib_tiny"] });
@@ -112,6 +122,10 @@ describe("Available offline", () => {
   });
 
   it("offers the proxy again on the indexing computer once its original is gone", async () => {
+    const db = libraryDb();
+    const { settings } = db.prepare("SELECT settings FROM libraries WHERE id = 'lib_tiny'").get() as { settings: string };
+    setUpload("proxies");
+    await as("tiny", "/api/library/offline", { version: "vm", on: true });
     const set = libraryDb().prepare("UPDATE version_places SET state = ? WHERE version_id = 'vm' AND kind = 'original'");
     set.run("gone");
     try {
@@ -120,6 +134,8 @@ describe("Available offline", () => {
       expect(await response.text()).toBe("proxy vm");
     } finally {
       set.run("verified");
+      await as("tiny", "/api/library/offline", { version: "vm", on: false });
+      db.prepare("UPDATE libraries SET settings = ? WHERE id = 'lib_tiny'").run(settings);
     }
   });
 
@@ -134,7 +150,25 @@ describe("Available offline", () => {
     expect(await keep("tiny", "va")).not.toHaveProperty("diskAway");
   });
 
+  it("leaves out missing and refused proxies while keeping a usable one", async () => {
+    await selectTrips();
+    const db = libraryDb();
+    rememberObject("p_va", null);
+    db.exec("UPDATE assets SET upload = 'no' WHERE id = 'ast_vm'");
+    try {
+      expect((await claim(laptop.token)).offline?.map((f) => f.id)).toEqual(["vb"]);
+      const kept = await claim(laptop.token, { bytes: 8, versions: ["va"], offline: ["va"] });
+      expect(kept.offline).toContainEqual({ id: "va", title: "va.mov", bytes: 0 });
+      const response = await app.request("/api/devices/relay/work/offline/va", { headers: { authorization: `Bearer ${laptop.token}` } });
+      expect(response.status).toBe(404);
+    } finally {
+      rememberObject("p_va", "proxy va".length);
+      db.exec("UPDATE assets SET upload = NULL WHERE id = 'ast_vm'");
+    }
+  });
+
   it("a computer downloads only a proxy it was told to keep", async () => {
+    await selectTrips();
     const get = (token: string, v: string) => app.request(`/api/devices/relay/work/offline/${v}`, { headers: { authorization: `Bearer ${token}` } });
     expect(await (await get(laptop.token, "va")).text()).toBe("proxy va");
     // hidden while it waits on Folders left out (library/report.ts): no computer gets it
@@ -174,6 +208,7 @@ describe("Settings → Storage: each computer's proxies", () => {
 
 describe("a computer's cached proxies its owner may no longer have", () => {
   it("are named on the claim to be deleted: refused by a library policy now, gone, or in the trash", async () => {
+    await selectTrips();
     const drop = async (versions: string[], parts?: string[]) => (await claim(laptop.token, { bytes: 1, versions, ...(parts ? { parts } : {}) })).drop;
     expect(await drop(["va", "vb"])).toBeUndefined(); // still theirs: nothing to delete
     expect(await drop(["va", "vx", "vgone"], ["vb", "vnope"])).toEqual(["vx", "vgone", "vnope"]); // someone else's, and gone
@@ -217,7 +252,6 @@ describe("On this computer", () => {
 describe("Originals downloads (UNIFIED-PRD §4.1)", () => {
   const put = (body: unknown) =>
     app.request("/api/library/offline/downloads", { method: "PUT", headers: { cookie: cookies.tiny!, "content-type": "application/json" }, body: JSON.stringify(body) });
-  const setUpload = (u: string) => libraryDb().exec(`UPDATE libraries SET settings = json_set(coalesce(settings, '{}'), '$.upload', '${u}') WHERE id = 'lib_tiny'`);
 
   it("originals are sent only to a library that hosts them, and asking for originals alone is refused", async () => {
     setUpload("proxies");

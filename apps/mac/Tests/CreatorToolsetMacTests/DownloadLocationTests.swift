@@ -31,6 +31,18 @@ final class DownloadLocationTests: XCTestCase {
         XCTAssertEqual(DownloadLocation.path(d, mounted: []), "/Users/sam/Downloads")
     }
 
+    func testChangingLocationWhileDisconnectedRemembersWhereToRecoverTheDownloads() {
+        let d = suite()
+        let first = "/Volumes/SSD/Downloads"
+        d.set(first, forKey: DownloadLocation.key)
+        DownloadLocation.didChoose("/Volumes/Other/Downloads", movedFrom: DownloadLocation.path(d, mounted: ["/"]), defaults: d)
+        XCTAssertEqual(DownloadLocation.previous(d), [first])
+        XCTAssertEqual(DownloadLocation.chosen(d), "/Volumes/Other/Downloads")
+        DownloadLocation.didChoose(first, movedFrom: "/Volumes/Other/Downloads", defaults: d)
+        XCTAssertTrue(DownloadLocation.previous(d).isEmpty)
+        XCTAssertEqual(DownloadLocation.chosen(d), first)
+    }
+
     func testTheWorkerGetsTheFolderOnlyWhenChosen() {
         let server = URL(string: "https://studio.example.com")!
         let data = URL(fileURLWithPath: "/x/relay/studio.example.com/work")

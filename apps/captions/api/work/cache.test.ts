@@ -135,6 +135,23 @@ describe("the worker and its cache", () => {
     expect(cached()).toEqual(["va"]);
   });
 
+  it("continues after a failed offline transfer and retries it on a later claim", async () => {
+    const offline = ["first", "second"].map((id) => ({ id, title: id, bytes: 5 }));
+    claims = Array.from({ length: 3 }, () => ({ pkg: null, offline }));
+    let fail = true;
+    const fetch = (u: string, i?: RequestInit) => {
+      if (fail && u.endsWith("/offline/first")) {
+        fail = false;
+        got.push("failed first");
+        return Promise.resolve(new Response(null, { status: 503 }));
+      }
+      return o.fetch(u, i);
+    };
+    expect(await startComputerWorker({ ...o, fetch })).toBe("update");
+    expect(got).toEqual(["failed first", "offline second", "offline first"]);
+    expect(cached()).toEqual(["first", "second"]);
+  });
+
   it("keeps the server's offline list, downloads a missing one while idle, and the limit never removes it", async () => {
     process.env.CT_PROXY_LIMIT = "1";
     claims = [{ pkg: null, offline: [{ id: "vk", title: "kept.mov", bytes: 5 }] }];

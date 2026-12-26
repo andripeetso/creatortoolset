@@ -159,12 +159,12 @@ export function mayReceive(
  * Upload is all; its proxy where that is proxies or all, and under none only where the library is shared with members
  * (team proxies). Finals follow the Finals setting. On This Mac the server is the computer, so it serves its own.
  */
-export async function mayServe(
+export function mayServe(
   version: { id: string; versionId: string },
   what: "original" | "proxy",
   /** the owner's computer asks (its edit's media, the worker's files): an original no computer holds yet is its to take */
   opts: { toComputer?: boolean; shareHash?: string } = {},
-): Promise<Received> {
+): Received {
   if (serverKind() === "mac") return { ok: true };
   const upload = uploadFor(version);
   if (what === "original" ? hostsOriginals(upload) : hostsProxies(upload)) return { ok: true };
@@ -179,4 +179,11 @@ export async function mayServe(
     return { ok: true };
   }
   return refuse(hostsProxies(upload) ? REFUSED_PROXIES : hostsOriginals(upload) ? REFUSED_NO_PROXY : REFUSED_NONE);
+}
+
+/** A retained original may be for processing only. Offer a proxy only when the viewer may download it. */
+export function downloadKind(version: { id: string; versionId: string }, original: boolean, proxy: boolean) {
+  if (original && mayServe(version, "original").ok) return "original";
+  if (proxy && mayServe(version, "proxy").ok) return "proxy";
+  return null;
 }

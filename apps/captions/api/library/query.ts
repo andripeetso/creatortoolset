@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { downloadKind } from "./upload-gate";
 import { asTurn } from "./turn";
 import { proxySize, type AssetCard, type AssetKind, type Blur, type AssetPage, type LibrarySort, type SearchQuery } from "../../contracts/library";
 import { isMacPlaceholderProbe, type ProbeSummary } from "./media/probe";
@@ -445,7 +446,7 @@ export async function markHere(db: DatabaseSync, cards: AssetCard[], device?: st
     const local = device && c.kind === "image" ? w?.computers.find((x) => x.device === device)?.original : undefined;
     const photoPath = local?.state === "verified" || local?.state === "found" ? local.path : undefined;
     const proxy = proxies.get(c.versionId);
-    const proxyOnly = w?.server.proxy && (!w.server.original || c.onMac);
+    const proxyOnly = w?.server.proxy && downloadKind({ id: c.libraryId, versionId: c.versionId }, w.server.original && !c.onMac, true) === "proxy";
     return { ...c, ...placed, ...(proxyOnly ? { proxyOnly: true as const } : {}), ...(photoPath ? { photoPath } : {}), ...(here.has(c.versionId) ? { here: true as const } : {}), ...(proxy ? { proxy } : {}) };
   });
 }

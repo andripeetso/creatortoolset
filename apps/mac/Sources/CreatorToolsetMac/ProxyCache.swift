@@ -28,6 +28,22 @@ enum DownloadLocation {
         return CacheFolder.connected(p, mounted ?? mountPaths()) ? p : nil
     }
 
+    // A disconnected disk cannot take part in a move. Keep its path until the owner picks it again.
+    private static let previousKey = "previousDownloadLocations"
+
+    static func previous(_ defaults: UserDefaults = .standard) -> [String] {
+        defaults.stringArray(forKey: previousKey) ?? []
+    }
+
+    static func didChoose(_ folder: String, movedFrom: String?, defaults: UserDefaults = .standard) {
+        var prior = previous(defaults).filter { $0 != folder }
+        if movedFrom == nil, let old = chosen(defaults), old != folder, !prior.contains(old) {
+            prior.insert(old, at: 0)
+        }
+        defaults.set(prior, forKey: previousKey)
+        defaults.set(folder, forKey: key)
+    }
+
     private static let lock = NSLock()
     private static var settling = false
     /// While caches move into the Download location, no worker starts (Worker.start) and no other folder is taken
