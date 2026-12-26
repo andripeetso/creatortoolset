@@ -33,7 +33,7 @@ import { sayFor } from "./progress";
 import { followPicked, HELD_NOTE } from "./subject";
 import { hasActiveMusicBed, hasIntentionalVoiceAttenuation, masterAudioChain, measureAudioFileLufs, measureConcatVoiceLufs, measureMixedLufs, renderVoiceBusWav, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
 import { analyzeAudioQc } from "./audio-qc";
-import { atempo, renderChunkedSfxMix, renderPlanPreview, soundless } from "./plan-render";
+import { atempo, audioAvailability, renderChunkedSfxMix, renderPlanPreview } from "./plan-render";
 import { cachedSegment, segDir, trimSegments } from "./segcache";
 import { AI_NOTE, type DraftFile, editDir, type EditMeta, gradeOf, markDraft, ownerOf, plainWhy, POST_UNFINISHED, postFiles, postUnfinished, readDraft, readEdit, readFiled, readStep, saveDraft, saveFiled, saveStep } from "./store";
 import { nextPass, PASS_WORD } from "./passes";
@@ -1052,9 +1052,8 @@ export async function renderPreview(
     const overlays = overlaySpans(tl, files);
     // his voice goes with his shot where it lies exactly under it; any other clip on A1 (unlinked, or slid or trimmed
     // apart from its picture: an L or a J cut) is mixed in at its own place, as the music is
-    const audioEnds = new Map<string, number>();
-    const silent = await soundless(tl, files, audioEnds);
-    const a1 = tl.tracks.A1.mute ? [] : (tl.tracks.A1.items.filter((x) => on(x) && !silent.has(x.src)) as RenderItem[]);
+    const { silent, hasAudioAt, looseVoices } = await audioAvailability(tl, files, signal);
+    const a1 = tl.tracks.A1.mute ? [] : tl.tracks.A1.items.filter((x) => on(x) && !silent.has(x.src));
     const voiceOf = (v: Pick<RenderItem, "src" | "link" | "rec" | "len">) => (v.src && v.link ? a1.find((x) => x.link === v.link && x.rec === v.rec && x.len === v.len) : undefined);
     const under = new Set(shots.map(voiceOf));
     // a gap on V1 (a clip taken out or switched off) is black under silence, with any cutaway over it, as the editor
@@ -1074,7 +1073,6 @@ export async function renderPreview(
     const allPieces: RenderPiece[] = [];
     for (const v of spans) {
       const a = voiceOf(v);
-      heard ||= !!a && inWindow(v);
       for (const p of shotPieces(v, overlays)) {
         allPieces.push({
           v,
@@ -1150,7 +1148,7 @@ export async function renderPreview(
       for (let pi = 0; pi < chunk.length; pi++) {
         const p = chunk[pi]!;
         const v = p.v;
-        const a = p.a;
+        let a = p.a;
         const vs = v.src ? tl.sources[v.src]! : { fps: tl.fps, w: 0 };
         const vSpeed = clipSpeed(v);
         const aSpeed = a && typeof a.speed === "number" && Number.isFinite(a.speed) && a.speed > 0 ? a.speed : vSpeed;
@@ -1229,7 +1227,12 @@ export async function renderPreview(
         const aSrc = a ? tl.sources[a.src]! : undefined;
         // apad needs an input frame. A seek past the last audio sample leaves the filter graph empty.
         const audioStart = a ? Math.max(0, a.in / aSrc!.fps + aOff) : 0;
-        const aInIdx = a && audioStart < (audioEnds.get(a.src) ?? Infinity)
+        if (a && !(await hasAudioAt(a.src, audioStart))) a = undefined;
+        // A transition group may start before the requested range and be trimmed after compositing.
+        if (a && !heard && effAt < end && effAt + effFrames > start) {
+          heard = start <= effAt || await hasAudioAt(a.src, audioStart + ((start - effAt) / tl.fps) * aSpeed);
+        }
+        const aInIdx = a
           ? addInput(["-ss", audioStart.toFixed(6), "-i", files[a.src]!], files[a.src]!)
           : addInput(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]);
         const aStartSf = a ? a.in + aOff * aSrc!.fps : 0;
@@ -1367,19 +1370,19 @@ export async function renderPreview(
     // Calibrate the full A1 voice bus (both V1-linked clips in listFile and unlinked/L/J-cut A1 clips)
     // to -16 LUFS BEFORE mixing A2 music & A3..A9 SFX so SFX hits never pump voice and separate voice tracks
     // are never left unnormalized against music.
-    const looseA1 = a1.filter((it) => !under.has(it) && inWindow(it));
+    const looseA1 = await looseVoices(a1.filter((it) => !under.has(it) && inWindow(it)), window?.start);
     const mixOptions = { tempDir: parts, durationS: window ? Number(secs(window.end - window.start)) : previewSeconds(tl), signal, fromFrame: window?.start };
     const nonA1Tracks = trackIdsOf(tl.tracks, "A", true);
-    const hasVoice = heard || looseA1.length > 0;
+    const hasVoice = heard || looseA1.size > 0;
     let voiceBusWav: string | null = null;
-    if (looseA1.length > 0) {
+    if (looseA1.size > 0) {
       const a1Mix = await renderChunkedSfxMix(
         tl,
         files,
         1,
         "[0:a]",
         ["A1"],
-        (it) => inWindow(it) && !under.has(it as RenderItem) && !silent.has(it.src),
+        (it) => looseA1.has(it),
         mixOptions,
       );
       if (a1Mix) {

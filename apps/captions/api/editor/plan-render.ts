@@ -5,7 +5,7 @@ import type { PlanEffect, PlanText } from "../../contracts/edit-plan";
 import { isStillSource, trackIdsOf, type AnyTrackId, type Item, type Timeline } from "../../contracts/editor";
 import { filterEscape, requireFontsDir } from "../export";
 import { ffprobe } from "../library/media/probe";
-import { ffmpeg, ffmpegTo, withSignal } from "../library/media/run";
+import { ffmpeg, ffmpegTo, runMediaBuffer, withSignal } from "../library/media/run";
 import { hasActiveMusicBed, hasIntentionalVoiceAttenuation, masterAudioChain, measureAudioFileLufs, measureConcatVoiceLufs, measureMixedLufs, renderVoiceBusWav, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
 import { frameDuration } from "./fcpxml";
 import { fitted } from "./framing";
@@ -307,14 +307,19 @@ export function atempo(k: number): string[] {
  */
 export const SFX_MIX_CHUNK_SIZE = 24;
 
+function audioPosition(tl: Timeline, it: Item, fromFrame: number) {
+  const spd = typeof it.speed === "number" ? Math.min(1000, safeStretchSpeed(it.speed)) : 1;
+  const skip = Math.max(0, fromFrame - it.rec);
+  const start = it.in + (skip / tl.fps) * tl.sources[it.src]!.fps * spd;
+  return { spd, skip, start };
+}
+
 function sfxItemsMix(tl: Timeline, items: Item[], files: Record<string, string>, first: number, bed: string, fromFrame = 0): { inputs: string[]; filter: string } {
   const inputs: string[] = [];
   const chains: string[] = [];
   items.forEach((it, k) => {
     const src = tl.sources[it.src]!;
-    const spd = typeof it.speed === "number" ? Math.min(1000, safeStretchSpeed(it.speed)) : 1;
-    const skip = Math.max(0, fromFrame - it.rec);
-    const start = it.in + (skip / tl.fps) * src.fps * spd;
+    const { spd, skip, start } = audioPosition(tl, it, fromFrame);
     const len = it.len - skip;
     inputs.push("-ss", (start / src.fps).toFixed(6), "-i", files[it.src]!);
     const fades = fadeFilter(it, skip, len, tl.fps, true).map((f) => `${f},`).join("");
@@ -452,25 +457,51 @@ export function v2OverlayFilter(tl: Timeline, files: Record<string, string>, fir
   return { inputs, filter: chains.join(";") };
 }
 
-/**
- * The sources on the sound tracks whose file has no sound (a screen recording made with no microphone): ffmpeg fails on
- * a map of a stream that is not there, so their clips are silence.
- */
-export async function soundless(tl: Timeline, files: Record<string, string>, audioEnds?: Map<string, number>): Promise<Set<string>> {
-  const out = new Set<string>();
+/** Audio can end before the picture. Input seeks are relative to the container start. */
+export async function audioAvailability(tl: Timeline, files: Record<string, string>, signal?: AbortSignal) {
+  const silent = new Set<string>();
+  const ends = new Map<string, number>();
   const audioTracks = trackIdsOf(tl.tracks, "A");
-  for (const src of new Set(audioTracks.flatMap((t) => (tl.tracks[t]?.items ?? []).map((i) => i.src))))
-    if (files[src]) {
-      const info = await ffprobe(files[src]!, ["-select_streams", "a:0", "-show_entries", "stream=start_time,duration:format=start_time"]).catch(() => null);
-      if (!info) continue; // Unknown until decode.
-      const stream = info.streams?.[0];
-      if (!stream) { out.add(src); continue; }
-      // Input seeks are relative to the container start. A camera can keep recording after its audio ends.
-      const duration = Number(stream.duration);
-      const end = Number(stream.start_time) - Number(info.format?.start_time) + duration;
-      if (duration > 0 && Number.isFinite(end)) audioEnds?.set(src, end);
+  for (const src of new Set(audioTracks.flatMap((t) => (tl.tracks[t]?.items ?? []).map((i) => i.src)))) {
+    if (!files[src]) continue;
+    const info = await ffprobe(files[src], ["-select_streams", "a:0", "-show_entries", "stream=start_time,duration:stream_tags=DURATION:format=start_time"]).catch(() => null);
+    if (!info) continue;
+    const stream = info.streams?.[0];
+    if (!stream) {
+      silent.add(src);
+      continue;
     }
-  return out;
+    // Matroska's DURATION tag gives the end timestamp, including the track's initial offset.
+    const tag = /^(\d+):([0-5]\d):([0-5]\d(?:\.\d+)?)$/.exec(stream.tags?.DURATION ?? "");
+    const duration = Number(stream.duration);
+    // Standalone audio (e.g. WAV) can omit both start times.
+    const origin = Number(info.format?.start_time ?? 0);
+    const seconds = duration > 0
+      ? Number(stream.start_time ?? origin) - origin + duration
+      : tag ? Number(tag[1]) * 3600 + Number(tag[2]) * 60 + Number(tag[3]) - origin : NaN;
+    if (Number.isFinite(seconds) && seconds > 0) ends.set(src, Number(seconds.toFixed(6)));
+  }
+
+  async function hasAudioAt(src: string, seconds: number) {
+    const seek = seconds.toFixed(6);
+    if (silent.has(src)) return false;
+    const end = ends.get(src);
+    if (end !== undefined) return Number(seek) < end;
+    // Unfinalized recordings may lack both durations. Match the renderer's seek and decode just one frame.
+    const sample = () => runMediaBuffer(["-ss", seek, "-i", files[src]!, "-map", "0:a:0", "-frames:a", "1", "-f", "s16le", "-"]);
+    const frame = await (signal ? withSignal(signal, sample) : sample());
+    return frame.length > 0;
+  }
+
+  async function looseVoices(items: Item[], fromFrame = 0) {
+    const audible = new Set<Item>();
+    for (const it of items) {
+      const { start } = audioPosition(tl, it, fromFrame);
+      if (await hasAudioAt(it.src, start / tl.sources[it.src]!.fps)) audible.add(it);
+    }
+    return audible;
+  }
+  return { silent, hasAudioAt, looseVoices };
 }
 
 /**
@@ -498,14 +529,13 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
     let segSeq = 0;
     let total = 0;
     const shots = [...tl.tracks.V1.items].sort((a, b) => a.rec - b.rec);
-    const silent = await soundless(tl, files);
+    const { silent, hasAudioAt, looseVoices } = await audioAvailability(tl, files, signal);
     const voices = tl.tracks.A1.mute ? [] : tl.tracks.A1.items.filter((x) => x.enabled !== false && !silent.has(x.src));
     const usedVoices = new Set<Item>();
     let heard = false;
     for (const [j, v] of shots.entries()) {
-      const a = voices.find((x) => v.link && x.link === v.link);
-      if (a) usedVoices.add(a);
-      heard ||= !!a;
+      const linked = voices.find((x) => v.link && x.link === v.link);
+      if (linked) usedVoices.add(linked);
       const src = tl.sources[v.src]!;
       // an inset plays over the shot before it, from where that shot ends (pulled back when its source ends sooner)
       const prev = v.frame === "inset" ? shots[j - 1] : undefined;
@@ -528,7 +558,10 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
           ...(still ? ["-i", file] : ["-ss", atSec.toFixed(6), "-i", file]),
         ];
         const picture = src.w ? picIn(src, files[v.src]!, from, vStill) : ["-f", "lavfi", "-i", `color=c=black:s=${PW}x${PH}:r=${den}/${num}`];
-        const sound = a ? ["-ss", (a.in / tl.sources[a.src]!.fps + srcOff).toFixed(6), "-i", files[a.src]!] : ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"];
+        const audioStart = linked ? linked.in / tl.sources[linked.src]!.fps + srcOff : 0;
+        const a = linked && await hasAudioAt(linked.src, audioStart) ? linked : undefined;
+        heard ||= !!a;
+        const sound = a ? ["-ss", audioStart.toFixed(6), "-i", files[a.src]!] : ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"];
         const more = src.w
           ? [
               ...(under ? picIn(under, files[prev!.src]!, underFrom + srcOff, isStillSource(under)) : []),
@@ -677,17 +710,17 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
       },
     };
     // Calibrate the full A1 voice bus (both linked A1 in listFile and any unlinked A1 clips) to -16 LUFS BEFORE mixing A2..A9.
-    const looseA1 = voices.filter((x) => !usedVoices.has(x) && x.len > 0 && x.rec < totalFrames && !!tl.sources[x.src] && !!files[x.src]);
-    const hasVoice = heard || looseA1.length > 0;
+    const looseA1 = await looseVoices(voices.filter((x) => !usedVoices.has(x) && x.len > 0 && x.rec < totalFrames && !!tl.sources[x.src] && !!files[x.src]));
+    const hasVoice = heard || looseA1.size > 0;
     let voiceBusWav: string | null = null;
-    if (looseA1.length > 0) {
+    if (looseA1.size > 0) {
       const a1Mix = await renderChunkedSfxMix(
         a2Tl,
         files,
         1,
         "[0:a]",
         ["A1"],
-        (it) => !usedVoices.has(it) && it.len > 0 && it.rec < totalFrames && !!tl.sources[it.src] && !!files[it.src] && !silent.has(it.src),
+        (it) => looseA1.has(it),
         { tempDir: parts, durationS: total, signal },
       );
       if (a1Mix) {

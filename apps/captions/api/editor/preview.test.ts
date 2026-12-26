@@ -71,6 +71,10 @@ const timeline = (): Timeline => {
 /** A solid blue clip: a B-roll cutaway over his shot shows as one colour, his picture never does. */
 const blue = path.join(dir, "Tiny Acrobatics cover.mp4");
 
+const short = path.join(dir, "short.mp4");
+const tagged = path.join(dir, "short.mkv");
+const live = path.join(dir, "live.mkv");
+
 beforeAll(async () => {
   execFileSync(ffmpegCommand(), [
     "-v", "error", "-y",
@@ -83,6 +87,11 @@ beforeAll(async () => {
     "-f", "lavfi", "-i", "color=c=blue:s=360x640:r=30:d=3",
     "-c:v", "libx264", "-pix_fmt", "yuv420p", blue,
   ]);
+  // Keep all three seconds of picture, but only the first second of audio.
+  execFileSync(ffmpegCommand(), ["-v", "error", "-i", fixture, "-t", "1", "-i", fixture, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", short]);
+  for (const file of [tagged, live]) {
+    execFileSync(ffmpegCommand(), ["-v", "error", "-i", short, "-c", "copy", "-live", file === live ? "1" : "0", file]);
+  }
   const d = libraryDb();
   d.exec(`
     INSERT INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES ('lib_a', 'mem-a', 'A', 'local', 0);
@@ -467,30 +476,52 @@ describe("AI Editor preview", () => {
     expect(loud(sound, 1.1, 1.4)).toBeGreaterThan(0.02);
   }, 60_000);
 
-  it("a voice that ends before its picture leaves the next shot's sound in place, and a voice clip of a file with no sound is silence", async () => {
-    // 3 s of picture with 1 s of sound
-    const short = path.join(dir, "Tiny Acrobatics short sound.mp4");
-    execFileSync(ffmpegCommand(), [
-      "-v", "error", "-y",
-      "-f", "lavfi", "-i", "testsrc=duration=3:size=360x640:rate=30",
-      "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
-      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", short,
-    ]);
+  it.each([
+    ["MP4", short, 30],
+    ["MKV with an audio duration tag", tagged, 45],
+    ["MKV without duration metadata", live, 45],
+  ] as const)("keeps later sound in sync after a seek past the audio end in %s", async (_, source, seek) => {
     const t = timeline();
     t.sources.ver_b = { versionId: "ver_b", name: "Cover", fps: 30, tc: 0, dur: 90, w: 360, h: 640 };
     t.tracks.V1.items = [
-      { src: "ver_a", in: 30, len: 30, rec: 0, link: "c1" }, // its sound ends where it starts
+      { src: "ver_a", in: seek, len: 30, rec: 0, link: "c1" }, // at or past the last audio sample
       { src: "ver_a", in: 0, len: 15, rec: 30, link: "c2" },
       { src: "ver_b", in: 0, len: 15, rec: 45, link: "c3" }, // the blue clip has no sound
     ];
     t.tracks.A1.items = t.tracks.V1.items.map(({ src, in: i, len, rec, link }) => ({ src, in: i, len, rec, link }));
     const out = path.join(dir, "short-sound.mp4");
-    await renderPreview(t, { ver_a: short, ver_b: blue }, out);
+    await renderPreview(t, { ver_a: source, ver_b: blue }, out);
     expect(Number(ffprobe(out, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(60);
     expect(loud(out, 0.2, 0.8)).toBeLessThan(0.002);
     expect(loud(out, 1.1, 1.4)).toBeGreaterThan(0.02);
     expect(loud(out, 1.6, 1.9)).toBeLessThan(0.002);
     expect(await checkRender(out, { duration: previewSeconds(t), sound: true })).toEqual({ ok: true });
+  }, 60_000);
+
+  it.each(["draft", "plan", "range", "transition", "unlinked"])("keeps the same background level with an exhausted voice as without it (%s)", async (mode) => {
+    const t = timeline();
+    if (mode === "plan") t.plan = { kind: "hard edit" };
+    const start = mode === "range" ? 18 : mode === "transition" ? 45 : 0;
+    const clip = { src: "ver_a", in: start ? 0 : 45, len: start + 30, rec: 0, link: "c1" };
+    t.tracks.V1.items = [clip];
+    t.tracks.A1.items = [{ ...clip, link: mode === "unlinked" ? undefined : clip.link, speed: mode === "range" ? 2 : 1 }];
+    if (mode === "transition") {
+      // Render the full dissolve group, then trim away the only audible part of its first shot.
+      const next = { src: "ver_a", rec: clip.len, in: 15, len: 15, trans: { type: "dissolve", at: "center", len: 6 } } satisfies import("./preview").RenderItem;
+      t.tracks.V1.items.push(next);
+    }
+    t.sources.bed = { ...t.sources.ver_a!, versionId: "bed" };
+    t.tracks.A2.items = [{ src: "bed", in: 0, len: clip.len, rec: 0, gainDb: -18 }];
+    const files = { ver_a: mode === "plan" ? tagged : short, bed: fixture };
+    const opts = start ? { window: { start, end: clip.len, segments: [] } } : undefined;
+    const out = path.join(dir, "bed.mp4");
+    await renderPreview(t, files, out, undefined, undefined, opts);
+    const withVoice = loud(out, 0.1, 0.8);
+    t.tracks.A1.items = [];
+    await renderPreview(t, files, out, undefined, undefined, opts);
+    const bedOnly = loud(out, 0.1, 0.8);
+    expect(bedOnly).toBeGreaterThan(0.02);
+    expect(Math.abs(20 * Math.log10(withVoice / bedOnly))).toBeLessThan(1);
   }, 60_000);
 
   it("reads a clip that is on a computer as its proxy when one is here, and names the clip when none is", async () => {
