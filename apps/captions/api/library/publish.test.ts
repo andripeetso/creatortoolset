@@ -17,6 +17,7 @@ const { indexAsset } = await import("./query");
 const { addToFinals } = await import("./finals");
 const { settleStoppedPublishes } = await import("./publish");
 const { saveAccounts, patchAccount } = await import("../lib/connectors/store");
+const { checkLinkedPages } = await import("../lib/connectors/linked-page");
 const { PACE } = await import("../lib/connectors/publish");
 PACE.pollMs = 1;
 
@@ -81,6 +82,33 @@ afterEach(() => {
 });
 
 describe("publishing a Finals video", () => {
+  it("uses a verified linked Page token for Facebook, and stops if the source login goes away", async () => {
+    const f = await final();
+    meta((url) => {
+      if (url.includes("/me/permissions")) return { data: ["pages_show_list", "pages_read_engagement", "pages_manage_posts"].map((permission) => ({ permission, status: "granted" })) };
+      if (url.includes("/me/accounts")) return { data: [{ id: "pg1", tasks: ["CREATE_CONTENT"], access_token: "linked-page-token", instagram_business_account: { id: "ig1" } }] };
+    });
+    await checkLinkedPages("ana");
+    try {
+      const seen = meta();
+      const res = await f.send({ accounts: ["facebook:pg1"] });
+      const view = await res.json() as PublishView;
+      expect(view.accounts.find((a) => a.platform === "facebook")?.publishingPermission).toBe("granted");
+      expect(JSON.stringify(view)).not.toContain("linked-page-token");
+      expect(await settled(f.at)).toMatchObject([{ state: "done" }]);
+      expect(seen.find((s) => s.body.upload_phase === "finish")?.auth).toBe("OAuth linked-page-token");
+      const another = await final();
+      const second = meta((url) => {
+        if (url.includes("rupload")) patchAccount("ana", "instagram:ig1", { instagramPublishing: undefined });
+      });
+      await another.send({ accounts: ["facebook:pg1"] });
+      expect(await settled(another.at)).toMatchObject([{ state: "failed", error: expect.stringContaining("changed") }]);
+      expect(second.some((s) => s.body.upload_phase === "finish")).toBe(false);
+    } finally {
+      patchAccount("ana", "instagram:ig1", { instagramPublishing: { token: "user-grant" } });
+    }
+  });
+
   it("uploads the file to Instagram and the Page, and leaves both links on the version", async () => {
     const f = await final();
     const seen = meta();
