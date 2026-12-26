@@ -2598,7 +2598,7 @@ reviewApp.on(["GET", "POST"], "/assets/:id/production", async (c) => {
           .get(version.versionId, v.meta.owner, workspace ?? "");
         cuts.push({ version, map: await load(version.n), filed: report ? JSON.parse(String(report.data)).usage : undefined });
       }
-      return c.json(productionHistory(cuts, c.req.query(), comments));
+      return c.json(productionHistory(cuts, c.req.query(), comments, id));
     } catch (e) {
       if (e instanceof MapError) return c.json({ error: e.message }, 400);
       throw e;

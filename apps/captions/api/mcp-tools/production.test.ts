@@ -39,16 +39,26 @@ it("attaches to existing Review versions without an edit, checks stale updates a
   const root = "/api/review/assets/" + link;
   const url = root + "/production";
   const note = await (await request(root + "/comments", { version: 1, t: 1, text: "Stay on the photograph." })).json() as { id: string };
-  const map = { version: 1, groups: [{ start: 0, end: 2, key: "photograph" }] };
+  const map = {
+    version: 1, groups: [{ start: 0, end: 2, key: "photograph", sha256: "ab".repeat(32) }],
+    outputs: [{ output: "teaser", key: "photograph" }],
+  };
   expect((await request(url, map, other)).status).toBe(404);
   expect((await request(url, map)).status).toBe(200);
   expect((await request(url, { ...map, revision: 0 })).status).toBe(409);
   expect((await request(url, { ...map, version_id: second.versionId })).status).toBe(409);
   expect((await request(url + "?version=1", undefined, other)).status).toBe(404);
   expect(await tool("production_attach", {
-    link, version: 2, groups: "key,start,end\nphotograph,1,4",
+    link, version: 2, groups: "key,start,end,sha256\nphotograph,1,4," + "cd".repeat(32),
+    outputs: "output,key\nteaser,photograph",
     responses: [{ comment_id: note.id, text: "Extended", at: 3 }],
   })).toMatchObject({ revision: 1, version: 2 });
+  expect(await tool("production_history", { link, version: 1, compare_to: 2, handles_s: 0.5 })).toMatchObject({
+    comparison: {
+      outputs: [{ output: "teaser", input_impact: "changed", target_inputs: "unchanged" }],
+      by_key: [{ preview: [{ review: link, n: 1, start_s: 0, end_s: 2.5 }, { review: link, n: 2, start_s: 0.5, end_s: 4.5 }] }],
+    },
+  });
   expect(await tool("feedback_trace", { link, comment_id: note.id })).toMatchObject({
     notes: [{ original: { text: "Stay on the photograph." }, destinations: [
       { version: 2, responses: [{ at: 3 }], layers: [{ match: "beat" }] },
