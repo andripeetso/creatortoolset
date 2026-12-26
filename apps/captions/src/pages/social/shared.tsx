@@ -31,31 +31,41 @@ export async function social<T>(path: string, body?: unknown, signal?: AbortSign
 
 export function useReport<T>(path: string | null, poll?: number) {
   const [version, setVersion] = useState(0);
-  const [result, setResult] = useState<{ path: string; data?: T; error?: string }>();
+  const [result, setResult] = useState<{ path: string; data?: T; error?: string; checked?: number }>();
   const [busy, setBusy] = useState(false);
   const refresh = useCallback(() => setVersion((v) => v + 1), []);
   useEffect(() => {
-    if (path === null) return;
+    if (path === null) {
+      setBusy(false);
+      setResult(undefined);
+      return;
+    }
     const controller = new AbortController();
     setBusy(true);
     let timer: ReturnType<typeof setTimeout>;
-    social<T>(path, undefined, controller.signal)
+    const request = version && path.startsWith("/trials?") ? path + "&refresh=1" : path;
+    const resume = () => {
+      if (!document.hidden) refresh();
+    };
+    if (poll) document.addEventListener("visibilitychange", resume);
+    social<T>(request, undefined, controller.signal)
       .then(
         (data) => {
-          if (!controller.signal.aborted) setResult({ path, data });
+          if (!controller.signal.aborted) setResult({ path, data, checked: Date.now() });
         },
         (e) => {
-          if (!controller.signal.aborted) setResult({ path, error: message(e) });
+          if (!controller.signal.aborted) setResult((old) => ({ ...(old?.path === path && old), path, error: message(e) }));
         },
       )
       .finally(() => {
         if (controller.signal.aborted) return;
         setBusy(false);
-        if (poll) timer = setTimeout(refresh, poll);
+        if (poll) timer = setTimeout(resume, poll);
       });
     return () => {
       controller.abort();
       clearTimeout(timer);
+      document.removeEventListener("visibilitychange", resume);
     };
   }, [path, version, refresh, poll]);
   return { ...(result?.path === path ? result : {}), busy, refresh };

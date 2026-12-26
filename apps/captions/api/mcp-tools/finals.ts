@@ -1,5 +1,5 @@
 import { PIECE_KINDS, type Collection, type Piece, type PieceItem, type PieceKind } from "../../contracts/library";
-import { TRIALS, type PublishView } from "../../contracts/publish";
+import { postCaption, POST_LIMIT, TRIALS, type PublishView, type DestinationOptions } from "../../contracts/publish";
 import { ToolError, str, when, type Args, type ToolContext, type ToolModule } from "./types";
 
 // Finals for the assistant: the finished pieces a person keeps (reels, carousels with image/video slides, ads, and
@@ -9,6 +9,7 @@ import { ToolError, str, when, type Args, type ToolContext, type ToolModule } fr
 // Finals directly.
 
 const enc = encodeURIComponent;
+const postOptions = { caption: str, trial: { type: "string", enum: [...TRIALS] }, pending: { type: "string", enum: ["replace", "keep"] }, retry: str };
 /** Finals is the plain top-level folder named Finals in the account's Media Library (the Finals page finds it the same way). */
 const isFinals = (c: Collection) => c.kind === "manual" && c.parentId === null && c.name === "Finals";
 const READ_ONLY = "This piece holds a version this account may not change, so the piece is read only here.";
@@ -90,8 +91,8 @@ export const finalsTools: ToolModule = {
     {
       name: "finals_pieces",
       description:
-        "The user's Finals pieces (finished reels, carousels with image/video slides, ads, and other work across all workspace libraries), newest first: id, name, kind (reel, carousel, ad, other), each version/slide's id and name, which is the winner, the Workshop project it is linked to, and its link in the app. limit defaults to 20; piece (an id) gives that one in full, with each version's post description and where it was posted.",
-      inputSchema: { type: "object", properties: { limit: { type: "integer" }, piece: str } },
+        "The user's Finals pieces (finished reels, carousels with image/video slides, ads, and other work across all workspace libraries), newest first: id, name, kind (reel, carousel, ad, other), each version/slide's id and name, which is the winner, the Workshop project it is linked to, and its link in the app. Filter by title or cut with search, and pass next_offset as offset for more. limit defaults to 20. piece (an id) gives that one in full, with each version's post description and where it was posted.",
+      inputSchema: { type: "object", properties: { limit: { type: "integer" }, offset: { type: "integer", minimum: 0 }, search: str, piece: str } },
     },
     {
       name: "finals_add",
@@ -136,8 +137,14 @@ export const finalsTools: ToolModule = {
     {
       name: "finals_publish",
       description:
-        "Publish a Finals video as a Reel on the user's connected Instagram accounts or Facebook Pages (piece: its id). Call it with no accounts first: it lists the ones it can go to and what was published before. accounts takes their handles or keys. version is the version's id (default: the winner). caption is the post text (default: the version's post description). trial makes an Instagram trial reel, shown to non-followers first: \"manual\" (the user shares it with followers in the Instagram app) or \"auto\" (Instagram does if it performs well). It is public at once and can't be undone here, so publish only when the user asked for it. Call again with no accounts to check the result. An unconfirmed post may be live. Check the account before retrying.",
-      inputSchema: { type: "object", properties: { piece: str, version: str, accounts: { type: "array", items: str }, trial: { type: "string", enum: [...TRIALS] }, caption: str }, required: ["piece"] },
+        "Publish a Finals video as a Reel on the user's connected Instagram accounts or Facebook Pages (piece: its id). Call it with no accounts first: it lists the ones it can go to and what was published before. accounts takes their handles or keys. For different captions or audiences use destinations instead, each with account key, caption, and optional trial, pending or retry. Choose a version explicitly when several have no winner. If already scheduled, pass pending with replace or keep only after checking the user's intent. retry takes the unconfirmed attempt ID after checking the account. caption is the post text (default: the version's post description). trial makes an Instagram trial reel, shown to non-followers first: \"manual\" (the user shares it with followers in the Instagram app) or \"auto\" (Instagram does if it performs well). It is public at once and can't be undone here, so publish only when the user asked for it. Call again with no accounts to check the result. An unconfirmed post may be live. Check the account before retrying.",
+      inputSchema: {
+        type: "object", required: ["piece"],
+        properties: {
+          piece: str, version: str, accounts: { type: "array", items: str }, ...postOptions,
+          destinations: { type: "array", items: { type: "object", properties: { account: str, ...postOptions }, required: ["account", "caption"] } },
+        },
+      },
     },
     {
       name: "finals_piece_trash",
@@ -155,7 +162,7 @@ export const finalsTools: ToolModule = {
         return {
           ...row(ctx, piece, linked, (i) => {
             // the version's own post description, else the one its Workshop session holds for it
-            const text = i.postDescription ?? linked?.versions?.[i.id]?.text;
+            const text = postCaption(i.postDescription, linked?.versions?.[i.id], linked?.description);
             return {
               ...(text ? { post_description: text } : {}),
               ...(i.postings.length ? { posted: i.postings.map((p) => ({ platform: p.platform, ...(p.url ? { url: p.url } : {}), at: when(p.postedAt) })) } : {}),
@@ -167,10 +174,13 @@ export const finalsTools: ToolModule = {
         };
       }
       const limit = Math.min(100, Math.max(1, Math.floor(Number(a.limit)) || 20));
-      const all = (await listedAll(ctx, libs)).reverse();
+      const offset = Math.max(0, Math.floor(Number(a.offset)) || 0);
+      const search = String(a.search ?? "").trim().toLowerCase();
+      const all = (await listedAll(ctx, libs)).reverse().filter((p) =>
+        !search || [p.label, ...p.items.map((i) => i.label ?? "")].some((text) => text.toLowerCase().includes(search)));
       return {
-        pieces: all.slice(0, limit).map((p) => row(ctx, p, links[p.id])),
-        ...(all.length > limit ? { note: `The newest ${limit} of ${all.length}: give limit for more.` } : {}),
+        pieces: all.slice(offset, offset + limit).map((p) => row(ctx, p, links[p.id])),
+        ...(all.length > offset + limit ? { next_offset: offset + limit, note: `Showing ${offset + 1}–${offset + limit} of ${all.length}. Use offset ${offset + limit} for more.` } : {}),
       };
     },
     finals_add: async (a, ctx) => {
@@ -300,6 +310,7 @@ export const finalsTools: ToolModule = {
       };
     },
     finals_piece_update: async (a, ctx) => {
+      if (String(a.post_description ?? "").length > POST_LIMIT) throw new ToolError("Shorten the post description to " + POST_LIMIT + " characters. Nothing was changed.");
       if (!["name", "kind", "winner", "order", "version_name", "post_description"].some((k) => given(a, k)))
         throw new ToolError("Nothing to change: give a name, a kind, a winner, an order, or a version with its version_name or post_description.");
       const own = given(a, "version_name") || given(a, "post_description");
@@ -361,13 +372,9 @@ export const finalsTools: ToolModule = {
         await save(had, { winner: false });
         changed.push("winner cleared");
       }
-      // the route keeps a post description up to its own limit and cuts the rest without a word
-      const kept = version && given(a, "post_description") ? (now.items.find((i) => i.id === version.id)?.postDescription ?? "") : "";
-      const cut = kept && kept.length < String(a.post_description).length;
       return {
         ...row(ctx, now),
         changed,
-        ...(cut ? { note: `The post description was cut to its first ${kept.length.toLocaleString("en-US")} characters: that is the longest one kept.` } : {}),
         ...(changed.length ? {} : { note: "Nothing changed: the piece was like this already." }),
       };
     },
@@ -378,40 +385,80 @@ export const finalsTools: ToolModule = {
       const said = (v: PublishView) => ({
         id: piece.id,
         name: piece.label,
-        accounts: v.accounts.map((x) => ({ key: x.key, platform: x.platform, handle: x.handle, publishing_permission: x.publishingPermission ?? "unknown", ...(x.here ? {} : { other_workspace: true }) })),
-        published: v.publications.map((p) => ({ version: p.itemId, platform: p.platform, handle: p.handle, state: p.state, ...(p.trial ? { trial: p.trial } : {}), ...(p.url ? { url: p.url } : {}), ...(p.warning ? { warning: p.warning } : {}), ...(p.error ? { error: p.error } : {}), at: when(p.at) })),
+        accounts: v.accounts.map((x) => ({ key: x.key, platform: x.platform, handle: x.handle, workspace: x.workspace, publishing_check_failed: x.publishingCheckFailed, publishing_permission: x.publishingPermission ?? "unknown" })),
+        scheduled: v.scheduled?.map((p) => ({ ...p, at: new Date(p.at).toISOString() })),
+        published: v.publications.map((p) => ({ id: p.id, version: p.itemId, source: p.versionId, label: p.label, caption: p.caption, platform: p.platform, handle: p.handle, state: p.state, ...(p.trial ? { trial: p.trial } : {}), ...(p.url ? { url: p.url } : {}), ...(p.warning ? { warning: p.warning } : {}), ...(p.error ? { error: p.error } : {}), at: when(p.at) })),
         link: `${ctx.origin}/finals/${piece.id}`,
       });
       const view = await ctx.json<PublishView>(`${at}/publish`);
-      const asked = Array.isArray(a.accounts) ? a.accounts.map((x) => String(x).trim().replace(/^@/, "").toLowerCase()).filter(Boolean) : [];
-      if (!asked.length) return { ...said(view), ...(view.accounts.length ? {} : { note: "No Instagram or Facebook account is connected: the user adds one in Settings → Social accounts." }) };
-      if (a.trial !== undefined && !TRIALS.some((mode) => mode === a.trial)) throw new ToolError("Choose manual or auto for an Instagram trial reel.");
-      const picked = asked.map((x) => {
-        const hits = view.accounts.filter((y) => y.key.toLowerCase() === x || (y.handle.toLowerCase() === x && (!a.trial || y.platform === "instagram")));
-        if (hits.length !== 1) throw new ToolError(hits.length ? `"${x}" is more than one account: give its key (${hits.map((h) => h.key).join(", ")}).` : `No connected account "${x}": call finals_publish with no accounts to list them.`);
+      const separate = a.destinations !== undefined;
+      if (separate && (!Array.isArray(a.destinations) || !a.destinations.length || ["accounts", ...Object.keys(postOptions)].some((k) => given(a, k))))
+        throw new ToolError("Use either accounts and shared settings or destinations with each account’s own settings.");
+      const asked: Args[] = separate ? a.destinations as Args[] : Array.isArray(a.accounts) ? a.accounts.map((account) => ({ ...a, account })) : [];
+      if (!asked.length) return { ...said(view), ...(view.accounts.length ? {} : { note: "Add an Instagram account or Facebook Page in Settings → Social accounts." }) };
+      const picked = asked.map((options) => {
+        if (!options || typeof options.account !== "string" || (separate && typeof options.caption !== "string"))
+          throw new ToolError("Give each destination an account and caption.");
+        const x = options.account.trim().replace(/^@/, "").toLowerCase();
+        if (options.trial !== undefined && !TRIALS.some((mode) => mode === options.trial)) throw new ToolError("Choose manual or auto for an Instagram trial reel.");
+        const hits = view.accounts.filter((y) => x && (y.key.toLowerCase() === x || (y.handle.toLowerCase() === x && (!options.trial || y.platform === "instagram"))));
+        if (hits.length !== 1) throw new ToolError(hits.length ? `"${x}" is more than one account. Give its key (${hits.map((h) => h.key).join(", ")}).` : `No connected account "${x}". Call finals_publish without accounts to list them.`);
         const hit = hits[0]!;
-        if (a.trial && hit.platform !== "instagram") throw new ToolError("Trial reels are only for Instagram.");
-        return hit;
+        if (options.trial && hit.platform !== "instagram") throw new ToolError("Trial reels are only for Instagram.");
+        return { ...hit, options };
       });
+      if (new Set(picked.map((p) => p.key)).size !== picked.length) throw new ToolError("Give each account only once.");
+      if (!given(a, "version") && piece.items.length > 1 && !piece.items.some((i) => i.winner))
+        throw new ToolError("Which cut should go out? " + piece.items.map((i) => (i.label || "Version " + i.position) + " (" + i.id + ")").join(", "));
       const item = given(a, "version") ? piece.items.find((i) => i.id === String(a.version).trim()) : (piece.items.find((i) => i.winner) ?? piece.items[0]);
       if (!item) throw new ToolError("This piece has no such version: finals_pieces with piece lists its versions.");
       if (!item.versionId || (a.sourceVersion !== undefined && a.sourceVersion !== item.versionId))
         throw new ToolError("The video changed. Check the version before publishing again.");
       let caption = given(a, "caption") ? String(a.caption).trim() : (item.postDescription?.trim() ?? "");
-      if (!caption && !given(a, "caption")) {
+      if (!separate && !caption && !given(a, "caption")) {
         const linked = (await ctx.json<{ pieces: Record<string, Linked> }>("/api/library/workshop")).pieces[piece.id];
-        caption = (linked?.versions?.[item.id]?.text || linked?.description || "").trim();
+        caption = postCaption(item.postDescription, linked?.versions?.[item.id], linked?.description).trim();
       }
-      const accounts = [...new Set(picked.map((p) => p.key))];
-      // The confirmation card replays these arguments. Resolve defaults and handles once, before asking.
-      Object.assign(a, { piece: piece.id, version: item.id, sourceVersion: item.versionId, caption, accounts });
-      const audience = a.trial === "auto" ? " as a trial reel with automatic sharing to followers if it does well"
-        : a.trial === "manual" ? " as a trial reel with manual sharing to followers" : "";
+      const accounts = picked.map((p) => p.key);
+      const destinations: Record<string, DestinationOptions> = {};
+      const lines: string[] = [];
+      for (const { key: account, platform, handle, options } of picked) {
+        const text = separate ? String(options.caption).trim() : caption;
+        if (text.length > POST_LIMIT) throw new ToolError("Shorten the post description to " + POST_LIMIT + " characters or fewer.");
+        const waiting = view.scheduled?.filter((p) => p.versionId === item.versionId && p.account === account) ?? [];
+        const dates = waiting.map((p) => new Date(p.at).toISOString()).join(", ");
+        const action = options.pending;
+        if (waiting.length && action !== "keep" && action !== "replace")
+          throw new ToolError("Already scheduled on " + account + " for " + dates + ". Post now instead, or keep both?");
+        const last = view.publications.find((p) => p.account === account && p.versionId === item.versionId);
+        if (last?.state === "unconfirmed" && options.retry !== last.id) throw new ToolError("The post may be live. Check the account before retrying.");
+        if (last?.state === "running") throw new ToolError("This version is already being published on " + account + ".");
+        if (separate && options.retry && last?.state !== "unconfirmed") throw new ToolError("The last post changed. Check its status again.");
+        if (separate && action && !waiting.length) throw new ToolError("The scheduled post changed. Check its status again.");
+        destinations[account] = {
+          caption: text, previous: last?.id ?? null, trial: options.trial as DestinationOptions["trial"],
+          ...(waiting.length && (action === "keep" || action === "replace") ? { pending: { action, revisions: waiting.map((p) => p.revision).sort() } } : {}),
+          ...(last?.state === "unconfirmed" ? { retry: last.id } : {}),
+        };
+        const audience = options.trial === "auto" ? "Trial reel with automatic sharing to followers if it does well"
+          : options.trial === "manual" ? "Trial reel with manual sharing to followers" : "Regular Reel";
+        lines.push(`@${handle} (${platform === "instagram" ? "Instagram" : "Facebook"}) · ${audience}`);
+        if (waiting.length) lines.push((action === "keep" ? "Keep" : "Replace") + " scheduled posts at " + dates);
+        lines.push(text || "No post description.");
+      }
+      if (a.retry && !Object.values(destinations).some((d) => d.retry === a.retry)) throw new ToolError("The last post changed. Check its status again.");
+      if (a.pending && !Object.values(destinations).some((d) => d.pending)) throw new ToolError("The scheduled post changed. Check its status again.");
+      const decision = JSON.stringify(accounts.map((key) => [key, destinations[key]?.pending, destinations[key]?.previous]));
+      if (a.reviewedDestinations !== undefined && a.reviewedDestinations !== decision) throw new ToolError("The schedule or posting history changed. Review it again.");
+      // Confirmation replays these arguments. Resolve the file, defaults and handles before asking.
+      Object.assign(a, { piece: piece.id, version: item.id, sourceVersion: item.versionId, reviewedDestinations: decision });
+      if (separate) a.destinations = picked.map(({key, options}) => ({ ...options, account: key }));
+      else Object.assign(a, { accounts, caption });
       await ctx.sure(
-        `Publish "${piece.label}" (${item.label || `version ${item.position}`})${audience} on ${picked.map((p) => `@${p.handle} (${p.platform === "instagram" ? "Instagram" : "Facebook"})`).join(", ")}?\n\n${caption || "It has no post description."}`,
+        `Publish "${piece.label}" (${item.label || `version ${item.position}`})?\n${lines.join("\n")}`,
         { yes: "Publish", no: "Not now" },
       );
-      const now = await ctx.json<PublishView>(`${at}/items/${enc(item.id)}/publish`, "POST", { accounts, versionId: item.versionId, caption, trial: a.trial });
+      const now = await ctx.json<PublishView>(`${at}/items/${enc(item.id)}/publish`, "POST", { accounts, versionId: item.versionId, destinations });
       return { note: "Publishing requested. Check the status in Finals or call finals_publish with only piece. If unconfirmed, check the account before retrying.", ...said(now) };
     },
     finals_piece_trash: async (a, ctx) => {

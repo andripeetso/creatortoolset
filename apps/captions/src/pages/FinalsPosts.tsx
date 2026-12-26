@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { CalendarDays, CircleCheck, Link2, Send, X, type LucideIcon } from "lucide-react";
+import { CircleCheck, Link2, Send, X, type LucideIcon } from "lucide-react";
 import type { Piece, PieceItem, PostHint } from "@contracts/library";
 import { PLATFORMS } from "@contracts/connectors";
 import { Button } from "@/components/ui/button";
@@ -121,6 +121,8 @@ export function PostsCard({
   locked,
   readOnly,
   video = false,
+  saved,
+  unsaved,
   change,
   onPiece,
   onError,
@@ -139,6 +141,8 @@ export function PostsCard({
   readOnly: boolean;
   /** `item` is a video that can go out as a Reel. */
   video?: boolean;
+  saved?: Promise<boolean> | null;
+  unsaved?: boolean;
   /** Runs one change to the piece the way the editor runs its others. */
   change: (call: () => Promise<Piece>) => void;
   onPiece: (next: Piece) => void;
@@ -154,7 +158,7 @@ export function PostsCard({
     <Card
       icon={Send}
       title="Posts"
-      status={posts.length ? `Posted on ${[...new Set(posts.map((p) => platformLabel(p.platform)))].join(", ")}` : "No saved posts"}
+      status={posts.length ? `Posted on ${[...new Set(posts.map((p) => platformLabel(p.platform)))].join(", ")}` : "Publishing and history"}
       actions={
         !adding && (
           <>
@@ -165,11 +169,11 @@ export function PostsCard({
                 disabled={locked}
                 onClick={() => change(() => addPostingUndoable(libraryId, piece.id, item, { platform: PLATFORMS[0].id }, "marked as posted", onPiece, onError))}
               >
-                <CircleCheck className="h-4 w-4" /> Mark as posted
+                <CircleCheck className="h-4 w-4" /> Record existing post
               </Button>
             )}
             <Button size="sm" variant="outline" disabled={locked} onClick={() => setAdding(true)}>
-              <Link2 className="h-4 w-4" /> Add link
+              <Link2 className="h-4 w-4" /> Add post link
             </Button>
           </>
         )
@@ -179,10 +183,8 @@ export function PostsCard({
         <>
           {video && item.versionId && !readOnly && (
             <div className="space-y-2">
-              {!locked && <Button size="sm" variant="outline" asChild>
-                <a href={"/finals/social/calendar?item=" + encodeURIComponent(item.id) + "&version=" + encodeURIComponent(item.versionId)}><CalendarDays /> Schedule</a>
-              </Button>}
-              <PublishRow key={item.versionId} libraryId={libraryId} pieceId={piece.id} itemId={item.id} versionId={item.versionId} text={text} disabled={locked} />
+              <PublishRow key={item.versionId} libraryId={libraryId} pieceId={piece.id} itemId={item.id} versionId={item.versionId}
+                title={piece.label} label={item.label || "Version " + item.position} text={text} saved={saved} disabled={(locked || !!unsaved) && !saved} />
             </div>
           )}
           {posts.map((p) => (

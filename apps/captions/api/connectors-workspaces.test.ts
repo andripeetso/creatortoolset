@@ -153,6 +153,71 @@ it("does not infer Page access from an Instagram permission, a handle, or a part
   expect(denied).toHaveBeenCalledTimes(1);
 });
 
+it("keeps verified publishing credentials across temporary failures but drops them on revocation", async () => {
+  linkedLogins();
+  let reply = () => linkedPage();
+  vi.stubGlobal("fetch", async (url: string) => url.includes("/me/permissions") ? permissions() : reply());
+  const refresh = async () => {
+    await checkLinkedPages(owner);
+    return (await readyToPublish(owner, ["facebook:one"]))[0]?.token;
+  };
+  expect(await refresh()).toBe("publishing-token");
+  reply = () => { throw new DOMException("Timeout", "TimeoutError"); };
+  expect(await refresh()).toBe("publishing-token");
+  reply = () => Response.json({}, { status: 503 });
+  expect(await refresh()).toBe("publishing-token");
+  reply = () => Response.json({ data: [], paging: { next: "invalid" } });
+  expect(await refresh()).toBe("publishing-token");
+  reply = () => Response.json({ data: [{ id: "one", instagram_business_account: { id: "ig" } }] });
+  expect(await refresh()).toBe("publishing-token");
+  reply = () => linkedPage("ig", ["ANALYZE"]);
+  expect(await refresh()).toBe("original");
+  reply = () => linkedPage();
+  expect(await refresh()).toBe("publishing-token");
+  vi.stubGlobal("fetch", async () => Response.json({ error: { code: 190 } }, { status: 400 }));
+  expect(await refresh()).toBe("original");
+});
+
+it("checks both sides of a workspace move without letting a previous lookup overwrite the new result", async () => {
+  linkedLogins();
+  let release!: (r: Response) => void;
+  const pending = new Promise<Response>((resolve) => { release = resolve; });
+  const graph = vi.fn(async (url: string) => url.includes("/me/permissions") ? permissions() : linkedPage());
+  graph.mockReturnValueOnce(pending);
+  vi.stubGlobal("fetch", graph);
+  const before = checkLinkedPages(owner);
+  const move = (key: string, projectId: string) => app.request("/api/connectors/accounts/" + key, {
+    method: "PATCH", body: JSON.stringify({ projectId }),
+  });
+  expect((await move("facebook:one", "south")).status).toBe(200);
+  expect((await move("instagram:ig", "south")).status).toBe(200);
+  release(permissions(["pages_show_list"]));
+  await before;
+  expect((await view("south")).accounts[0]?.publishingPermission).toBe("granted");
+  await move("instagram:ig", "north");
+  expect((await view("south")).accounts[0]?.publishingPermission).toBeUndefined();
+  expect(await (await move("facebook:one", "north")).json()).toMatchObject({ publishingPermission: "granted" });
+});
+
+it.each(["direct", "owned_pages", "client_pages"])("finds a linked Page beyond the first %s results", async (edge) => {
+  linkedLogins();
+  const more = { data: [], paging: { next: "https://ignored.example/?after=second", cursors: { after: "second" } } };
+  const requested: string[] = [];
+  vi.stubGlobal("fetch", async (url: string) => {
+    const u = new URL(url);
+    requested.push(u.host);
+    if (u.pathname.endsWith("/me/permissions")) return permissions();
+    const direct = u.pathname.endsWith("/me/accounts");
+    if (direct && edge !== "direct") return Response.json({ data: [] });
+    if (u.pathname.endsWith("/me/businesses")) return Response.json({ data: [{ id: "portfolio", [edge]: more }] });
+    if (!direct && !u.pathname.endsWith("/portfolio/" + edge)) throw new Error("Unexpected request");
+    return u.searchParams.get("after") === "second" ? linkedPage() : Response.json(more);
+  });
+  await checkLinkedPages(owner);
+  expect((await readyToPublish(owner, ["facebook:one"]))[0]?.token).toBe("publishing-token");
+  expect(new Set(requested)).toEqual(new Set(["graph.facebook.com"]));
+});
+
 it("drops results when a Page reconnects during the check and respects its explicit permission", async () => {
   linkedLogins();
   vi.stubGlobal("fetch", async (url: string) => {

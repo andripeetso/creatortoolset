@@ -3648,7 +3648,7 @@ function pruneDescribeJobs() {
   }
 }
 
-export async function workshopFinalsFor(username: string): Promise<Record<string, WorkshopFinal>> {
+export async function workshopFinalsFor(username: string, only?: ReadonlySet<string>): Promise<Record<string, WorkshopFinal>> {
   const out: Record<string, WorkshopFinal> = {};
   // the workspace the request works in: another workspace's session titles and text never show here (a phone, with none, gets all as before)
   const ws = await listWorkspaceId({ username } as SessionUser);
@@ -3658,6 +3658,7 @@ export async function workshopFinalsFor(username: string): Promise<Record<string
     .prepare("SELECT id, library_id, workshop_session AS session, workshop_doc AS doc FROM pieces WHERE workshop_session IS NOT NULL AND trashed_at IS NULL")
     .all() as { id: string; library_id: string; session: string; doc: string | null }[];
   for (const row of rows) {
+    if (only && !only.has(row.id)) continue;
     if (libraryRole(username, row.library_id) !== "owner") continue;
     const meta = await readSession(row.session);
     if (!meta || (here && !here(meta.projectId))) continue;

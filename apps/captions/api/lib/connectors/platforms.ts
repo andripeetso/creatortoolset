@@ -47,7 +47,7 @@ async function getJson(url: string | URL, init?: RequestInit): Promise<Rec> {
   const body = (await res.json().catch(() => ({}))) as Rec;
   if (!res.ok || (isRec(body.error) && body.error.code !== "ok")) {
     const e = isRec(body.error) ? str(body.error.message) || str(body.error.code) : str(body.error_description) || str(body.error);
-    throw new Error(e || `HTTP ${res.status}`);
+    throw new Error(e || `HTTP ${res.status}`, { cause: isRec(body.error) ? body.error.code : undefined });
   }
   return body;
 }
@@ -140,33 +140,92 @@ export async function finishLogin(kind: LoginKind, code: string, redirect: strin
   return accountsFromGrant(kind, await exchangeCode(kind, code, redirect, verifier));
 }
 
-/** A read-only check of the person's grant. A failed or partial lookup says nothing about permission. */
-async function metaPermissions(token: string): Promise<Set<string> | undefined> {
-  const result = await getJson(`${META}/me/permissions?limit=100`, {
-    headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5_000),
-  }).catch(() => null);
-  if (!Array.isArray(result?.data) || !result.data.length || (isRec(result.paging) && result.paging.next)) return;
-  const rows = result.data.filter(isRec);
-  if (rows.length !== result.data.length || !rows.every((p) => p.permission && p.status)) return;
-  return new Set(rows.filter((p) => p.status === "granted").map((p) => str(p.permission)));
+/** Follow only the cursor, never a returned URL (which may include credentials). */
+async function* metaRows(token: string, edge: string, fields: string, signal: AbortSignal, first?: Rec) {
+  const query = new URLSearchParams({ limit: "100" });
+  if (fields) query.set("fields", fields);
+  const seen = new Set<string>();
+  for (;;) {
+    const result = first ?? await getJson(`${META}/${edge}?${query}`, { headers: { Authorization: `Bearer ${token}` }, signal });
+    first = undefined;
+    if (!Array.isArray(result.data) || !result.data.every(isRec)) throw new Error("Incomplete Meta response");
+    yield* result.data as Rec[];
+    const paging = result.paging;
+    if (paging == null) return;
+    if (!isRec(paging)) throw new Error("Incomplete Meta pagination");
+    if (!paging.next) return;
+    const after = (isRec(paging.cursors) && str(paging.cursors.after)) || new URL(str(paging.next)).searchParams.get("after");
+    if (!after || seen.has(after)) throw new Error("Incomplete Meta pagination");
+    seen.add(after);
+    query.set("after", after);
+  }
 }
 
-const pageTasks = (p: Rec) => Array.isArray(p.tasks) ? p.tasks.map((task) => str(task).replace(/^PROFILE_PLUS_/, "")) : undefined;
+/** An unavailable or malformed permission list cannot establish that a scope was revoked. */
+async function metaPermissions(token: string, signal: AbortSignal) {
+  const granted = new Set<string>();
+  let listed = false;
+  for await (const p of metaRows(token, "me/permissions", "", signal)) {
+    if (typeof p.permission !== "string" || !p.permission || !["granted", "declined", "expired"].includes(str(p.status))) return;
+    listed = true;
+    if (p.status === "granted") granted.add(p.permission);
+  }
+  return listed ? granted : undefined;
+}
+
+const pageTasks = (p: Rec) => Array.isArray(p.tasks) && p.tasks.every((task) => typeof task === "string")
+  ? p.tasks.map((task) => task.replace(/^PROFILE_PLUS_/, "")) : undefined;
 const pageScopes = ["pages_show_list", "pages_manage_posts", "pages_read_engagement"];
 
-/** Check the Page that Meta actually links to this Instagram login. No post, upload or new sign-in. */
+/** Some Pages are only reachable through a business portfolio. Its two Page lists paginate independently. */
+async function* portfolioPages(token: string, fields: string, signal: AbortSignal) {
+  const edges = ["owned_pages", "client_pages"];
+  const nested = edges.map((edge) => `${edge}.limit(100){${fields}}`).join(",");
+  for await (const business of metaRows(token, "me/businesses", `id,${nested}`, signal)) {
+    for (const edge of edges) {
+      const pages = business[edge];
+      if (pages == null) continue;
+      if (!isRec(pages)) throw new Error("Incomplete portfolio response");
+      yield* metaRows(token, `${encodeURIComponent(str(business.id))}/${edge}`, fields, signal, pages);
+    }
+  }
+}
+
+async function* metaPages(token: string, fields: string, signal: AbortSignal) {
+  yield* metaRows(token, "me/accounts", `${fields},tasks`, signal);
+  try {
+    yield* portfolioPages(token, `${fields},tasks`, signal);
+  } catch (e) {
+    // A portfolio that rejects the tasks field can still be connected for analytics.
+    if (!(e instanceof Error && e.cause === 100)) throw e;
+    yield* portfolioPages(token, fields, signal);
+  }
+}
+
+/** null means access was denied or the link is gone. An inconclusive lookup leaves the last verified link alone. */
 export async function linkedPageForPublishing(token: string, instagramId: string) {
-  const permissions = await metaPermissions(token);
-  if (!permissions || !pageScopes.every((scope) => permissions.has(scope))) return;
-  const fields = "id,tasks,instagram_business_account{id},access_token";
-  const pages = await getJson(`${META}/me/accounts?${new URLSearchParams({ fields, limit: "100" })}`, {
-    headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5_000),
-  }).catch(() => null);
-  if (!Array.isArray(pages?.data)) return;
-  for (const p of pages.data) {
-    if (!isRec(p) || !isRec(p.instagram_business_account) || str(p.instagram_business_account.id) !== instagramId) continue;
-    if (str(p.id) && str(p.access_token) && pageTasks(p)?.includes("CREATE_CONTENT"))
-      return { id: str(p.id), token: str(p.access_token) };
+  const signal = AbortSignal.timeout(5_000);
+  try {
+    const permissions = await metaPermissions(token, signal);
+    if (!permissions) return;
+    if (!pageScopes.every((scope) => permissions.has(scope))) return null;
+    let incomplete = false;
+    for await (const p of metaPages(token, "id,instagram_business_account{id},access_token", signal)) {
+      const ig = p.instagram_business_account;
+      if (!str(p.id) || (ig != null && (!isRec(ig) || !str(ig.id)))) {
+        incomplete = true;
+        continue;
+      }
+      if (!isRec(ig) || str(ig.id) !== instagramId) continue;
+      const tasks = pageTasks(p);
+      if (tasks && !tasks.includes("CREATE_CONTENT")) return null;
+      if (tasks && str(p.access_token)) return { id: str(p.id), token: str(p.access_token) };
+      incomplete = true; // a second listing of the Page may have both tasks and token
+    }
+    return incomplete ? undefined : null;
+  } catch (e) {
+    if (e instanceof Error && e.cause === 190) return null;
+    return;
   }
 }
 
@@ -174,33 +233,40 @@ export async function accountsFromGrant(kind: LoginKind, t: Grant): Promise<NewA
   if (kind === "meta") {
     const long = t;
     const fields = "id,name,username,access_token,followers_count,picture{url},instagram_business_account{id,username,name,profile_picture_url,followers_count,media_count}";
-    const [pages, permissions] = await Promise.all([
-      getJson(`${META}/me/accounts?${new URLSearchParams({ fields: `${fields},tasks`, limit: "100", access_token: str(long.access_token) })}`),
-      metaPermissions(long.access_token),
-    ]);
-    const permission = (...names: string[]): NewAccount["publishingPermission"] =>
-      permissions ? (names.every((name) => permissions.has(name)) ? "granted" : "missing") : undefined;
-    // a Page a person reaches through a business portfolio (not a role on the Page itself) is missing from /me/accounts
-    const biz = await getJson(`${META}/me/businesses?${new URLSearchParams({ fields: `owned_pages.limit(100){${fields}},client_pages.limit(100){${fields}}`, limit: "50", access_token: str(long.access_token) })}`).catch((e) => (console.warn("meta businesses:", e instanceof Error ? e.message : e), {}));
-    const listed = (x: unknown) => (isRec(x) && Array.isArray(x.data) ? x.data.filter(isRec) : []);
-    const all = [...listed(pages), ...listed(biz).flatMap((b) => [...listed(b.owned_pages), ...listed(b.client_pages)])];
+    const pending = metaPermissions(long.access_token, AbortSignal.timeout(5_000)).catch(() => undefined);
+    const pages = new Map<string, Rec>();
+    try {
+      for await (const page of metaPages(long.access_token, fields, AbortSignal.timeout(TIMEOUT))) {
+        const id = str(page.id);
+        if (!id || !str(page.access_token)) continue;
+        const previous = pages.get(id);
+        if (!previous || (!pageTasks(previous) && pageTasks(page))) pages.set(id, page);
+      }
+    } catch (e) {
+      // A portfolio lookup may be unavailable even when direct Page access works.
+      if (!pages.size || (e instanceof Error && e.cause === 190)) throw e;
+    }
+    const permissions = await pending;
+    const permission = (allowed: boolean | undefined, ...names: string[]): NewAccount["publishingPermission"] => {
+      if (allowed === false || permissions && names.some((name) => !permissions.has(name))) return "missing";
+      return allowed && permissions ? "granted" : undefined;
+    };
     const out: NewAccount[] = [];
-    const seen = new Set<string>();
-    for (const p of all.filter((p) => str(p.access_token) && !seen.has(str(p.id)) && seen.add(str(p.id)))) {
+    for (const p of pages.values()) {
       const token = str(p.access_token); // a Page token from a long-lived user token does not expire
       // Login permissions cover the app. Tasks can differ for each Page, and business listings may omit them.
       const tasks = pageTasks(p);
-      const canCreate = !tasks || tasks.includes("CREATE_CONTENT");
-      const facebook = canCreate ? permission(...pageScopes) : "missing";
-      const instagram = canCreate || tasks?.includes("MANAGE") ? permission("instagram_content_publish", "instagram_basic", "pages_read_engagement") : "missing";
       const adsToken = permissions?.has("ads_read") ? long.access_token : undefined;
+      const canCreate = tasks?.includes("CREATE_CONTENT");
+      const facebook = permission(canCreate, ...pageScopes);
+      const instagram = permission(canCreate || tasks?.includes("MANAGE"), "instagram_content_publish", "instagram_basic", "pages_read_engagement");
       const instagramPublishing = instagram === "missing" ? undefined : {
         token: long.access_token, expiresAt: long.expires_in ? Date.now() + long.expires_in * 1000 : undefined,
       };
       const pic = isRec(p.picture) && isRec(p.picture.data) ? str(p.picture.data.url) : undefined;
-      out.push({ platform: "facebook", platformId: str(p.id), handle: str(p.username) || str(p.name), name: str(p.name), avatar: pic, via: "login", token, adsToken, publishingPermission: facebook, stats: { followers: num(p.followers_count) } });
+      out.push({ platform: "facebook", platformId: str(p.id), handle: str(p.username) || str(p.name), name: str(p.name), avatar: pic, via: "login", token, adsToken, messaging: permissions?.has("pages_messaging"), adReporting: permissions?.has("ads_read"), publishingPermission: facebook, stats: { followers: num(p.followers_count) } });
       const ig = isRec(p.instagram_business_account) ? p.instagram_business_account : null;
-      if (ig) out.push({ platform: "instagram", platformId: str(ig.id), handle: str(ig.username), name: str(ig.name), avatar: str(ig.profile_picture_url) || undefined, via: "login", token, adsToken, instagramPublishing, publishingPermission: instagram, stats: { followers: num(ig.followers_count), posts: num(ig.media_count) } });
+      if (ig) out.push({ platform: "instagram", platformId: str(ig.id), handle: str(ig.username), name: str(ig.name), avatar: str(ig.profile_picture_url) || undefined, via: "login", token, adsToken, messaging: permissions?.has("instagram_manage_messages"), adReporting: permissions?.has("ads_read"), instagramPublishing, publishingPermission: instagram, stats: { followers: num(ig.followers_count), posts: num(ig.media_count) } });
     }
     if (!out.length) throw new Error("No Facebook Pages available. Sign in with a profile that manages the Page and select it under “Opt in to current Pages only” in Meta.");
     return out;

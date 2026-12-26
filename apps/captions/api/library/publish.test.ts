@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -92,17 +92,24 @@ describe("publishing a Finals video", () => {
     });
     await checkLinkedPages("ana");
     try {
-      const seen = meta();
+      // A background refresh while Meta takes the upload must not switch credentials before the final request.
+      let refresh: Promise<void> | undefined;
+      const seen = meta((url) => {
+        if (url.includes("/me/permissions")) return new Error("Timeout");
+        if (url.includes("rupload")) refresh = checkLinkedPages("ana");
+      });
       const res = await f.send({ accounts: ["facebook:pg1"] });
       const view = await res.json() as PublishView;
       expect(view.accounts.find((a) => a.platform === "facebook")?.publishingPermission).toBe("granted");
       expect(JSON.stringify(view)).not.toContain("linked-page-token");
       expect(await settled(f.at)).toMatchObject([{ state: "done" }]);
+      expect(refresh).toBeDefined();
+      await refresh;
       expect(seen.find((s) => s.body.upload_phase === "finish")?.auth).toBe("OAuth linked-page-token");
       const scheduled = await final();
       const { id: itemId, versionId } = scheduled.piece.items[0]!;
       const calendar = (await (await call("/api/library/social")).json()) as SocialHome;
-      expect(calendar.accounts.find((a) => a.platform === "facebook")?.publishingPermission).toBe("granted");
+      expect(calendar.accounts.find((a) => a.platform === "facebook")).toMatchObject({ publishingPermission: "granted", publishingCheckFailed: true });
       const at = Date.now() + 60_000;
       const plans = [{ itemId, versionId, at, account: "facebook:pg1", caption: "On the calendar" }];
       expect((await call("/api/library/social/schedule", { plans })).status).toBe(200);
@@ -166,8 +173,10 @@ describe("publishing a Finals video", () => {
   it("never sends a trial as a file upload, where Instagram might post it to everyone", async () => {
     const f = await final();
     const seen = meta();
-    await f.send({ accounts: ["instagram:ig1"], trial: "auto" });
-    expect(await settled(f.at)).toMatchObject([{ state: "failed", error: expect.stringContaining("public https address") }]);
+    const result = await f.send({ accounts: ["instagram:ig1"], trial: "auto" });
+    expect(result.status).toBe(409);
+    expect(await result.text()).toContain("public https address");
+    expect(await settled(f.at)).toEqual([]);
     expect(seen).toEqual([]);
   });
 
@@ -328,6 +337,14 @@ describe("publishing a Finals video", () => {
       expect((await tool(args)).error).toBe(true);
       expect((await tool({ ...args, trial: "manual" })).error).toBe(false);
       expect((await settled(f.at))[0]).toMatchObject({ platform: "instagram", state: "done", trial: "manual" });
+      const destinations = [{ account: "instagram:ig1", caption: "Trial text", trial: "manual" }, { account: "facebook:pg1", caption: "Page text" }];
+      expect((await tool({ ...args, destinations })).error).toBe(true);
+      expect((await tool({ piece: f.piece.id, destinations })).error).toBe(false);
+      const both = await settled(f.at);
+      expect(both.slice(0, 2)).toMatchObject([
+        { platform: "facebook", state: "done", caption: "Page text" },
+        { platform: "instagram", state: "done", caption: "Trial text", trial: "manual" },
+      ]);
     } finally {
       patchAccount("ana", "facebook:pg1", { handle: "tinypage" });
     }
@@ -338,6 +355,117 @@ describe("social calendar", () => {
   const root = "/api/library/social";
   const home = async () => (await (await call(root)).json()) as SocialHome;
   const account = "instagram:ig1";
+  it("uses the Workshop caption and excludes a whole piece when a sibling is hidden", async () => {
+    const { registerLibrarySlot, resetLibrarySlots } = await import("./sources");
+    const first = await final();
+    const second = await final();
+    const item = first.piece.items[0]!;
+    const hidden = second.piece.items[0]!;
+    const folder = path.join(dir, "workshop", "sessions", "tiny-session");
+    mkdirSync(path.join(folder, "docs"), { recursive: true });
+    writeFileSync(path.join(folder, "meta.json"), JSON.stringify({ id: "tiny-session", owner: "ana", title: "Tiny", sources: [], drafts: [] }));
+    writeFileSync(path.join(folder, "docs", "tiny-doc.json"), JSON.stringify({
+      id: "tiny-doc", sessionId: "tiny-session", kind: "reel", title: "Tiny", blocks: [{ id: "b1", text: "Tiny reel" }], versions: [],
+      caption: { text: "Main caption" }, captions: { [item.id]: { text: "Hook A caption" } },
+    }));
+    libraryDb().prepare("UPDATE pieces SET workshop_session='tiny-session', workshop_doc='tiny-doc' WHERE id=?").run(first.piece.id);
+    libraryDb().prepare("UPDATE piece_items SET piece_id=?, position=2 WHERE id=?").run(first.piece.id, hidden.id);
+    const choices = async () => (await home()).videos.filter((v) => v.pieceId === first.piece.id);
+    expect((await choices()).map((v) => v.caption)).toEqual(["Hook A caption", "Main caption"]);
+    registerLibrarySlot("test", { policies: [{ sourceId: "library", canSee: (_v, r) => r.versionId !== hidden.versionId }] });
+    try {
+      expect(await choices()).toEqual([]);
+      expect((await call(first.at + "/publish")).status).toBe(404);
+      const plan = {itemId: item.id, versionId: item.versionId, at: Date.now() + 60000, account, caption: "Hook A"};
+      expect((await call(root + "/schedule", { plans: [plan] })).status).toBe(400);
+    } finally {
+      resetLibrarySlots();
+    }
+  });
+
+  it("replaces only the reviewed pending send and keeps the original file and caption in history", async () => {
+    const seen = meta();
+    const f = await final();
+    const { id: itemId, versionId } = f.piece.items[0]!;
+    const at = Date.now() + 60000;
+    const plan = { itemId, versionId, at, account, caption: "Scheduled" };
+    expect((await call(root + "/schedule", { plans: [plan] })).status).toBe(200);
+    const view = await (await call(f.at + "/publish")).json() as PublishView;
+    const pending = view.scheduled![0]!;
+    expect(pending).toMatchObject(plan);
+    const list = async () => ((await (await call("/api/library/" + LIB + "/pieces")).json()) as {pieces: Piece[]}).pieces.find((p) => p.id === f.piece.id);
+    expect((await list())?.scheduled).toBe(true);
+    const send = (revisions: string[]) => f.send({ accounts: [account], versionId,
+      destinations: { [account]: { caption: "Immediate", pending: { action: "replace", revisions } } } });
+    expect((await f.send({ accounts: [account] })).status).toBe(409);
+    expect((await send(["stale"])).status).toBe(409);
+    expect(seen).toEqual([]);
+    expect((await send([pending.revision])).status).toBe(202);
+    const result = await settled(f.at);
+    expect((await list())?.scheduled).toBeUndefined();
+    expect((await f.send({accounts: [account], destinations: { [account]: { caption: "Outdated", previous: null } } })).status).toBe(409);
+    expect(result[0]).toMatchObject({ caption:"Immediate", versionId, label:"V1", state:"done" });
+    expect((await send([pending.revision])).status).toBe(409);
+    await dispatchDue(at + 1);
+    expect(seen.filter((r) => r.url.endsWith("/media_publish"))).toHaveLength(1);
+    const replacement = await final();
+    libraryDb().prepare("UPDATE piece_items SET version_id=?,label='Later' WHERE id=?").run(replacement.piece.items[0]!.versionId!,itemId);
+    expect((await home()).posts.find((p) => p.id === result[0]?.id)).toMatchObject({ label:"V1", caption:"Immediate", versionId });
+    expect((await home()).posts.find((p) => p.id === pending.id)?.state).toBe("cancelled");
+  });
+
+  it("keeps deliberate repeats, sends different audiences and rejects a second unconfirmed attempt", async () => {
+    process.env.PUBLIC_ORIGIN = "https://studio.example.com";
+    const f = await final();
+    const { id:itemId, versionId } = f.piece.items[0]!;
+    const at = Date.now() + 60000;
+    const seen = meta();
+    const plan = {itemId, versionId, at, account, caption:"Later"};
+    await call(root + "/schedule", { plans: [plan] });
+    const q = (await home()).posts.find((p) => p.itemId === itemId)!;
+    expect((await f.send({ accounts:[account,"facebook:pg1"], versionId, destinations:{
+      [account]: {caption:"Instagram only", trial:"manual", pending:{action:"keep",revisions:[q.revision]}},
+      "facebook:pg1":{caption:"Page only"},
+    } })).status).toBe(202);
+    await settled(f.at);
+    expect(seen.find((r) => r.url.endsWith("/media"))?.body).toMatchObject({caption:"Instagram only",trial_params:{graduation_strategy:"MANUAL"}});
+    expect(seen.find((r) => r.body.upload_phase === "finish")?.body).toMatchObject({description:"Page only"});
+    await dispatchDue(at);
+    await settled(f.at);
+    expect(seen.filter((r) => r.url.endsWith("/media_publish"))).toHaveLength(2);
+    meta((url) => url.endsWith("/media_publish") ? new Error("Lost response") : undefined);
+    const other = await final();
+    await other.send({accounts:[account]});
+    const uncertain = (await settled(other.at))[0]!;
+    expect(uncertain.state).toBe("unconfirmed");
+    expect((await other.send({accounts:[account]})).status).toBe(409);
+    meta();
+    expect((await other.send({accounts:[account], destinations:{[account]:{caption:"Checked",retry:uncertain.id}}})).status).toBe(202);
+    expect((await settled(other.at))[0]?.state).toBe("done");
+  });
+
+  it("refuses unavailable originals, unreachable trials, oversized captions and posts past a chosen window", async () => {
+    const seen = meta();
+    const f = await final();
+    const { id:itemId, versionId } = f.piece.items[0]!;
+    const at = Date.now() + 60000;
+    const plan = {itemId,versionId,at,account,caption:"Try this"};
+    expect((await f.send({accounts: [account, "facebook:pg1"], destinations: { [account]: {caption:"test"} } })).status).toBe(400);
+    expect((await f.send({accounts: [account], trial:"auto", destinations: { [account]: {caption:"test"} } })).status).toBe(400);
+    process.env.PUBLIC_ORIGIN = "https://";
+    const submit = (extra: object) => call(root + "/schedule",{plans:[{...plan,...extra}]});
+    expect((await submit({trial:"auto"})).status).toBe(400);
+    expect((await submit({lateMinutes:15})).status).toBe(200);
+    await dispatchDue(at + 48 * 3600000);
+    expect((await home()).posts.find((p) => p.itemId === itemId)?.error).toContain("window passed");
+    const patch = await app.request(f.at + "/items/" + itemId,{method:"PATCH",headers:auth,body:JSON.stringify({postDescription:"x".repeat(2201)})});
+    expect(patch.status).toBe(400);
+    libraryDb().prepare("UPDATE asset_versions SET source_key='absent' WHERE id=?").run(versionId!);
+    expect((await submit({})).status).toBe(400);
+    expect((await f.send({accounts:[account]})).status).toBe(409);
+    expect(seen).toEqual([]);
+  });
+
   it("schedules different destinations atomically, then sends the due trial once even with competing workers", async () => {
     process.env.PUBLIC_ORIGIN = "https://studio.example.com";
     const seen = meta();

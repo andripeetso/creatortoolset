@@ -1,3 +1,4 @@
+import { POST_LIMIT } from "../../contracts/publish";
 import { Hono, type Context } from "hono";
 import { randomUUID } from "node:crypto";
 import { copyFile, mkdir, rm, stat } from "node:fs/promises";
@@ -830,7 +831,7 @@ interface PostingRow {
   created_by: string;
 }
 
-export const POST_LIMIT = 2200; // Instagram's caption limit: the longest post description kept
+export { POST_LIMIT };
 const pieceIn = (libraryId: string, pid: string) =>
   db().prepare("SELECT * FROM pieces WHERE id = ? AND library_id = ?").get(pid, libraryId) as PieceRow | undefined;
 export const itemIn = (pieceId: string, iid: string) =>
@@ -847,8 +848,7 @@ export async function writablePiece(username: string, libraryId: string, pid: st
   if (!piece) return undefined;
   const items = db()
     .prepare(
-      `SELECT i.version_id AS version_id, v.asset_id AS asset_id FROM piece_items i
-       LEFT JOIN delivery_versions v ON v.id = i.version_id WHERE i.piece_id = ?`,
+      `SELECT i.version_id, (SELECT asset_id FROM delivery_versions WHERE id=i.version_id) AS asset_id FROM piece_items i WHERE i.piece_id=?`,
     )
     .all(piece.id) as { version_id: string | null; asset_id: string | null }[];
   for (const i of items) {
@@ -1031,9 +1031,12 @@ collectionApp.get("/:id/pieces", async (c) => {
     .all(libraryId, cid, cid, c.req.query("trash") === "1" ? 1 : 0) as unknown as PieceRow[];
   const visibleRows = viewer.role === "owner" ? rows : rows.filter((r) => !r.merged);
   const { pieces: hydrated, assetByVersion } = piecesOf(visibleRows);
+  const scheduled = new Set(db().prepare("SELECT version FROM social_schedule WHERE owner=? AND started IS NULL AND cancelled IS NULL")
+    .all(c.get("user").username).map((q) => q.version));
   const pieces: Piece[] = [];
   for (const p of hydrated) {
     const seen = await visibleItems(viewer, libraryId, p, assetByVersion);
+    if (seen.items.some((item) => scheduled.has(item.versionId))) seen.scheduled = true;
     if (seen.items.length || !p.items.length) pieces.push(seen);
   }
   return c.json({ pieces });
@@ -1321,11 +1324,13 @@ collectionApp.patch("/:id/pieces/:pid/items/:iid", async (c) => {
   const label = body?.label === undefined ? item.label : itemLabel(body.label);
   const position = typeof body?.position === "number" && Number.isFinite(body.position) ? body.position : item.position;
   const winner = typeof body?.winner === "boolean" ? body.winner : item.winner === 1;
+  if (typeof body?.postDescription === "string" && body.postDescription.length > POST_LIMIT)
+    return c.json({ error: "Keep the post description within " + POST_LIMIT + " characters.", code: "invalid" }, 400);
   const post =
     body?.postDescription === undefined
       ? item.post_description
       : typeof body.postDescription === "string" && body.postDescription.trim()
-        ? body.postDescription.slice(0, POST_LIMIT)
+        ? body.postDescription
         : null;
   const versionId = typeof body?.versionId === "string" && body.versionId !== item.version_id ? body.versionId : null;
   if (versionId) {

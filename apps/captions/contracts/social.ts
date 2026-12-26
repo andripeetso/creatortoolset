@@ -1,6 +1,6 @@
 import type { Publication, PublishAccount, Trial } from "./publish";
 
-/** Visible in the destination picker even when a read-only connector exists. */
+/** Listed in Settings so a read-only connection is distinguishable from a publishing destination. */
 export const unavailableDestinations = ["TikTok", "YouTube Shorts", "Threads", "LinkedIn", "Pinterest", "X"] as const;
 export const destinationName = (a: Pick<PublishAccount, "platform" | "handle">) =>
   (a.platform === "instagram" ? "Instagram" : "Facebook") + " · @" + a.handle;
@@ -22,6 +22,8 @@ export interface Plan {
   caption: string;
   trial?: Trial;
   at: number;
+  lateMinutes?: number;
+  retry?: string;
 }
 export interface CalendarPost extends Omit<Publication, "state"> {
   state: Publication["state"] | "scheduled" | "cancelled";
@@ -31,6 +33,9 @@ export interface CalendarPost extends Omit<Publication, "state"> {
   caption: string;
   mediaId?: string;
   revision?: string;
+  lateMinutes?: number;
+  startedAt?: number;
+  attemptAt?: number;
 }
 export interface RuleInput {
   account: string;
@@ -73,11 +78,12 @@ export interface Topic {
 }
 export interface Audience {
   topics: Topic[];
-  comments: number;
-  messages: number;
+  comments: number | null;
+  messages: number | null;
   warnings: string[];
 }
 export interface TrialStats {
+  checkedAt?: number;
   id: string;
   views?: number;
   reach?: number;

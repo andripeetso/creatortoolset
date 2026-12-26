@@ -2,19 +2,18 @@ import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
 import type { CalendarPost, Plan, ReplyRule, RuleInput, SocialHome, SocialVideo } from "../../contracts/social";
 import { matchesComment } from "../../contracts/social";
-import { TRIALS, type PublishPlatform } from "../../contracts/publish";
+import { postCaption, POST_LIMIT, TRIALS } from "../../contracts/publish";
 import { sessionOf, type AuthVars } from "../auth";
 import { adReport, audience, comments, problem, recent, replySender, trialStats } from "../lib/connectors/social";
 import { publishingPermission, readConnectors } from "../lib/connectors/store";
-import { publishingAccounts, readyToPublish } from "../lib/connectors/linked-page";
+import { readyToPublish } from "../lib/connectors/linked-page";
 import { env } from "../lib/env";
 import { currentWorkspaceId, explicitWorkspaceId, workspaceScope } from "../lib/workspace-scope";
 import { workspacePermissionsOf } from "../lib/workspaces";
 import { findUser, LOCAL_USER, mayChange, type SessionUser } from "../users";
-import { librariesHere } from "./access";
-import { POST_LIMIT, writablePiece } from "./collections";
+import { librariesHere, libraryChanged, libraryRole, mayWrite } from "./access";
 import { libraryDb as db } from "./db";
-import { originalAvailable, publishable, startPosts, writeBatch } from "./publish";
+import { deliveryProblem, destinations, publishable, retryProblem, startPosts, writeBatch } from "./publish";
 import { mayServe } from "./upload-gate";
 
 interface Scope {
@@ -24,11 +23,14 @@ interface Scope {
 interface Scheduled extends Scope, Plan {
   id: string;
   handle: string;
+  title: string;
+  label: string;
   revision: string;
 }
 class Invalid extends Error {}
 const scope = async (user: SessionUser): Promise<Scope> => ({ owner: user.username, workspace: (await currentWorkspaceId(user)) ?? "" });
-const accounts = (s: Scope, all = readConnectors(s.owner).accounts) => all.filter((a) => publishable(a) && (!a.projectId || a.projectId === s.workspace));
+const accounts = (s: Scope, all = readConnectors(s.owner).accounts) =>
+  all.filter((a) => publishable(a) && (!a.projectId || a.projectId === s.workspace));
 function accountFor(s: Scope, key?: string, all = readConnectors(s.owner).accounts) {
   const account = accounts(s, all).find((a) => a.key === key);
   if (!account) throw new Invalid("Check the account in Settings → Social accounts.");
@@ -45,24 +47,40 @@ async function permitted(s: Scope) {
   );
 }
 
-async function videos(s: Scope, item?: string) {
+// Fetch all siblings together. A hidden slide makes its entire piece unavailable for posting.
+async function videos(s: Scope, item?: string, captions = false) {
   const result: SocialVideo[] = [];
+  const linked = new Set<string>();
   for (const lib of await librariesHere(s.owner)) {
+    if (!libraryRole(s.owner, lib.id)) continue;
     const rows = db()
       .prepare(
-        `SELECT p.library_id libraryId, p.label title, p.id pieceId,
+        `SELECT p.library_id libraryId, p.label title, p.id pieceId, p.workshop_session linked,
       i.id itemId, COALESCE(NULLIF(i.label,''),a.title,'Video') label, i.version_id versionId,
-      COALESCE(i.post_description,'') caption, i.winner
-      FROM pieces p JOIN piece_items i ON i.piece_id=p.id JOIN delivery_versions v ON v.id=i.version_id
-      JOIN delivery_items a ON a.id=v.asset_id AND a.library_id=p.library_id
-      WHERE p.library_id=? AND p.trashed_at IS NULL AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL
-        AND a.kind='video' AND (? IS NULL OR i.id=?) ORDER BY p.created_at DESC, i.position`,
+      COALESCE(i.post_description,'') caption, i.winner, v.asset_id asset, a.kind
+      FROM pieces p JOIN piece_items i ON i.piece_id=p.id
+      LEFT JOIN delivery_versions v ON v.id=i.version_id
+      LEFT JOIN delivery_items a ON a.id=v.asset_id AND a.library_id=p.library_id AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL
+      WHERE p.library_id=? AND p.trashed_at IS NULL AND (? IS NULL OR p.id=(SELECT piece_id FROM piece_items WHERE id=?))
+      ORDER BY p.created_at DESC,i.position`,
       )
-      .all(lib.id, item ?? null, item ?? null) as unknown as SocialVideo[];
-    const checked = new Map<string, boolean>();
+      .all(lib.id, item ?? null, item ?? null) as unknown as (SocialVideo & { asset: string | null; kind: string | null; linked: string | null })[];
+    const hidden = new Set<string>();
     for (const row of rows) {
-      if (!checked.has(row.pieceId)) checked.set(row.pieceId, !!(await writablePiece(s.owner, lib.id, row.pieceId)));
-      if (checked.get(row.pieceId)) result.push(row);
+      if (!row.asset || !row.versionId || !(await mayWrite(s.owner, lib.id, row.asset, row.versionId))) hidden.add(row.pieceId);
+    }
+    for (const { asset: _asset, kind, linked: session, ...video } of rows) {
+      if (kind !== "video" || hidden.has(video.pieceId) || (item && video.itemId !== item)) continue;
+      if (session && !video.caption.trim()) linked.add(video.pieceId);
+      result.push(video);
+    }
+  }
+  if (linked.size && captions) {
+    const { workshopFinalsFor } = await import("../workshop");
+    const links = await workshopFinalsFor(s.owner, linked);
+    for (const video of result) {
+      const link = links[video.pieceId];
+      video.caption = postCaption(video.caption, link?.versions[video.itemId], link?.description);
     }
   }
   return result;
@@ -72,7 +90,7 @@ function calendar(s: Scope, items: SocialVideo[]) {
   const queue = db()
     .prepare(
       `SELECT q.id, q.account, q.handle, q.platform, q.item itemId, q.version versionId, q.at,
-    q.trial, q.caption, q.title, q.label, q.revision, p.url, p.media_id mediaId,
+    q.trial, q.caption, q.title, q.label, q.revision, q.late_minutes lateMinutes, q.started startedAt, p.created_at attemptAt, p.finished_at finishedAt, p.url, p.media_id mediaId,
     CASE WHEN q.cancelled IS NOT NULL THEN 'cancelled' WHEN q.error IS NOT NULL THEN 'failed'
       WHEN q.started IS NULL THEN 'scheduled' ELSE COALESCE(p.state,'unconfirmed') END state,
     COALESCE(q.error,p.error) error
@@ -83,13 +101,13 @@ function calendar(s: Scope, items: SocialVideo[]) {
   const immediate = db()
     .prepare(
       `SELECT p.id, p.account, p.handle, p.platform, p.piece_item_id itemId, p.version_id versionId,
-    p.created_at at, p.trial, p.state, p.error, p.url, p.media_id mediaId FROM publications p
+    p.created_at at, p.finished_at finishedAt, p.trial, p.state, p.error, p.url, p.media_id mediaId, p.title, p.label, p.caption FROM publications p
     WHERE p.created_by=? AND NOT EXISTS (SELECT 1 FROM social_schedule s WHERE s.id=p.id)`,
     )
     .all(s.owner) as unknown as CalendarPost[];
   for (const p of immediate) {
     const v = map.get(p.itemId);
-    if (v) queue.push({ ...p, title: v.title, label: v.label, caption: "" });
+    if (v) queue.push({ ...p, title: p.title ?? v.title, label: p.label ?? "Earlier post", caption: p.caption ?? "" });
   }
   return queue.sort((a, b) => a.at - b.at);
 }
@@ -107,19 +125,17 @@ function rules(s: Scope) {
     .all(s.owner, s.workspace) as unknown as ReplyRule[];
 }
 
-async function home(s: Scope): Promise<SocialHome> {
-  const items = await videos(s);
+async function home(s: Scope, tab?: string, from?: number, until?: number): Promise<SocialHome> {
+  const full = !tab || tab === "composer";
+  const items = full || tab === "trials" || tab === "calendar" || tab === "ads" ? await videos(s, undefined, full) : [];
+  const all = items.length || tab === "calendar" || full ? calendar(s, items) : [];
+  const posts = tab === "calendar" && from && until ? all.filter((p) => p.state === "scheduled" || (p.at >= from && p.at < until)) : all;
+  const visible = new Set(posts.map((p) => p.itemId));
   return {
-    accounts: accounts(s, publishingAccounts(s.owner)).map((a) => ({
-      key: a.key,
-      platform: a.platform as PublishPlatform,
-      handle: a.handle,
-      here: a.projectId === s.workspace,
-      publishingPermission: publishingPermission(a),
-    })),
-    posts: calendar(s, items),
-    videos: items,
-    rules: rules(s),
+    accounts: await destinations(s.owner, s.workspace),
+    posts,
+    videos: tab === "calendar" ? items.filter((v) => visible.has(v.itemId)) : items,
+    rules: !tab || tab === "replies" ? rules(s) : [],
   };
 }
 
@@ -134,15 +150,23 @@ async function target(s: Scope, plan: Plan) {
     throw new Invalid("Choose an Instagram account to publish a trial reel.");
   const gate = await mayServe({ id: video.libraryId, versionId: plan.versionId }, "original");
   if (!gate.ok) throw new Invalid(gate.body.error);
-  return { video, account };
+  const file = db().prepare("SELECT source_key, mime FROM delivery_versions WHERE id=?").get(plan.versionId);
+  if (!file?.source_key) throw new Invalid("The original video is unavailable.");
+  const problem = await deliveryProblem(String(file.source_key), !!plan.trial);
+  if (problem) throw new Invalid(problem);
+  return { video, account, file };
 }
 
 async function schedule(s: Scope, plans: Plan[], id?: string, revision?: string) {
   if (!Array.isArray(plans) || !plans.length || (id && plans.length !== 1)) throw new Invalid("Choose a destination.");
-  const jobs = await Promise.all(plans.map(async (p) => ({ p, ...(await target(s, p)) })));
-  return writeBatch(() =>
+  const jobs = await together(plans, async (p) => ({ p, ...(await target(s, p)) }));
+  const ids = writeBatch(() =>
     jobs.map(({ p, video, account }) => {
       if (!Number.isSafeInteger(p.at) || p.at <= Date.now() || !Number.isFinite(new Date(p.at).getTime())) throw new Invalid("Choose a future time.");
+      if (p.lateMinutes != null && (!Number.isSafeInteger(p.lateMinutes) || p.lateMinutes <= 0))
+        throw new Invalid("Choose how long to allow late posting.");
+      const problem = retryProblem(video.versionId, account.key, p.retry);
+      if (problem) throw new Invalid(problem);
       const key = id || randomUUID();
       if (
         db()
@@ -153,13 +177,15 @@ async function schedule(s: Scope, plans: Plan[], id?: string, revision?: string)
       if (id) {
         const result = db()
           .prepare(
-            `UPDATE social_schedule SET at=?,caption=?,trial=?,revision=?
+            `UPDATE social_schedule SET at=?,caption=?,trial=?,late_minutes=?,retry=?,revision=?
         WHERE id=? AND owner=? AND workspace=? AND account=? AND item=? AND version=? AND revision=? AND started IS NULL AND cancelled IS NULL`,
           )
           .run(
             p.at,
             p.caption.trim(),
             p.trial ?? null,
+            p.lateMinutes ?? null,
+            p.retry ?? null,
             randomUUID(),
             id,
             s.owner,
@@ -173,8 +199,8 @@ async function schedule(s: Scope, plans: Plan[], id?: string, revision?: string)
       } else {
         db()
           .prepare(
-            `INSERT INTO social_schedule(id,owner,workspace,account,handle,platform,item,version,caption,trial,title,label,at,revision)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+            `INSERT INTO social_schedule(id,owner,workspace,account,handle,platform,item,version,caption,trial,title,label,at,late_minutes,retry,revision)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
           )
           .run(
             key,
@@ -190,33 +216,65 @@ async function schedule(s: Scope, plans: Plan[], id?: string, revision?: string)
             video.title,
             video.label,
             p.at,
+            p.lateMinutes ?? null,
+            p.retry ?? null,
             randomUUID(),
           );
       }
       return key;
     }),
   );
+  for (const lib of new Set(jobs.map((j) => j.video.libraryId))) libraryChanged(lib);
+  return ids;
+}
+
+// Bound independent lookups without making every post wait for the slowest file.
+async function together<T, R>(items: T[], work: (item: T) => Promise<R>) {
+  let next = 0;
+  const result: R[] = [];
+  await Promise.all(
+    Array.from({ length: Math.min(4, items.length) }, async () => {
+      while (next < items.length) {
+        const index = next++;
+        result[index] = await work(items[index]!);
+      }
+    }),
+  );
+  return result;
+}
+
+function scheduleChanged(id: string) {
+  const piece = db()
+    .prepare(
+      `SELECT p.library_id FROM social_schedule q JOIN piece_items i ON i.id=q.item
+    JOIN pieces p ON p.id=i.piece_id WHERE q.id=?`,
+    )
+    .get(id);
+  if (piece) libraryChanged(String(piece.library_id));
 }
 
 export async function dispatchDue(now = Date.now()) {
   const due = db()
     .prepare(
-      `SELECT *,item itemId,version versionId FROM social_schedule
+      `SELECT *,item itemId,version versionId,late_minutes lateMinutes FROM social_schedule
     WHERE started IS NULL AND cancelled IS NULL AND at<=? ORDER BY at`,
     )
     .all(now) as unknown as Scheduled[];
-  for (const q of due)
-    await workspaceScope.run({ id: q.workspace }, async () => {
+  await together(due, (q) =>
+    workspaceScope.run({ id: q.workspace }, async () => {
       const condition = " WHERE id=? AND revision=? AND started IS NULL AND cancelled IS NULL";
       try {
         if (!(await permitted(q))) throw new Invalid("Access to this workspace changed.");
-        const { video, account } = await target(q, { ...q, trial: q.trial ?? undefined });
+        const { video, account, file } = await target(q, { ...q, trial: q.trial ?? undefined });
         if (q.handle !== account.handle) throw new Invalid("The account changed. Check the handle before scheduling again.");
-        const file = db().prepare("SELECT source_key, mime FROM delivery_versions WHERE id=?").get(q.versionId);
-        if (!file?.source_key || !(await originalAvailable(String(file.source_key)))) throw new Invalid("The original video is unavailable.");
+        if (q.lateMinutes && Math.max(Date.now(), now) - q.at > q.lateMinutes * 60000)
+          throw new Invalid("The posting window passed. Choose a new time to publish.");
         const conflict = startPosts(
           {
             ...video,
+            title: q.title,
+            label: q.label,
+            retry: q.retry,
             user: q.owner,
             key: String(file.source_key),
             type: String(file.mime ?? "video/mp4"),
@@ -227,15 +285,17 @@ export async function dispatchDue(now = Date.now()) {
           () =>
             !!db()
               .prepare("UPDATE social_schedule SET started=?" + condition)
-              .run(now, q.id, q.revision).changes,
+              .run(Math.max(now, Date.now()), q.id, q.revision).changes,
         );
         if (conflict) throw new Invalid(conflict);
       } catch (e) {
-        db()
+        const failed = db()
           .prepare("UPDATE social_schedule SET started=?,error=?" + condition)
-          .run(now, e instanceof Invalid ? e.message : "Could not start this post.", q.id, q.revision);
+          .run(Math.max(now, Date.now()), e instanceof Invalid ? e.message : "Could not start this post.", q.id, q.revision);
+        if (failed.changes) scheduleChanged(q.id);
       }
-    });
+    }),
+  );
 }
 
 async function saveRule(s: Scope, input: RuleInput, id?: string, revision?: string) {
@@ -253,7 +313,11 @@ async function saveRule(s: Scope, input: RuleInput, id?: string, revision?: stri
   if (id && (!previous || previous.revision !== revision)) throw new Invalid("This rule changed. Refresh the list.");
   if (!previous || input.enabled || input.account !== previous.account || input.post !== previous.post) {
     const a = accountFor(s, input.account);
-    if (input.post && (!previous || previous.account !== a.key || input.post !== previous.post) && !(await recent(a)).some((p) => p.id === input.post))
+    if (
+      input.post &&
+      (!previous || previous.account !== a.key || input.post !== previous.post) &&
+      !(await recent(a)).some((p) => p.id === input.post)
+    )
       throw new Invalid("Choose one of this account’s recent posts.");
   }
   const since = input.enabled ? Date.now() : null;
@@ -333,12 +397,13 @@ export async function checkReplies() {
 export function startSocial() {
   const repeat = (work: () => Promise<void>, ms: number) => {
     const tick = async () => {
+      const start = Date.now();
       try {
         await work();
       } catch {
         console.warn("Could not check social posts.");
       }
-      setTimeout(tick, ms).unref();
+      setTimeout(tick, Math.max(0, start + ms - Date.now())).unref();
     };
     void tick();
   };
@@ -352,7 +417,9 @@ socialApp.onError((e, c) =>
     ? c.json({ error: e.message, code: "invalid" }, 400)
     : c.json({ error: "Could not load the social calendar.", code: "internal" }, 500),
 );
-socialApp.get("/", async (c) => c.json(await home(await scope(c.get("user")))));
+socialApp.get("/", async (c) =>
+  c.json(await home(await scope(c.get("user")), c.req.query("tab"), Number(c.req.query("from")), Number(c.req.query("until")))),
+);
 socialApp.post("/schedule", async (c) => {
   const b = await c.req.json<{ plans: Plan[]; id?: string; revision?: string }>();
   return c.json({ ids: await schedule(await scope(c.get("user")), b.plans, b.id, b.revision) });
@@ -367,6 +434,7 @@ socialApp.post("/cancel", async (c) => {
     )
     .run(Date.now(), b.id, s.owner, s.workspace, b.revision);
   if (!ok.changes) throw new Invalid("The post already started or the schedule changed. Refresh the calendar.");
+  scheduleChanged(b.id);
   return c.json({ ok: true });
 });
 socialApp.post("/rules", async (c) => {
@@ -385,10 +453,14 @@ socialApp.get("/:report", async (c) => {
       case "ads":
         return c.json(await adReport(a));
       case "trials": {
-        const posts = calendar(s, await videos(s)).filter((p) => p.account === a.key && p.trial && p.state === "done" && p.mediaId);
-        const report = [];
-        for (const p of posts) report.push(await trialStats(a, p.mediaId!));
-        return c.json(report);
+        const items = await videos(s);
+        const pieces = new Set(c.req.queries("piece"));
+        const visible = new Set(items.filter((v) => pieces.has(v.pieceId)).map((v) => v.versionId));
+        const posts = calendar(s, items).filter(
+          (p) => p.account === a.key && p.trial && p.state === "done" && p.mediaId && (!pieces.size || visible.has(p.versionId)),
+        );
+        const ids = [...new Set(posts.reverse().map((p) => p.mediaId!))];
+        return c.json(await together(ids, (id) => trialStats(a, id, c.req.query("refresh") === "1")));
       }
       default:
         return c.json({ error: "Report not found." }, 404);

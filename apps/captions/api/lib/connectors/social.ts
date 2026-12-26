@@ -1,4 +1,5 @@
 import { questionIdeas, type AdReport, type AdResult, type Audience, type RecentPost, type Sample, type TrialStats } from "../../../contracts/social";
+import { appFor } from "./platforms";
 import { META_VERSION } from "../instagram/graph";
 import type { StoredAccount } from "./store";
 
@@ -116,6 +117,7 @@ export async function comments(a: StoredAccount, pinned: string[], since?: numbe
   return [...result.values()];
 }
 
+const needsServerSetup = (a: StoredAccount) => a.issuer !== "service" && !appFor("meta")?.configId && process.env.META_SOCIAL !== "1";
 export async function replySender(a: StoredAccount) {
   const page = await pageId(a);
   return async (comment: string, text: string) => {
@@ -143,24 +145,33 @@ export async function audience(a: StoredAccount): Promise<Audience> {
   if (feed.status === "fulfilled") for (const c of feed.value) samples.push({ source: "comment", text: c.text });
   else warnings.push("Comments · " + problem(feed.reason));
   if (inbox.status === "fulfilled") for (const text of inbox.value) samples.push({ source: "message", text });
-  else warnings.push("Messages · " + problem(inbox.reason));
+  else warnings.push("Messages · " + (a.messaging === false && needsServerSetup(a)
+    ? "Turn on Meta social permissions on the server before signing in again."
+    : problem(inbox.reason)));
   return {
     topics: questionIdeas(samples),
     warnings,
-    comments: feed.status === "fulfilled" ? feed.value.length : 0,
-    messages: inbox.status === "fulfilled" ? inbox.value.length : 0,
+    comments: feed.status === "fulfilled" ? feed.value.length : null,
+    messages: inbox.status === "fulfilled" ? inbox.value.length : null,
   };
 }
 
-export async function trialStats(a: StoredAccount, id: string): Promise<TrialStats> {
+const trialCache = new WeakMap<StoredAccount, Map<string, TrialStats>>();
+export async function trialStats(a: StoredAccount, id: string, refresh = false): Promise<TrialStats> {
+  const results = trialCache.get(a) ?? new Map<string, TrialStats>();
+  trialCache.set(a, results);
+  const previous = results.get(id);
+  if (!refresh && previous?.checkedAt && Date.now() - previous.checkedAt < 60000) return previous;
   try {
     const metrics = await graph<Edge<{ name: string; values: { value: number }[] }>>(a.token, id + "/insights", {
       metric: "views,reach,shares,saved,ig_reels_avg_watch_time",
     });
     const val = (key: string) => metrics.data.find((x) => x.name === key)?.values?.[0]?.value;
-    return { id, views: val("views"), reach: val("reach"), saved: val("saved"), shares: val("shares"), watchMs: val("ig_reels_avg_watch_time") };
+    const result = { id, checkedAt: Date.now(), views: val("views"), reach: val("reach"), saved: val("saved"), shares: val("shares"), watchMs: val("ig_reels_avg_watch_time") };
+    results.set(id, result);
+    return result;
   } catch (e) {
-    return { id, error: problem(e) };
+    return { ...previous, id, error: problem(e) };
   }
 }
 
@@ -194,7 +205,9 @@ interface Ad {
 }
 export async function adReport(a: StoredAccount): Promise<AdReport> {
   const token = a.adsToken;
-  if (!token) throw new Error("Ad reporting needs ads_read. " + reconnect);
+  if (!token) throw new Error(needsServerSetup(a)
+    ? "Ad reporting needs access on the server. Turn on Meta social permissions before signing in again."
+    : "Ad reporting needs permission to read ads. " + reconnect);
   const accounts = await pages<{ id: string; name: string }>(token, "me/adaccounts", { fields: "id,name", limit: "100" });
   const rows: AdResult[] = [];
   const warnings: string[] = [];

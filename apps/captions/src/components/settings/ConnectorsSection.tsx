@@ -1,3 +1,4 @@
+import { unavailableDestinations } from "@contracts/social";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router";
 import { RefreshCw } from "lucide-react";
@@ -441,6 +442,7 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
         }
       >
         {card}
+        <p className="text-xs text-muted-foreground">Publishing supports Instagram and Facebook. Unavailable for publishing · {unavailableDestinations.join(", ")}.</p>
       </Section>
     </>
   );
@@ -463,20 +465,28 @@ function AccountRow({ id, row, a, back, tag, items, signIn, copy }: { id?: Searc
     <Status tone="attention">No publishing permission</Status>
   ) : a.publishingPermission === "expired" ? (
     <Status tone="attention">Publishing permission expired</Status>
+  ) : a.publishingCheckFailed ? (
+    <Status tone="attention">Last check failed. Using previously verified Page access.</Status>
   ) : meta && !a.publishingPermission ? (
     <Status tone="attention">Publishing permission unverified</Status>
   ) : undefined;
   return (
     <ListRow
       id={id}
+      wrap
+      className="max-sm:[&>div:last-child]:flex-wrap"
       icon={<PlatformLogo platform={a.platform} className="size-4" />}
       title={row.label}
       subtitle={row.summary}
       status={
-        (tag || status) && (
+        (tag || status || meta) && (
           <span className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
             {tag && <WorkspaceTag id={a.projectId} none="No workspace" />}
             {status}
+            {meta && <span className="basis-full">
+              Messages and private replies · {a.messaging == null ? "Unverified" : a.messaging ? "Granted" : "Needs permission"}
+              {" · "}Ad results · {a.adReporting == null ? "Unverified" : a.adReporting ? "Granted" : "Needs permission"}
+            </span>}
           </span>
         )
       }

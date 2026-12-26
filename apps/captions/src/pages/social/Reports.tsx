@@ -12,30 +12,72 @@ import { Alert, base, card, input, muted, useAction, useReport, when, type Panel
 const explain = {
   audience: "Questions from recent comments and inbox conversations, grouped by wording. Start a draft from any idea.",
   ads: "Last 30 days for the connected Page. Meta counts attributed purchases, which can include repeat customers.",
-  trials: "Test different openings by scheduling versions of the same Finals piece as trials. Compare results at similar ages.",
+  trials:
+    "Test different openings by scheduling versions of the same Finals piece as trials. Results cover each trial’s lifetime. Marking a winner only changes Finals.",
 };
 
 export function Reports(props: Panel & { page: keyof typeof explain }) {
   const { page, account } = props;
-  const report = useReport<Audience | AdReport | TrialStats[]>("/" + page + "?account=" + encodeURIComponent(account));
+  const [piece, setPiece] = useState("");
+  const [limit, setLimit] = useState(5);
+  const byVersion = new Map(props.home.videos.map((v) => [v.versionId, v.pieceId]));
+  const tested = [
+    ...new Set(
+      props.home.posts
+        .slice()
+        .reverse()
+        .flatMap((p) => {
+          const id = byVersion.get(p.versionId);
+          return id && p.account === account && p.trial && p.state !== "cancelled" ? [id] : [];
+        }),
+    ),
+  ];
+  const visible = piece ? [piece] : tested.slice(0, limit);
+  const query = new URLSearchParams({ account });
+  if (page === "trials") for (const id of visible) query.append("piece", id);
+  const report = useReport<Audience | AdReport | TrialStats[]>(page === "trials" && !visible.length ? null : "/" + page + "?" + query);
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-3">
         <p className={muted}>{explain[page]}</p>
-        <Button size="sm" variant="outline" disabled={report.busy} onClick={report.refresh}>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={report.busy}
+          onClick={() => {
+            report.refresh();
+            props.refresh();
+          }}
+        >
           <RefreshCw /> {report.busy ? "Reading…" : "Refresh"}
         </Button>
       </div>
       <Alert error={report.error} />
+      {report.checked && (
+        <p className="text-xs text-muted-foreground">
+          {report.error ? "Showing previous results from " : "Checked "}
+          {when(report.checked)}
+        </p>
+      )}
+      {(report.error || (report.data && !Array.isArray(report.data) && report.data.warnings.length > 0)) && (
+        <Link to="/settings/connectors" className="text-sm underline">
+          Check social accounts
+        </Link>
+      )}
       {report.data && !Array.isArray(report.data) && report.data.warnings.map((w) => <Alert key={w} error={w} />)}
+      {page === "trials" && (
+        <>
+          <Trials {...props} report={Array.isArray(report.data) ? report.data : []} piece={piece} setPiece={setPiece} visible={visible} />
+          {!piece && tested.length > limit && (
+            <Button variant="outline" onClick={() => setLimit(limit + 5)}>
+              Show more trials
+            </Button>
+          )}
+        </>
+      )}
       {report.data &&
-        (Array.isArray(report.data) ? (
-          <Trials {...props} report={report.data} />
-        ) : "topics" in report.data ? (
-          <Ideas report={report.data} />
-        ) : (
-          <Ads report={report.data} {...props} />
-        ))}
+        !Array.isArray(report.data) &&
+        ("topics" in report.data ? <Ideas report={report.data} /> : <Ads report={report.data} {...props} />)}
     </div>
   );
 }
@@ -45,12 +87,19 @@ function Ideas({ report }: { report: Audience }) {
   const write = canChange(useMe(), "workshop");
   const draft = useAction();
   const [filter, setFilter] = useState("all");
+  const missing = report.comments === null && report.messages === null;
+  const counts = (t: Topic) =>
+    [report.comments === null ? null : t.comments + " comments", report.messages === null ? null : t.messages + " messages"]
+      .filter(Boolean)
+      .join(" · ");
+  const partial = !missing && (report.comments === null || report.messages === null);
+  const unavailable = (filter === "comments" && report.comments === null) || (filter === "messages" && report.messages === null);
   const topics = report.topics.filter(
     (t) => filter === "all" || (filter === "recurring" ? t.comments + t.messages > 1 : filter === "comments" ? t.comments : t.messages),
   );
   function create(t: Topic) {
     void draft.run(
-      () => createSession({ title: t.question.slice(0, 100), notes: t.idea + "\n" + t.comments + " comments · " + t.messages + " messages" }),
+      () => createSession({ title: t.question.slice(0, 100), notes: t.idea + "\n" + counts(t) }),
       (s) => navigate(sessionPath(s.id)),
     );
   }
@@ -58,7 +107,8 @@ function Ideas({ report }: { report: Audience }) {
     <>
       <div className="flex flex-wrap items-center gap-2">
         <p className="mr-auto text-sm">
-          {report.comments} comments · {report.messages} inbound messages
+          {report.comments === null ? "Comments unavailable" : report.comments + " comments"} ·{" "}
+          {report.messages === null ? "Messages unavailable" : report.messages + " inbound messages"}
         </p>
         <select aria-label="Question filter" className={input + " sm:w-auto"} value={filter} onChange={(e) => setFilter(e.target.value)}>
           <option value="all">All questions</option>
@@ -68,13 +118,14 @@ function Ideas({ report }: { report: Audience }) {
         </select>
       </div>
       <Alert error={draft.error} />
-      {!topics.length && <p className={card}>No questions found in this sample.</p>}
+      {unavailable && !missing && <p className={card}>This source is unavailable.</p>}
+      {!missing && !unavailable && !topics.length && (
+        <p className={card}>{partial ? "No questions in the available results." : "No questions found in this sample."}</p>
+      )}
       <div className="grid gap-3 md:grid-cols-2">
         {topics.map((t) => (
           <article key={t.question} className={card}>
-            <p className={muted}>
-              {t.comments} comments · {t.messages} messages
-            </p>
+            <p className={muted}>{counts(t)}</p>
             <h2 className="break-words font-medium">{t.question}</h2>
             <p className={"break-words " + muted}>{t.idea}</p>
             {write && (
@@ -92,15 +143,22 @@ function Ideas({ report }: { report: Audience }) {
 const metrics = { views: "Views", reach: "Reach", watchMs: "Avg. watch", saved: "Saves", shares: "Shares" };
 type Metric = keyof typeof metrics;
 const number = (n?: number) => (n === undefined ? "—" : n.toLocaleString());
-function Trials({ account, home, report, editable, refresh }: Panel & { report: TrialStats[] }) {
+function Trials({
+  account,
+  home,
+  report,
+  editable,
+  refresh,
+  visible,
+  piece,
+  setPiece,
+}: Panel & { report: TrialStats[]; visible: string[]; piece: string; setPiece: (id: string) => void }) {
   const [metric, setMetric] = useState<Metric>("views");
-  const [piece, setPiece] = useState("");
+  const results = new Map(report.map((r) => [r.id, r]));
   const mark = useAction();
   const posts = home.posts.filter((p) => p.account === account && p.trial && p.state !== "cancelled");
   const pieces = new Map(home.videos.map((v) => [v.pieceId, v.title]));
-  const groups = [...pieces].filter(([id]) =>
-    piece ? id === piece : posts.some((p) => home.videos.some((v) => v.itemId === p.itemId && v.pieceId === id)),
-  );
+  const groups = visible.flatMap((id) => (pieces.has(id) ? [[id, pieces.get(id)!] as const] : []));
   function winner(v: SocialVideo) {
     const previous = home.videos.find((i) => i.pieceId === v.pieceId && i.winner);
     void mark.run(
@@ -148,11 +206,16 @@ function Trials({ account, home, report, editable, refresh }: Panel & { report: 
             return (trials.length ? trials : [undefined]).map((p) => ({
               v,
               p,
-              stats: report.find((r) => r.id === p?.mediaId),
+              stats: p?.mediaId ? results.get(p.mediaId) : undefined,
             }));
           })
           .sort((a, b) => (b.stats?.[metric] ?? -1) - (a.stats?.[metric] ?? -1));
         const top = rows[0]?.stats?.[metric];
+        const ages = rows.flatMap(({ p, stats }) =>
+          p?.state === "done" && stats?.checkedAt && !stats.error ? [Math.max(0, stats.checkedAt - (p.finishedAt ?? p.at))] : [],
+        );
+        const comparable =
+          ages.length === rows.filter(({ p }) => p?.state === "done").length && ages.length > 1 && Math.max(...ages) <= Math.min(...ages) * 1.1;
         const runnerUp = rows.find((r) => r.v.itemId !== rows[0]?.v.itemId)?.stats?.[metric];
         return (
           <section className={card} key={id}>
@@ -163,10 +226,19 @@ function Trials({ account, home, report, editable, refresh }: Panel & { report: 
               <div key={p?.id ?? v.itemId} className="flex flex-wrap items-center gap-4 border-t pt-3">
                 <div className="min-w-40 flex-1 space-y-1">
                   <h3 className="font-medium">
-                    {v.label}
+                    <Link className="underline" to={"/finals/" + v.pieceId + "?version=" + encodeURIComponent(v.versionId)}>
+                      {v.label}
+                    </Link>
                     {!!v.winner && " · Winner"}
                   </h3>
-                  {i === 0 && top !== undefined && runnerUp !== undefined && top > runnerUp && (
+                  {p?.state === "done" && stats?.checkedAt && (
+                    <p className="text-xs text-muted-foreground">
+                      {Math.max(0, (stats.checkedAt - (p.finishedAt ?? p.at)) / 3600000).toFixed(1)} hours live ·{" "}
+                      {stats.error ? "Previous results" : "Checked"} {when(stats.checkedAt)}
+                    </p>
+                  )}
+                  {p?.state === "done" && p.trial === "manual" && <p className={muted}>Share with followers in Instagram.</p>}
+                  {i === 0 && comparable && top !== undefined && runnerUp !== undefined && top > runnerUp && (
                     <p className="text-sm text-emerald-600">Leading on {metrics[metric].toLowerCase()}</p>
                   )}
                   {p && (
@@ -180,10 +252,12 @@ function Trials({ account, home, report, editable, refresh }: Panel & { report: 
                       ) : (
                         p.state
                       )}{" "}
-                      · {when(p.at)}
+                      · {when(p.finishedAt ?? p.at)}
                     </p>
                   )}
-                  <Alert error={stats?.error ?? (p?.state === "done" && !p.mediaId ? "Instagram did not return a media ID for this trial." : p?.error)} />
+                  <Alert
+                    error={stats?.error ?? (p?.state === "done" && !p.mediaId ? "Instagram did not return a media ID for this trial." : p?.error)}
+                  />
                 </div>
                 {p?.state === "done" && (
                   <dl className="flex flex-wrap gap-4">
@@ -206,7 +280,7 @@ function Trials({ account, home, report, editable, refresh }: Panel & { report: 
                 )}
                 {editable && !v.winner && p?.state === "done" && (
                   <Button size="sm" variant="outline" disabled={mark.busy} onClick={() => winner(v)}>
-                    <Star /> Mark winner
+                    <Star /> Mark Finals winner
                   </Button>
                 )}
               </div>
@@ -239,7 +313,8 @@ function byVideo(rows: AdResult[]) {
 function Ads({ report, home }: Panel & { report: AdReport }) {
   const [group, setGroup] = useState(true);
   const rows = group ? byVideo(report.rows) : report.rows;
-  if (!rows.length) return <p className={card}>No ads matched this Page over the last 30 days.</p>;
+  if (!rows.length)
+    return <p className={card}>{report.warnings.length ? "Some ad results are unavailable." : "No ads matched this Page over the last 30 days."}</p>;
   return (
     <section className={card}>
       <div className="flex gap-2">

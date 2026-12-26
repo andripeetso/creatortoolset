@@ -376,9 +376,9 @@ function PiecePointMenu({
         <DropdownMenuItem onSelect={() => actions.onDownload(piece)}>Download</DropdownMenuItem>
       )}
       {"onShare" in actions && <>
-        <DropdownMenuItem onSelect={() => actions.onShare(piece)}>Share</DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => actions.onShare(piece)}>Share link</DropdownMenuItem>
         {has && !piece.items.some((i) => i.postings.length > 0) && (
-          <DropdownMenuItem onSelect={() => actions.onPosted(piece)}>Mark as posted</DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => actions.onPosted(piece)}>Record existing post</DropdownMenuItem>
         )}
         {has && <DropdownMenuItem onSelect={() => actions.onPostLink(piece)}>Add post link</DropdownMenuItem>}
         <DropdownMenuSub>
@@ -557,10 +557,10 @@ const PieceRow = memo(function PieceRow({
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm font-medium">{over ? "Stack into this piece" : piece.label}</span>
         <span className="mt-0.5 block truncate text-xs text-zinc-500">
-          {versions} {versions === 1 ? noun : `${noun}s`} · {posted ? "Posted" : "No saved posts"}
+          {versions} {versions === 1 ? noun : `${noun}s`}{piece.scheduled ? " · Scheduled" : posted ? " · Posting history" : ""}
         </span>
       </span>
-      {!posted && work?.status === "toPost" && <span className="shrink-0 rounded bg-emerald-600/90 px-1.5 py-0.5 text-[11px] font-medium text-white">Ready to post</span>}
+      {!posted && !piece.scheduled && work?.status === "toPost" && <span className="shrink-0 rounded bg-emerald-600/90 px-1.5 py-0.5 text-[11px] font-medium text-white">Ready to post</span>}
       <span className={cn("shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium", KIND_BADGE[kind])}>{KIND_LABEL[kind]}</span>
     </CardLink>
   );
@@ -620,7 +620,7 @@ const PieceCard = memo(function PieceCard({
         )}
         <div className="absolute left-1.5 top-1.5 flex flex-wrap gap-1 sm:left-2 sm:top-2">
           <span className={cn("rounded px-1.5 py-0.5 text-[11px] font-medium", KIND_BADGE[kind])}>{KIND_LABEL[kind]}</span>
-          {!posted && work?.status === "toPost" && <span className="rounded bg-emerald-600/90 px-1.5 py-0.5 text-[11px] font-medium text-white">Ready to post</span>}
+          {!posted && !piece.scheduled && work?.status === "toPost" && <span className="rounded bg-emerald-600/90 px-1.5 py-0.5 text-[11px] font-medium text-white">Ready to post</span>}
           {badges.map((b, i) => (
             <span key={i} className="rounded bg-black/70 px-1.5 py-0.5 text-[11px] font-medium text-white">
               {b.label}
@@ -643,7 +643,7 @@ const PieceCard = memo(function PieceCard({
       </div>
       <div className="px-2 py-1.5 sm:px-3 sm:py-2.5">
         <p className="truncate text-xs font-medium sm:text-sm">{piece.label}</p>
-        <p className="mt-0.5 truncate text-[10px] text-zinc-500 sm:text-xs">{posted ? "Posted" : "No saved posts"}</p>
+        <p className="mt-0.5 truncate text-[10px] text-zinc-500 sm:text-xs">{piece.scheduled ? "Scheduled" : posted ? "Posting history" : ""}</p>
         {description && <p className="mt-1 line-clamp-2 text-[10px] text-zinc-400 sm:text-xs">{description}</p>}
       </div>
     </CardLink>

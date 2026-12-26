@@ -73,12 +73,20 @@ it("keeps the comments when messages fail and sends Facebook replies by comment 
   });
   const result = await audience(fb);
   expect(result.comments).toBe(1);
+  expect(result.messages).toBeNull();
   expect(result.warnings).toHaveLength(1);
   expect(result.warnings[0]).not.toContain("secret");
   await (
     await replySender(fb)
   )("c", "Start here");
   expect(send).toHaveBeenCalledWith({ recipient: { comment_id: "c" }, message: { text: "Start here" } });
+});
+
+it("distinguishes a failed audience read from an empty sample", async () => {
+  vi.stubGlobal("fetch", async () => Response.json({ error: { code: 10 } }, { status: 403 }));
+  expect(await audience(a)).toMatchObject({ messages: null, comments: null, topics: [] });
+  vi.stubGlobal("fetch", async (url: string) => Response.json(url.includes("/me?") ? { id: "pg" } : { data: [] }));
+  expect(await audience(a)).toMatchObject({ messages: 0, comments: 0, warnings: [], topics: [] });
 });
 
 it("reads trial metrics by media ID and distinguishes missing data from zero", async () => {
@@ -91,7 +99,12 @@ it("reads trial metrics by media ID and distinguishes missing data from zero", a
       ],
     }),
   );
-  expect(await trialStats(a, "media")).toEqual({ id: "media", views: 180, saved: 0, watchMs: 3600 });
+  expect(await trialStats(a, "media")).toMatchObject({ checkedAt: expect.any(Number), id: "media", views: 180, saved: 0, watchMs: 3600 });
+  const fail = vi.fn().mockRejectedValue(new Error("Disconnected"));
+  vi.stubGlobal("fetch", fail);
+  expect(await trialStats(a, "media")).toMatchObject({ views: 180 });
+  expect(fail).not.toHaveBeenCalled();
+  expect(await trialStats(a, "media", true)).toMatchObject({ views: 180, error: expect.any(String) });
 });
 
 it("uses the private ads grant, filters other Pages and counts each purchase only once", async () => {
@@ -120,5 +133,5 @@ it("uses the private ads grant, filters other Pages and counts each purchase onl
   });
   expect(await adReport(a)).toMatchObject({ warnings: [], rows: [{ id: "one", video: "video", purchases: 5, value: 120, spend: 50.5 }] });
   expect(new Set(headers)).toEqual(new Set(["Bearer ad-grant"]));
-  await expect(adReport({ ...a, adsToken: undefined })).rejects.toThrow("ads_read");
+  await expect(adReport({ ...a, adsToken: undefined })).rejects.toThrow("Ad reporting needs");
 });

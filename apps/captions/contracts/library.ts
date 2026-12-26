@@ -822,6 +822,8 @@ export interface SimilarMatch {
  */
 export interface Piece {
   id: string;
+  /** The viewer has a scheduled post for a visible version. Set on the pieces list. */
+  scheduled?: boolean;
   label: string;
   collectionId: string | null;
   /** The Finals folder it is filed in; null or absent: Finals' top level. */

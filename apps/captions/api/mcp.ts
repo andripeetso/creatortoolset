@@ -2130,7 +2130,7 @@ async function callTool(call: Call, auth: Headers, origin: string, user: Session
         count: unlocked.length,
         tool_names: unlocked.map((t) => t.name),
         tools: unlocked,
-        note: `Enabled domain${domains.length > 1 ? "s" : ""} ${domains.join(", ")} for this session. Subsequent tools/list calls include these tools, and all tools are immediately callable.${animNote}`,
+        note: `Enabled domain${domains.length > 1 ? "s" : ""} ${domains.join(", ")} for this session. Refresh tools/list to load the current schemas. Clients with a saved list may need to reconnect.${animNote}`,
       };
     };
   } else if (name === "editor_cut" && !notHere("editor_cut", finalsOff) && usesPatchFeatures(normArgs)) {
@@ -2427,7 +2427,7 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
         protocolVersion: typeof params.protocolVersion === "string" ? params.protocolVersion : "2025-06-18",
         // the dock's assistant gets tools only; an AI app outside also reads the card's page (resources)
         capabilities: isJob(auth) ? { tools: {} } : { tools: {}, resources: {} },
-        serverInfo: { name: "creator-toolset", version: "1.0.0" },
+        serverInfo: { name: "creator-toolset", version: "1.1.0" },
         // a plug-in's paragraph stays last: it speaks for this install
         instructions: [INSTRUCTIONS, isJob(auth) || pluginReplaces("/api/editor") ? "" : await referenceHint(user), pluginReplaces("/api/editor") ? EDIT_START : EDITOR_GUIDE + "\n" + localDelivery(), (await mainSourceFor(user.username)) ? "" : FINALS_GUIDE, isJob(auth) ? "" : CARDS_GUIDE, WRITER_GUIDE, plugged.guide, await plugged.guideHere(user.username)].filter(Boolean).join("\n\n"),
       });

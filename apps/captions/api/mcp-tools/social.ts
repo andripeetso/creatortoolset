@@ -1,3 +1,4 @@
+import { POST_LIMIT, TRIALS } from "../../contracts/publish";
 import { destinationName, type Plan, type RuleInput, type SocialHome } from "../../contracts/social";
 import { ToolError, type ToolModule } from "./types";
 
@@ -12,6 +13,8 @@ const plan = {
     account: str,
     at: { type: "string", description: "ISO 8601 including UTC offset" },
     caption: str,
+    lateMinutes: { type: "integer", minimum: 1, description: "Skip if later than this many minutes. Omit to allow late delivery." },
+    retry: { ...str, description: "Unconfirmed attempt ID after checking the account." },
     trial: { type: "string", enum: ["manual", "auto"] },
   },
   required: ["itemId", "versionId", "account", "at", "caption"],
@@ -23,7 +26,14 @@ export const socialTools: ToolModule = {
       name: "finals_calendar",
       description:
         "List the workspace’s Finals videos, connected publishing accounts, calendar and comment reply rules. Use the exact itemId, versionId, account key and revision in edits. Times are ISO UTC.",
-      inputSchema: { type: "object", properties: {} },
+      inputSchema: {
+        type: "object",
+        properties: {
+          piece: { ...str, description: "Only videos and posts for this Finals piece." },
+          offset: { type: "integer", minimum: 0 },
+          limit: { type: "integer", minimum: 1, description: "Page through video choices. Posts and rules are returned independently." },
+        },
+      },
     },
     {
       name: "finals_schedule",
@@ -53,9 +63,22 @@ export const socialTools: ToolModule = {
     },
   ],
   handlers: {
-    finals_calendar: async (_a, ctx) => {
+    finals_calendar: async (a, ctx) => {
       const home = await ctx.json<SocialHome>(path);
-      return { ...home, posts: home.posts.map((p) => ({ ...p, at: new Date(p.at).toISOString() })), link: ctx.origin + "/finals/social/calendar" };
+      const all = a.piece ? home.videos.filter((v) => v.pieceId === a.piece) : home.videos;
+      const items = new Set(all.map((v) => v.itemId));
+      const offset = Math.max(0, Math.trunc(Number(a.offset)) || 0);
+      const end = offset + Math.max(1, Math.trunc(Number(a.limit)) || all.length);
+      const iso = (time?: number) => (time ? new Date(time).toISOString() : undefined);
+      return {
+        ...home,
+        videos: all.slice(offset, end),
+        ...(end < all.length && { next_offset: end }),
+        posts: home.posts
+          .filter((p) => !a.piece || items.has(p.itemId))
+          .map((p) => ({ ...p, at: iso(p.at), startedAt: iso(p.startedAt), attemptAt: iso(p.attemptAt), finishedAt: iso(p.finishedAt) })),
+        link: ctx.origin + "/finals/social/calendar",
+      };
     },
     finals_schedule: async (a, ctx) => {
       const { id, revision } = a;
@@ -70,6 +93,10 @@ export const socialTools: ToolModule = {
         const account = home.accounts.find((x) => x.key === p.account);
         const video = home.videos.find((x) => x.itemId === p.itemId && x.versionId === p.versionId);
         if (!account || !video) throw new ToolError("Check the version and account in finals_calendar.");
+        if (typeof p.caption !== "string" || p.caption.length > POST_LIMIT)
+          throw new ToolError("Give a caption of up to " + POST_LIMIT + " characters.");
+        if (p.trial !== undefined && (account.platform !== "instagram" || !TRIALS.includes(p.trial)))
+          throw new ToolError("Choose an Instagram account for a trial.");
         lines.push(
           video.title +
             " · " +
@@ -79,6 +106,7 @@ export const socialTools: ToolModule = {
             " · " +
             p.at +
             (p.trial ? " · Trial (" + p.trial + ")" : " · Public Reel") +
+            (p.lateMinutes ? " · Skip after " + p.lateMinutes + " min" : " · Send even if late") +
             "\n" +
             p.caption,
         );

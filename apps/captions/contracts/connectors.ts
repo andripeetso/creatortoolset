@@ -85,6 +85,9 @@ export interface ConnectedAccount {
   loginExpiresAt?: number;
   loginStatus?: LoginStatus;
   publishingPermission?: PublishingPermission;
+  publishingCheckFailed?: boolean;
+  messaging?: boolean;
+  adReporting?: boolean;
   pulledAt?: number;
   pullError?: string;
   pulling?: boolean;

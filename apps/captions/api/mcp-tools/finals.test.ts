@@ -89,7 +89,7 @@ describe("finals_pieces", () => {
     const t = await turn("What can you do with my Finals?");
     for (const who of [anaKey, t.token]) {
       const names = (await rpc(who, "tools/list")).tools!.map((x) => x.name);
-      expect(names).toEqual(expect.arrayContaining(["finals_add", "finals_link_session", "finals_pieces", "finals_piece_update", "finals_piece_trash"]));
+      expect(names).toEqual(expect.arrayContaining(["finals_add", "finals_link_session", "finals_pieces", "finals_piece_update", "finals_piece_trash", "finals_publish", "finals_calendar", "finals_schedule", "finals_reply_rule", "finals_social_report"]));
       for (const taken of ["finals_list", "finals_rename", "finals_merge", "finals_order", "finals_upload"]) expect(names).not.toContain(taken);
     }
     await t.end();
@@ -111,7 +111,9 @@ describe("finals_pieces", () => {
 
     const two = (await tool(anaKey, "finals_pieces", { limit: 2 })).value;
     expect(two.pieces.map((p: { id: string }) => p.id)).toEqual([KEPT, BIN]);
-    expect(two.note).toBe("The newest 2 of 5: give limit for more.");
+    expect(two.next_offset).toBe(2);
+    expect((await tool(anaKey, "finals_pieces", { offset: 4 })).value.pieces[0].id).toBe(TUMBLES);
+    expect((await tool(anaKey, "finals_pieces", { search: "v1C" })).value.pieces).toHaveLength(1);
   });
 
   it("gives one piece in full to the assistant: the winner, each version's post description and where it was posted; its step shows under the reply", async () => {
@@ -193,11 +195,11 @@ describe("finals_piece_update", () => {
     expect(same).toMatchObject({ changed: [], note: "Nothing changed: the piece was like this already." });
   });
 
-  it("says so when a post description was longer than the longest one kept", async () => {
-    const out = (await tool(anaKey, "finals_piece_update", { piece: TUMBLES, version: C, post_description: "tumble ".repeat(400) })).value;
-    expect(out.changed).toEqual(["post description saved"]);
-    expect(out.note).toBe("The post description was cut to its first 2,200 characters: that is the longest one kept.");
-    expect((await onPage(TUMBLES)).items.find((i) => i.id === C)!.postDescription).toHaveLength(2200);
+  it("rejects an oversized description before changing the piece", async () => {
+    const before = await onPage(TUMBLES);
+    const out = await tool(anaKey, "finals_piece_update", { piece: TUMBLES, version: C, name: "New", post_description: "tumble ".repeat(400) });
+    expect(out.error).toBe(true);
+    expect(await onPage(TUMBLES)).toEqual(before);
   });
 
   it("refuses in plain words, and changes nothing, when nothing is given or a version is not this piece's", async () => {
@@ -458,6 +460,8 @@ describe("finals_publish approval", () => {
     const original = (await onPage(pid)).items[0]!;
     const replacement = (await onPage(KEPT)).items[0]!;
     saveAccounts("ana", [{ platform: "instagram", platformId: "replaced", handle: "rolls", via: "login", token: "page" }]);
+    const ambiguous = await tool(anaKey, "finals_publish", { piece: TUMBLES, accounts: ["@rolls"] });
+    expect(ambiguous.text).toContain("Which cut");
     const t = await turn("Publish this Reel");
     await tool(t.token, "finals_publish", { piece: pid, accounts: ["@rolls"] });
     await t.end();
@@ -512,14 +516,21 @@ describe("finals_publish approval", () => {
 
 it("schedules and cancels through chat and asks before enabling automatic replies", async () => {
   const pid = await final("Garden rolls", "First hook");
+  const file = path.join(process.env.DATA_DIR!, "garden.mp4");
+  writeFileSync(file, "video");
+  await blobs.put("k", file);
+  vi.stubEnv("PUBLIC_ORIGIN", "https://studio.example.com");
   saveAccounts("ana", [{ platform: "instagram", platformId: "garden", handle: "garden", via: "login", token: "page" }]);
   const calendar = async () => (await tool(anaKey, "finals_calendar")).value;
   const video = (await calendar()).videos.find((v: { pieceId: string }) => v.pieceId === pid);
+  expect((await tool(anaKey, "finals_calendar", {piece: pid})).value.videos).toEqual([video]);
+  expect((await tool(anaKey, "finals_calendar", {limit: 1})).value).toMatchObject({next_offset: 1});
   const account = "instagram:garden";
   const { itemId, versionId } = video;
   const at = new Date(Date.now() + 600000).toISOString();
   const plans = [{ itemId, versionId, account, at, trial: "manual", caption: "Roll!" }];
   const scheduled = await tool(anaKey, "finals_schedule", { plans });
+  vi.unstubAllEnvs();
   expect(scheduled.error).toBe(false);
   const id = scheduled.value.ids[0];
   const post = (await calendar()).posts.find((p: { id: string }) => p.id === id);
