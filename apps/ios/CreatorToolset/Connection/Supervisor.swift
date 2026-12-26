@@ -474,16 +474,17 @@ final class ServerSupervisor {
     }
 
     private static func value(_ task: Task<RouteCheck, Never>, by deadline: Date) async -> RouteCheck? {
-        await withTaskGroup(of: RouteCheck?.self) { group in
-            group.addTask { await task.value }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
+        // Waiting on task.value inside a task group holds the group open past the deadline.
+        // Leave the check running for the second pass if no earlier route connects.
+        let (values, result) = AsyncStream<RouteCheck>.makeStream()
+        let observer = Task { result.yield(await task.value) }
+        let timer = Task {
+            try? await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+            result.finish()
         }
+        defer { observer.cancel(); timer.cancel(); result.finish() }
+        var iterator = values.makeAsyncIterator()
+        return await iterator.next()
     }
 
     // MARK: the line
@@ -1047,6 +1048,8 @@ extension API {
         if credential?.kind != .cookie { api.credential = credential }
         api.unrouted = route == nil
         api.key = entry.key
+        api.serverId = entry.provisional ? nil : entry.serverId
+        api.previousRoutes = [entry.home] + entry.routes.map(\.url)
         api.publicUrl = entry.publicUrl
         // the phone's own pick of workspace on this server (`WorkspacePick`), on every request
         api.workspace = WorkspacePick.get(server: entry.key, username: entry.username)

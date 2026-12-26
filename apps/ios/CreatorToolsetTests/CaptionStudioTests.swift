@@ -119,7 +119,10 @@ final class CaptionStudioTests: XCTestCase {
         XCTAssertEqual(CaptionSources.kept(server: home), ["p1"])
         XCTAssertEqual(CaptionSources.kept(server: other), ["p2"])
         XCTAssertNil(CaptionSources.file(for: "p1", server: other))
-        CaptionSources.forget("p1", server: home)
+        CaptionSources.migrate(from: [home], to: "saved")
+        XCTAssertEqual(CaptionSources.file(for: "p1", server: "saved")?.lastPathComponent, "roll.mov")
+        CaptionSources.forget("p1", server: "saved")
+        XCTAssertEqual(CaptionSources.kept(server: "saved"), [])
         XCTAssertEqual(CaptionSources.kept(server: home), [])
         XCTAssertEqual(CaptionSources.file(for: "p2", server: other)?.lastPathComponent, "crawl.mov")
     }

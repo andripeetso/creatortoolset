@@ -297,6 +297,7 @@ struct AssistantPast: Decodable, Equatable, Identifiable {
 struct AssistantServer {
     /// Where this account's waiting messages are kept; nil keeps nothing.
     var queue: URL?
+    var oldQueues: () -> [URL] = { [] }
     /// One call (path, method, JSON body): the answer's body, or a `ToolsetAPI.Failure`.
     var call: (String, String, Any?) async throws -> Data
     /// Each video by its own road: a Media Library add through the Upload tab's uploads (they carry on by themselves,
@@ -314,7 +315,7 @@ struct AssistantServer {
     /// In the chat's own workspace when it has one (a chat keeps its workspace), else the phone's. The outbox is the account's.
     static func signedIn(chat workspace: String?) -> AssistantServer? {
         guard let api = ToolsetAPI.current(in: workspace) else { return nil }
-        return AssistantServer(queue: AssistantOutbox.file(for: api.accountKey)) { path, method, json in
+        return AssistantServer(queue: AssistantOutbox.file(for: api.accountKey), oldQueues: { api.oldAccountKeys.map(AssistantOutbox.file(for:)) }) { path, method, json in
             var request = api.request(path, method: method, json: json)
             let turn = path == "/api/assistant/turn"
             if turn { request.timeoutInterval = 120 }   // six pictures on a slow connection
@@ -348,6 +349,9 @@ final class AssistantModel: ObservableObject {
     private var reading: Task<Void, Never>?
     /// Counts the resets: an answer asked for before one is of the conversation that was left, and is dropped.
     private var resets = 0
+    @Published private(set) var loadFailed = false
+    private var readNumber = 0
+    private var openQueue: URL?
     /// Replies being stopped because a video of their message failed.
     private var stopping: Set<String> = []
 
@@ -386,6 +390,8 @@ final class AssistantModel: ObservableObject {
     @discardableResult
     func take(_ data: Data) -> Bool {
         guard let fresh = try? JSONDecoder().decode(AssistantView.self, from: data) else { return false }
+        readNumber += 1
+        loadFailed = false
         if fresh != view { view = fresh }
         outbox.serverWaits = fresh.sendNow
         error = nil
@@ -403,15 +409,22 @@ final class AssistantModel: ObservableObject {
         }
         #endif
         guard let server = server() else { return }
-        outbox.open(server.queue)
-        // the box, beside the account's queue: there again after the app closed
-        draft.keep(at: server.queue.map { $0.deletingPathExtension().appendingPathExtension("box.json") })
-        let asked = resets
+        if openQueue != server.queue {
+            openQueue = server.queue
+            let previous = server.oldQueues()
+            outbox.open(server.queue, migrating: previous)
+            func box(_ queue: URL) -> URL { queue.deletingPathExtension().appendingPathExtension("box.json") }
+            draft.keep(at: server.queue.map(box), migrating: previous.map(box))
+        }
+        readNumber += 1
+        let asked = readNumber
         do {
             let answer = try await server.call("/api/assistant", "GET", nil)
-            if asked == resets { take(answer) }
+            guard asked == readNumber, !Task.isCancelled else { return }
+            if !take(answer) { loadFailed = true }
         } catch {
-            guard asked == resets else { return }
+            guard asked == readNumber, !Task.isCancelled else { return }
+            loadFailed = true
             offline = (error as? ToolsetAPI.Failure)?.status == 0
             if view == nil { self.error = error.localizedDescription }
         }
@@ -439,9 +452,12 @@ final class AssistantModel: ObservableObject {
     /// Signed out, or another computer picked: its conversation is not this one.
     func reset() {
         resets += 1
+        readNumber += 1
+        loadFailed = false
         stopWatching()
         reading?.cancel()
         reading = nil
+        openQueue = nil
         outbox.open(nil)
         draft.keep(at: nil)
         view = nil

@@ -19,6 +19,43 @@ final class ConnectionSafetyTests: XCTestCase {
         return opened
     }
 
+    func testFallbackDoesNotWaitForTheEntireNearCheck() async throws {
+        let lan = Route.paired(url("http://10.0.0.20:43190/"))
+        let account = Route.account(url("https://mac-1.connect.example/"))
+        var finished = false
+        let result: String? = try await ServerSupervisor.walk([lan, account], headStart: 0.02, check: { _ in
+            try? await Task.sleep(for: .seconds(1))
+            finished = true
+            return .silent
+        }) { $0.id }
+        XCTAssertFalse(finished)
+        XCTAssertEqual(result, account.id)
+    }
+
+    func testAccountAndWorkspaceCachesFollowTheComputerAcrossRoutes() {
+        let lan = Route.paired(url("http://10.0.0.20:43190/"))
+        let account = Route.account(url("https://mac-1.connect.example/"))
+        var entry = ServerEntry(serverId: UUID().uuidString, label: "Mac", routes: [lan, account],
+                                username: "tiny", activeRouteId: lan.id, home: lan.url)
+        let local = API.connected(entry)
+        entry.activeRouteId = account.id
+        let remote = API.connected(entry)
+        XCTAssertEqual(local.accountKey, remote.accountKey)
+        XCTAssertEqual(local.cacheKey, remote.cacheKey)
+        XCTAssertTrue(remote.oldAccountKeys.contains(API(server: lan.url, cookie: nil, username: "tiny").accountKey))
+        let prefix = "test-\(UUID().uuidString)-"
+        let legacy = prefix + local.oldCacheKeys[0]
+        let cached = prefix + remote.cacheKey
+        defer {
+            let folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            for name in [legacy, cached] { try? FileManager.default.removeItem(at: folder.appendingPathComponent("toolset/\(name).json")) }
+        }
+        DiskCache.write(legacy, ["saved"])
+        XCTAssertEqual(DiskCache.read(prefix, for: remote, as: [String].self), ["saved"])
+        entry.username = "another"
+        XCTAssertNotEqual(remote.accountKey, API.connected(entry).accountKey)
+    }
+
     func testARouteIsOpenedOnlyOnceItSaysItIsThisServer() async throws {
         let lan = Route.paired(url("http://10.0.0.20:43190/"))
         // one route alone is checked too: another machine at that address gets nothing

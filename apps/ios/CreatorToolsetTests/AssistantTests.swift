@@ -127,6 +127,56 @@ final class AssistantTests: XCTestCase {
         FileManager.default.temporaryDirectory.appendingPathComponent("outbox-\(UUID().uuidString).json")
     }
 
+    func testChangingAccountsSavesAndReplacesTheDraft() {
+        let first = scratch(), second = scratch()
+        defer { for url in [first, second] { try? FileManager.default.removeItem(at: url) } }
+        let draft = AssistantDraft()
+        draft.keep(at: first)
+        draft.putBack(.init(text: "one", images: [.init(name: "one.jpg", jpeg: Data([1]))]))
+        draft.keep(at: nil)
+        draft.keep(at: second)
+        XCTAssertTrue(draft.isEmpty)
+        draft.text = "two"
+        draft.keep(at: first)
+        XCTAssertEqual(draft.text, "one")
+        XCTAssertEqual(draft.pictures.count, 1)
+        draft.keep(at: second)
+        XCTAssertEqual(draft.text, "two")
+        XCTAssertTrue(draft.pictures.isEmpty)
+    }
+
+    func testRouteQueuesMergeOnceWithPhotos() {
+        let a = scratch(), b = scratch(), destination = scratch()
+        defer {
+            for file in [a, b, destination] {
+                try? FileManager.default.removeItem(at: file)
+                try? FileManager.default.removeItem(at: AssistantOutbox.picturesDir(for: file))
+            }
+        }
+        let outbox = AssistantOutbox()
+        let first = QueuedMessage(text: "one", images: [.init(name: "one.jpg", jpeg: Data([1]))])
+        outbox.open(a)
+        outbox.add(first)
+        outbox.open(b)
+        outbox.add(first)
+        outbox.add(.init(text: "two"))
+        outbox.open(destination, migrating: [a, b])
+        outbox.open(nil)
+        outbox.open(destination, migrating: [a, b])
+        XCTAssertEqual(outbox.items.map(\.text), ["one", "two"])
+        XCTAssertEqual(outbox.items.first, first)
+    }
+
+    func testAssistantReadFailureIsDistinctFromAnEmptyConversation() async {
+        let model = AssistantModel()
+        model.server = { AssistantServer(queue: nil, call: { _, _, _ in throw URLError(.timedOut) }) }
+        await model.load()
+        XCTAssertTrue(model.loadFailed)
+        XCTAssertNil(model.view)
+        XCTAssertTrue(model.take(Data(#"{"messages":[],"past":[]}"#.utf8)))
+        XCTAssertFalse(model.loadFailed)
+    }
+
     func testQueuedMessagesGoOldestFirstAndLeaveWhenSent() async {
         let outbox = AssistantOutbox()
         outbox.open(scratch())

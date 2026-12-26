@@ -45,6 +45,28 @@ extension API {
 
     /// The server and account, whatever workspace: the assistant's one outbox, the change stream.
     var accountKey: String {
+        guard let serverId else { return oldKey(server) }
+        let bytes = Data("\(serverId.utf8.count):\(serverId)\(username.map { ":" + $0 } ?? "")".utf8)
+        return "account-" + SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Earlier versions used the active address. Only import addresses belonging to this saved computer.
+    var oldAccountKeys: [String] {
+        guard let serverId, !previousRoutes.isEmpty else { return [] }
+        // A reused LAN address alone cannot tell us which of two saved computers owns an old queue.
+        var seen: Set<String> = [accountKey]
+        for other in ServerRegistry.read().servers where other.serverId != serverId && other.username == username {
+            seen.insert(oldKey(other.home))
+            seen.formUnion(other.routes.map { oldKey($0.url) })
+        }
+        return previousRoutes.map(oldKey).filter { seen.insert($0).inserted }
+    }
+
+    var oldCacheKeys: [String] {
+        oldAccountKeys.map { $0 + (workspace.map { "-\($0)" } ?? "") }
+    }
+
+    private func oldKey(_ server: URL) -> String {
         "\(server.host() ?? "")\(server.port.map { "-\($0)" } ?? "")-\(username ?? "local")"
     }
 
@@ -89,6 +111,22 @@ enum DiskCache {
     static func read<T: Decodable>(_ name: String, as type: T.Type = T.self) -> T? {
         guard let data = try? Data(contentsOf: folder.appendingPathComponent(name + ".json")) else { return nil }
         return try? JSONDecoder().decode(T.self, from: data)
+    }
+
+    static func read<T: Decodable>(_ prefix: String, for api: API, suffix: String = "", as type: T.Type = T.self) -> T? {
+        let name = prefix + api.cacheKey + suffix
+        if let cached = read(name, as: type) { return cached }
+        migrate(folder.appendingPathComponent(name + ".json"), from: api.oldCacheKeys.map { prefix + $0 + suffix })
+        return read(name, as: type)
+    }
+
+    static func migrate(_ file: URL, from names: [String]) {
+        let files = names.map { file.deletingLastPathComponent().appendingPathComponent($0 + ".json") }
+        let key = URLResourceKey.contentModificationDateKey
+        let latest = files.compactMap { url in
+            (try? url.resourceValues(forKeys: [key]).contentModificationDate).map { (url, $0) }
+        }.max { $0.1 < $1.1 }
+        if let source = latest?.0 { try? FileManager.default.copyItem(at: source, to: file) }
     }
 
     // Keep consecutive saves in order without encoding entire lists on the main thread.

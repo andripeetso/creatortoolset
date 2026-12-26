@@ -31,6 +31,32 @@ final class ChatsTests: XCTestCase {
         try JSONDecoder().decode(T.self, from: data)
     }
 
+    func testConversationSummariesSurviveAnOfflineLaunchOnlyForTheirAccount() async throws {
+        let api = API(server: URL(string: "https://studio.example/")!, cookie: nil, username: UUID().uuidString)
+        let sources = ChatsModel.sources
+        ChatsModel.sources = []
+        StubServer.reset()
+        StubServer.answers["/api/review"] = (530, "")
+        defer {
+            ChatsModel.sources = sources
+            StubServer.reset()
+            let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            try? FileManager.default.removeItem(at: cache.appendingPathComponent("toolset/assistant-\(api.accountKey).json"))
+        }
+        let model = ChatsModel()
+        await model.load(from: api, session: StubServer.session)
+        let view = try JSONDecoder().decode(AssistantView.self, from: Data(AssistantTests.none.utf8))
+        model.showConversation(view, account: api.accountKey)
+        let reopened = ChatsModel()
+        await reopened.load(from: api, session: StubServer.session)
+        XCTAssertTrue(reopened.hasChats)
+        var other = api
+        other.username = UUID().uuidString
+        await reopened.load(from: other, session: StubServer.session)
+        reopened.showConversation(view, account: api.accountKey)
+        XCTAssertFalse(reopened.hasChats)
+    }
+
     func testLostTunnelKeepsProjectsAndExplainsEmptyChatsUntilRecovery() async throws {
         let api = API(server: URL(string: "https://studio.example/")!, cookie: nil, username: UUID().uuidString)
         let sources = ChatsModel.sources

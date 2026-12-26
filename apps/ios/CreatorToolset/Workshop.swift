@@ -175,7 +175,7 @@ final class WorkshopModel: ObservableObject {
     /// Another server or account: its own last copy, and asked again.
     private func show(_ api: API) {
         key = api.cacheKey
-        sessions = DiskCache.read("workshop-\(api.cacheKey)") ?? []
+        sessions = DiskCache.read("workshop-", for: api) ?? []
         checkedAt = nil
         error = nil
     }

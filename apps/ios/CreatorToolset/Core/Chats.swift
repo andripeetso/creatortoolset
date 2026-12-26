@@ -333,6 +333,8 @@ final class ChatsModel: ObservableObject {
     let changed = PassthroughSubject<Void, Never>()
 
     private var assistant: AssistantView?
+    private var savedChats: [ChatRow] = []
+    private var chatAccount: String?
     private var videos: [ReviewListItem] = []
     private var others: [ChatRow] = []
     /// Each chat's workspace (`GET /api/assistant/chats`), by chat id: each chat's row says its own.
@@ -374,8 +376,8 @@ final class ChatsModel: ObservableObject {
         }
         AssistantModel.shared.$view.sink { [weak self] view in
             MainActor.assumeIsolated {
-                self?.assistant = view
-                self?.rebuild()
+                guard let self else { return }
+                self.showConversation(view, account: self.watchingKey ?? API.current?.accountKey)
             }
         }.store(in: &bag)
         // a screen pushed on Chats or Projects is its row opened, and so is one he comes back from:
@@ -401,7 +403,9 @@ final class ChatsModel: ObservableObject {
             .sink { [weak self] _ in MainActor.assumeIsolated { self?.rebuild() } }
             .store(in: &bag)
         // another server picked (or the last one removed): its own conversation, change line and list
-        Servers.shared.$currentId.dropFirst().removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in
+        Connections.shared.$saved.map { saved in
+            saved.current.map { [$0.serverId, $0.username] }
+        }.removeDuplicates().dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.watching != nil else { return }
                 self.watch()
@@ -410,17 +414,29 @@ final class ChatsModel: ObservableObject {
         }.store(in: &bag)
     }
 
+    func showConversation(_ view: AssistantView?, account: String?) {
+        guard account == chatAccount else { return }
+        assistant = view
+        if let view, let account {
+            savedChats = ChatList.chats(view)
+            DiskCache.write("assistant-\(account)", savedChats.map(SavedRow.init))
+        }
+        rebuild()
+    }
+
     /// Follows the server for as long as the app runs: once now, on every change it tells of,
     /// and when the app comes back to the front. Another server in use starts it again, there.
     func watch() {
         // the change line and the conversation are the account's, whatever workspace
-        let now = ToolsetAPI.current?.accountKey
+        let active = ToolsetAPI.current
+        let now = active?.accountKey
         guard watching == nil || watchingKey != now else { return }
         if watching != nil {
             watching?.cancel()
             AssistantModel.shared.reset()
         }
         watchingKey = now
+        if let active, active.cacheKey != key { restore(active) }
         AssistantModel.shared.watch()
         watching = Task { [weak self] in
             await self?.load()
@@ -550,6 +566,10 @@ final class ChatsModel: ObservableObject {
     func load() async {
         guard let api = ToolsetAPI.current, debugArg("ChatsSignedOut") == nil else {
             key = nil
+            chatAccount = nil
+            savedChats = []
+            assistant = nil
+            loaded = false
             videos = []
             others = []
             notice = nil
@@ -665,11 +685,23 @@ final class ChatsModel: ObservableObject {
 
     /// The last copy from disk, shown at once.
     private func restore(_ api: ToolsetAPI) {
+        if chatAccount != api.accountKey {
+            chatAccount = api.accountKey
+            assistant = nil
+            chatSpaces = [:]
+            chatInfo = [:]
+            chatsAskedAt = .distantPast
+            wake?.cancel()
+            savedChats = (DiskCache.read("assistant-\(api.accountKey)", as: [SavedRow].self) ?? []).compactMap(\.row)
+        }
         key = api.cacheKey
+        loaded = false
+        offline = false
+        loadedAt = .distantPast
         workspace = api.workspace
         link = .ok
         videos = []
-        others = (DiskCache.read("chats-\(api.cacheKey)", as: [SavedRow].self) ?? []).compactMap(\.row)
+        others = (DiskCache.read("chats-", for: api, as: [SavedRow].self) ?? []).compactMap(\.row)
         rebuild()
     }
 
@@ -683,7 +715,7 @@ final class ChatsModel: ObservableObject {
         }
         // every workspace's chats, each in its own
         let fresh: [ChatRow] = link == .none ? [] : ChatList.arrange(
-            rows: edits + ChatList.placed(ChatList.chats(assistant), spaces: chatSpaces, chats: chatInfo, open: assistant),
+            rows: edits + ChatList.placed(assistant == nil ? savedChats : ChatList.chats(assistant), spaces: chatSpaces, chats: chatInfo, open: assistant),
             opened: opened.mapValues(Date.init(timeIntervalSince1970:)), since: since)
         if fresh != rows { rows = fresh }
     }
@@ -799,6 +831,7 @@ struct ChatsView: View {
     @ObservedObject private var connections = Connections.shared
     @EnvironmentObject private var servers: Servers
     @ObservedObject private var model = ChatsModel.shared
+    @ObservedObject private var conversation = AssistantModel.shared
     @ObservedObject private var workspaces = Workspaces.shared
     @State private var query = ""
     @AppStorage("chats.snoozed.open") private var snoozedOpen = false
@@ -879,11 +912,26 @@ struct ChatsView: View {
         }
         .listStyle(.insetGrouped)
         .toolsetPage()
+        .safeAreaInset(edge: .top) {
+            if model.hasChats, conversation.loadFailed, model.link == .ok {
+                HStack {
+                    Text("Showing saved chats")
+                    Button("Try again") { Task { await conversation.load() } }
+                }.font(.callout).padding(.vertical, 6)
+            }
+        }
         .overlay {
             if model.link == .ok, !model.hasChats, let entry = connections.current,
                connections.state(entry.serverId).phase != .connected,
                model.offline || connections.offline || connections.state(entry.serverId).lastFailure != nil {
                 ConnectionNotice(entry: entry, thing: "chats")
+            } else if model.link == .ok, !model.hasChats, conversation.loadFailed {
+                VStack {
+                    Text("Couldn’t load chats")
+                    Button("Try again") { Task { await conversation.load() } }
+                }
+            } else if model.link == .ok, !model.hasChats, conversation.view == nil {
+                ProgressView("Loading chats")
             } else if model.loaded, model.link == .ok, shown.isEmpty {
                 if query.trimmingCharacters(in: .whitespaces).isEmpty {
                     ToolIntro(symbol: "square.and.pencil", title: "Start a chat",
@@ -894,7 +942,10 @@ struct ChatsView: View {
             }
         }
         .searchable(text: $query, prompt: "Search")
-        .refreshable { await model.load() }
+        .refreshable {
+            await conversation.load()
+            await model.load()
+        }
         // the round New chat button sits over the end of the list
         .contentMargins(.bottom, 84, for: .scrollContent)
         .confirmationDialog("Snooze until", isPresented: Binding(get: { snoozing != nil }, set: { if !$0 { snoozing = nil } }),

@@ -515,6 +515,19 @@ enum CaptionSources {
         root.appendingPathComponent(key.replacingOccurrences(of: "/", with: "_"), isDirectory: true)
     }
 
+    /// Keep unfinished picks when an address-based cache becomes a computer's own cache.
+    static func migrate(from keys: [String], to key: String) {
+        let destination = server(key)
+        for old in keys where old != key {
+            for id in kept(server: old) {
+                try? FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+                // A collision or a disconnected disk leaves the old copy untouched.
+                try? FileManager.default.moveItem(at: server(old).appendingPathComponent(id),
+                                                  to: destination.appendingPathComponent(id))
+            }
+        }
+    }
+
     /// Moves the picker's copy in under the project; the original on failure.
     static func keep(_ picked: URL, for project: String, server key: String) -> URL {
         let target = server(key).appendingPathComponent(project, isDirectory: true)
@@ -554,7 +567,7 @@ final class CaptionProjects: ObservableObject {
     @Published private(set) var loading = false
 
     init() {
-        if let api = API.current { projects = DiskCache.read("captions-\(api.cacheKey)") ?? [] }
+        if let api = API.current { projects = DiskCache.read("captions-", for: api) ?? [] }
     }
 
     func load() async {
@@ -673,6 +686,7 @@ final class CaptionEditor: ObservableObject, Identifiable {
     /// server change and when Caption Studio opens. Its video stays on the phone; only Export sends it.
     static func resumeKept() {
         guard let api = API.current, ToolsetAccess.shared.allows("captions") else { return }
+        CaptionSources.migrate(from: api.oldCacheKeys, to: api.cacheKey)
         for id in CaptionSources.kept(server: api.cacheKey) { _ = project(id) }
     }
 

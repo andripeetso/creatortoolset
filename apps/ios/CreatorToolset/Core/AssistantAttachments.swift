@@ -531,6 +531,7 @@ final class AssistantDraft: ObservableObject {
     /// Where the box is kept on disk, so it is there again after the app closed; nil keeps nothing.
     private var file: URL?
     private var saving: Task<Void, Never>?
+    private var generation = 0
     /// Told when a video is picked, has come out of Photos or is taken off: its upload starts or stops.
     var changed: (() -> Void)?
     /// A video that left with its message before Photos had handed it over: here it is (nil: it could not be read).
@@ -548,6 +549,7 @@ final class AssistantDraft: ObservableObject {
     /// box at once and Photos hands it over meanwhile, however long that takes: Send does not wait for it.
     func add(_ picked: [PhotosPickerItem]) async {
         notice = nil
+        let owner = generation
         var dropped = false
         var coming: [(String, PhotosPickerItem)] = []
         for item in picked where !item.supportedContentTypes.contains(where: { $0.conforms(to: .image) }) {
@@ -556,19 +558,25 @@ final class AssistantDraft: ObservableObject {
         }
         if !coming.isEmpty {
             Task {
-                for (id, item) in coming { self.handed(id, try? await item.loadTransferable(type: AssistantPickedVideo.self)) }
+                for (id, item) in coming {
+                    let picked = try? await item.loadTransferable(type: AssistantPickedVideo.self)
+                    guard owner == generation else { picked?.discard(); return }
+                    handed(id, picked)
+                }
             }
         }
         reading = true
-        defer { reading = false }
+        defer { if owner == generation { reading = false } }
         for item in picked {
             if item.supportedContentTypes.contains(where: { $0.conforms(to: .image) }) {
                 guard pictures.count < Self.maxPictures else { dropped = true; continue }
                 guard let data = try? await item.loadTransferable(type: Data.self),
                       let jpeg = await Task.detached(operation: { AssistantPicture.jpeg(from: data) }).value else {
+                    guard owner == generation else { return }
                     notice = "A picture could not be read"
                     continue
                 }
+                guard owner == generation else { return }
                 // a second pick may have filled the box while this one was read
                 guard pictures.count < Self.maxPictures else { dropped = true; continue }
                 let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
@@ -621,32 +629,64 @@ final class AssistantDraft: ObservableObject {
 
     /// Keeps the box at `file` from now on, and puts back what was kept there. A video Photos was still
     /// handing over when the app closed never came: it is left out.
-    func keep(at file: URL?) {
+    func keep(at file: URL?, migrating old: [URL] = []) {
         guard file != self.file else { return }
+        if let previous = self.file, saving != nil {
+            saving?.cancel()
+            saving = nil
+            save(previous)
+        }
+        generation += 1
         self.file = nil
+        text = ""
+        pictures = []
+        files = []
+        videos = []
+        ask = nil
+        about = nil
+        notice = nil
+        reading = false
         if let file, let data = try? Data(contentsOf: file), var kept = try? JSONDecoder().decode(QueuedMessage.self, from: data) {
             kept.videos = kept.videos?.filter { $0.pending != true }
             putBack(kept)
         }
         self.file = file
+        guard let file else { return }
+        for source in old where source != file {
+            guard let data = try? Data(contentsOf: source),
+                  var box = try? JSONDecoder().decode(QueuedMessage.self, from: data),
+                  pictures.count + box.images.count <= Self.maxPictures else { continue }
+            box.videos = box.videos?.filter { $0.pending != true }
+            self.file = nil
+            putBack(box)
+            self.file = file
+            if save(file) { try? FileManager.default.removeItem(at: source) }
+        }
     }
 
     /// Saved a moment after the last change (not on every key), or removed once the box is empty.
     private func keep() {
         guard let file else { return }
         saving?.cancel()
-        let box = QueuedMessage(text: text, images: pictures, files: files, videos: videos.isEmpty ? nil : videos)
-        let empty = isEmpty
         saving = Task {
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled else { return }
-            if empty {
-                try? FileManager.default.removeItem(at: file)
-            } else if let data = try? JSONEncoder().encode(box) {
-                try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? data.write(to: file, options: .atomic)
-            }
+            save(file)
+            saving = nil
         }
+    }
+
+    @discardableResult private func save(_ file: URL) -> Bool {
+        if isEmpty {
+            try? FileManager.default.removeItem(at: file)
+            return true
+        }
+        let box = QueuedMessage(text: text, images: pictures, files: files, videos: videos.isEmpty ? nil : videos)
+        do {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(box).write(to: file, options: .atomic)
+            return true
+        } catch { return false }
     }
 
     func remove(picture id: String) {

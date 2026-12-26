@@ -516,9 +516,9 @@ final class FinalsModel: ObservableObject {
             error = nil
             needsSignIn = false
             let cached = await Task.detached(priority: .userInitiated) {
-                (DiskCache.read("finals-\(key)", as: FinalsData.self).map(FinalsCatalog.init),
-                 DiskCache.read("finals-links-\(key)", as: FinalsLinks.self) ?? FinalsLinks(),
-                 DiskCache.read("finals-edits-\(key)", as: [FinalsEdit].self) ?? [])
+                (DiskCache.read("finals-", for: api, suffix: studio ? "-studio" : "", as: FinalsData.self).map(FinalsCatalog.init),
+                 DiskCache.read("finals-links-", for: api, suffix: studio ? "-studio" : "", as: FinalsLinks.self) ?? FinalsLinks(),
+                 DiskCache.read("finals-edits-", for: api, suffix: studio ? "-studio" : "", as: [FinalsEdit].self) ?? [])
             }.value
             guard request == current, !Task.isCancelled else { return }
             self.key = key

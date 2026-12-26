@@ -290,7 +290,7 @@ final class AssistantOutbox: ObservableObject {
     }
 
     /// Reads the queue kept in `file`; nil is no account: nothing queued, nothing saved.
-    func open(_ file: URL?) {
+    func open(_ file: URL?, migrating old: [URL] = []) {
         guard file != self.file else { return }
         stopUploading()
         beginning?.cancel()
@@ -303,13 +303,27 @@ final class AssistantOutbox: ObservableObject {
         notifyPendingChanged()
         serverWaits = false
         self.file = file
-        guard let file, let data = try? Data(contentsOf: file),
-              let stored = try? JSONDecoder().decode([StoredMessage].self, from: data) else {
-            items = []
-            return
+        sending = nil
+        items = []
+        guard let file else { return }
+        func read(_ source: URL) -> [QueuedMessage]? {
+            guard let data = try? Data(contentsOf: source),
+                  let stored = try? JSONDecoder().decode([StoredMessage].self, from: data) else { return nil }
+            return stored.map { Self.afterRestart($0.load(from: Self.picturesDir(for: source))) }
         }
-        let dir = Self.picturesDir(for: file)
-        items = stored.map { Self.afterRestart($0.load(from: dir)) }
+        if let saved = read(file) { items = saved }
+        else if FileManager.default.fileExists(atPath: file.path) { return }
+        var seen = Set(items.map(\.id))
+        for source in old where source != file {
+            guard let previous = read(source) else { continue }
+            items += previous.filter { seen.insert($0.id).inserted }
+            // Copy the photo data before retiring a route's queue. A retry merges by message ID.
+            guard save() else { continue }
+            do {
+                try FileManager.default.removeItem(at: source)
+                try? FileManager.default.removeItem(at: Self.picturesDir(for: source))
+            } catch { continue }
+        }
     }
 
     /// A video Photos was still handing over when the app closed never came: it leaves its message, which
@@ -396,6 +410,7 @@ final class AssistantOutbox: ObservableObject {
               Self.ready(next, serverWaits: serverWaits) else { return nil }
         sending = next.id
         let outcome = await send(next)
+        guard sending == next.id else { return nil }
         sending = nil
         switch outcome {
         // one the server took before its videos were up stays for them
@@ -595,14 +610,14 @@ final class AssistantOutbox: ObservableObject {
         save()
     }
 
-    private func save() {
-        guard let file else { return }
+    @discardableResult private func save() -> Bool {
+        guard let file else { return false }
         let fm = FileManager.default
         let dir = Self.picturesDir(for: file)
         if items.isEmpty {
             try? fm.removeItem(at: file)
             try? fm.removeItem(at: dir)
-            return
+            return true
         }
         var keptFiles = Set<String>()
         var stored: [StoredMessage] = []
@@ -627,9 +642,9 @@ final class AssistantOutbox: ObservableObject {
             }
             stored.append(StoredMessage(message: item, images: pictures))
         }
-        guard let data = try? JSONEncoder().encode(stored) else { return }
+        guard let data = try? JSONEncoder().encode(stored) else { return false }
         try? fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: file, options: .atomic)
+        guard (try? data.write(to: file, options: .atomic)) != nil else { return false }
         // Remove orphaned sidecar files after the new JSON is atomically in place.
         if keptFiles.isEmpty {
             try? fm.removeItem(at: dir)
@@ -638,6 +653,7 @@ final class AssistantOutbox: ObservableObject {
                 try? fm.removeItem(at: dir.appendingPathComponent(name))
             }
         }
+        return true
     }
 
     private nonisolated static func sidecarName(for id: String) -> String {

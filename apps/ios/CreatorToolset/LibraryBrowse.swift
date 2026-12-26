@@ -127,9 +127,13 @@ final class BrowseCache {
     private static var made: BrowseCache?
     /// The server in use's.
     static var shared: BrowseCache {
+        let api = API.current
         let url = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("browse-\(API.current?.cacheKey ?? "none").json")
+            .appendingPathComponent("browse-\(api?.cacheKey ?? "none").json")
         if let made, made.url == url { return made }
+        if let api, !FileManager.default.fileExists(atPath: url.path) {
+            DiskCache.migrate(url, from: api.oldCacheKeys.map { "browse-" + $0 })
+        }
         let fresh = BrowseCache(url: url)
         made = fresh
         return fresh
