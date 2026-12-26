@@ -211,8 +211,8 @@ struct API {
         try await data(request(path, method: method, json: json))
     }
 
-    func get<T: Decodable>(_ path: String, decoder: JSONDecoder = JSONDecoder()) async throws -> T {
-        try decoder.decode(T.self, from: try await data(request(path)))
+    func get<T: Decodable>(_ path: String, decoder: JSONDecoder = JSONDecoder(), session: URLSession = API.session) async throws -> T {
+        try decoder.decode(T.self, from: try await data(request(path), session: session))
     }
 
     /// The body of a 2xx answer. No answer at all throws `.offline`; a request that was called off stays cancelled. A

@@ -60,7 +60,7 @@ export function openDb(file: string): DatabaseSync {
   const cols = new Set((db.prepare('PRAGMA table_info(computers)').all() as { name: string }[]).map((c) => c.name));
   if (!cols.has('released_at')) db.exec('ALTER TABLE computers ADD COLUMN released_at INTEGER');
   if (!cols.has('recovers')) db.exec('ALTER TABLE computers ADD COLUMN recovers INTEGER NOT NULL DEFAULT 0');
-  // A renewed tunnel may have been committed just as the computer quit. Keep offering the token until it connects.
+  // token_pending: 1 needs routing, 2 needs token delivery, 0 has connected or has no renewal in progress.
   if (!cols.has('token_pending')) db.exec('ALTER TABLE computers ADD COLUMN token_pending INTEGER NOT NULL DEFAULT 0');
   // public_key: the computer's own key (base64 SPKI), which signs its health and mint answers (connect.ts). Saved at
   // link; a computer linked before this gets it on its next signed tunnel request.

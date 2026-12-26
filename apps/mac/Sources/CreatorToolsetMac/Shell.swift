@@ -544,7 +544,10 @@ final class Shell: NSObject, ObservableObject {
         current = id
         UserDefaults.standard.set(id, forKey: currentKey)
         let here = id == thisMacID && server != nil
-        if runsHere && !here { Task { await server?.stop() } }
+        if runsHere && !here {
+            MacIncidents.finishLaunch()
+            Task { await server?.stop() }
+        }
         runsHere = here
         switchTo(Self.url(of: id, in: listed, local: server))
         if here {
@@ -838,6 +841,7 @@ final class Shell: NSObject, ObservableObject {
             serverLine = "Starting the server…"
             serverProblem = nil
         case .failed(let why):
+            MacIncidents.finishLaunch()
             serverLine = why
             serverProblem = why
             if runsHere { webView.loadHTMLString(messagePage(why), baseURL: nil) }

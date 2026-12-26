@@ -91,8 +91,10 @@ export async function reap(
     }
     // degraded still serves (a connection or two lost): only down, inactive or gone run the clock
     if (status === 'healthy' || status === 'degraded') {
-      if (row.idle_since !== null || row.token_pending) {
-        d.db.prepare('UPDATE computers SET idle_since = NULL, token_pending = 0 WHERE id = ? AND tunnel_id = ?').run(row.id, row.tunnel_id);
+      if (row.idle_since !== null || row.token_pending === 2) {
+        // Health confirms delivery only once routing was complete when we started this check.
+        d.db.prepare('UPDATE computers SET idle_since = NULL, token_pending = ? WHERE id = ? AND tunnel_id = ? AND token_pending = ?')
+          .run(row.token_pending === 2 ? 0 : row.token_pending, row.id, row.tunnel_id, row.token_pending);
       }
       out.push({ id: row.id, action: 'kept' });
       continue;

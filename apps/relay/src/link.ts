@@ -188,51 +188,49 @@ export async function renewTunnel(d: LinkDeps, computerId: string, body: Record<
     const fresh = d.db.prepare('INSERT OR IGNORE INTO activity_jti (computer_id, jti, expires_at) VALUES (?, ?, ?)').run(computerId, `tunnel:${p.jti}`, p.at + PROOF_WINDOW + 1);
     if (fresh.changes !== 1) throw new HttpError(409, 'proof_replayed');
   }
-  const row = d.db.prepare('SELECT origin, hostname, dns_id, released_at FROM computers WHERE id = ?').get(computerId) as
-    | { origin: string; hostname: string; dns_id: string; released_at: number | null }
+  const read = () => d.db.prepare('SELECT origin, hostname, dns_id, released_at, tunnel_id, token_pending FROM computers WHERE id = ?').get(computerId) as
+    | { origin: string; hostname: string; dns_id: string; released_at: number | null; tunnel_id: string; token_pending: number }
     | undefined;
+  let row = read();
   if (!row) throw new HttpError(404, 'unknown_computer');
   d.db.prepare('UPDATE computers SET recovers = 1 WHERE id = ? AND recovers = 0').run(computerId);
   // a computer linked before keys were kept: its signed ask proves the key (its id is the key's id)
   d.db.prepare('UPDATE computers SET public_key = ? WHERE id = ? AND public_key IS NULL').run(publicKeyB64(key), computerId);
-  if (row.released_at === null) return existingTunnel(d, computerId);
-
-  let tunnel = '';
-  try {
-    tunnel = await d.cf.createTunnel(`ct-${computerId}-${now}`);
-    // Claim the row in the same statement that fills it: of two requests that race, only one keeps its tunnel.
-    const claimed = d.db
-      .prepare('UPDATE computers SET tunnel_id = ?, released_at = NULL, idle_since = NULL, token_pending = 1 WHERE id = ? AND released_at IS NOT NULL')
-      .run(tunnel, computerId);
-    if (claimed.changes !== 1) {
-      await d.cf.deleteTunnel(tunnel);
-      return existingTunnel(d, computerId);
-    }
-    await d.cf.configureIngress(tunnel, row.hostname, row.origin);
-    await d.cf.pointDns(row.dns_id, tunnel);
-    return { tunnel_token: await d.cf.tunnelToken(tunnel) };
-  } catch (e) {
+  if (row.released_at !== null) {
+    let created: string | undefined;
     try {
-      if (tunnel) await d.cf.deleteTunnel(tunnel);
+      created = await d.cf.createTunnel(`ct-${computerId}-${now}`);
+      const claimed = d.db
+        .prepare('UPDATE computers SET tunnel_id = ?, released_at = NULL, idle_since = NULL, token_pending = 1 WHERE id = ? AND released_at IS NOT NULL')
+        .run(created, computerId);
+      if (claimed.changes === 1) {
+        row.tunnel_id = created;
+        row.token_pending = 1;
+      } else {
+        await d.cf.deleteTunnel(created);
+        created = undefined;
+        row = read(); // a competing renewal won
+      }
     } catch {
-      // a tunnel left behind is one more Cloudflare object, not a broken computer; the next request makes a new one
+      // Until the claim succeeds no future sweep can find this tunnel.
+      if (created) await d.cf.deleteTunnel(created).catch(() => {});
+      throw new HttpError(502, 'cloudflare');
     }
-    d.db.prepare("UPDATE computers SET tunnel_id = '', token_pending = 0, released_at = ? WHERE id = ? AND (tunnel_id = ? OR tunnel_id = '')").run(now, computerId, tunnel);
-    console.error('renew failed', computerId, (e as Error).message);
-    throw new HttpError(502, 'cloudflare');
+    if (!row) throw new HttpError(404, 'unknown_computer');
   }
-}
-
-async function existingTunnel(d: LinkDeps, computerId: string) {
-  const row = d.db.prepare('SELECT tunnel_id, token_pending FROM computers WHERE id = ?').get(computerId) as
-    | { tunnel_id: string; token_pending: number }
-    | undefined;
-  if (!row) throw new HttpError(404, 'unknown_computer');
   if (!row.token_pending || !row.tunnel_id) return { unchanged: true };
-  // The first reply may never have reached disk. Fetch the same token without storing it here or rotating DNS.
+
+  // Both writes are safe to repeat. If the relay quits mid-setup, the next signed request finishes them
+  // before any connector can go healthy and stop retries. A lost reply alone needs only the token.
+  const tunnel = row.tunnel_id;
   let token: string;
   try {
-    token = await d.cf.tunnelToken(row.tunnel_id);
+    if (row.token_pending === 1) {
+      await d.cf.configureIngress(tunnel, row.hostname, row.origin);
+      await d.cf.pointDns(row.dns_id, tunnel);
+      d.db.prepare('UPDATE computers SET token_pending = 2 WHERE id = ? AND tunnel_id = ? AND token_pending = 1').run(computerId, tunnel);
+    }
+    token = await d.cf.tunnelToken(tunnel);
   } catch {
     throw new HttpError(502, 'cloudflare');
   }

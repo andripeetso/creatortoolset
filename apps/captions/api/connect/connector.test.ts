@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -120,6 +120,25 @@ describe("the tunnel process", () => {
     expect(connectorStatus().pid).toBe(pid);
     brokerReply = () => Response.json({ unchanged: true });
   });
+
+  it("keeps renewing and restarts the tunnel when a disconnected disk comes back", async () => {
+    const before = asks.length;
+    const pid = connectorStatus().pid!;
+    renameSync(statePath, statePath + ".away");
+    try {
+      await renewNow();
+      expect(asks.length).toBe(before);
+      process.kill(pid, "SIGTERM");
+      await until(() => connectorStatus().pid === null);
+      await sleep(1_200); // the first renewal and process restart both find the disk absent
+      expect(asks.length).toBe(before);
+      expect(connectorStatus().running).toBe(true);
+    } finally {
+      renameSync(statePath + ".away", statePath);
+    }
+    await until(() => asks.length > before && connectorStatus().pid !== null);
+    expect(connectorStatus().pid).not.toBe(pid);
+  }, 10_000);
 
   it("stops cloudflared when the server itself is told to stop (SIGTERM), then lets the signal end the server", async () => {
     const pid = connectorStatus().pid!;

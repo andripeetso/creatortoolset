@@ -427,6 +427,34 @@ test('reaper: a computer down past the window loses only its tunnel, and gets a 
   assert.equal((await api('GET', '/v1/computers', { token: acct() })).json.computers[0].status, 'inactive');
 });
 
+test('renew: retries interrupted routing before giving out the token, even after a healthy sweep', async () => {
+  const { c, id, hostname } = await linkOne();
+  await renew(c, id);
+  const sweep = () => reap(deps, { afterSeconds: 1800, dryRun: false });
+  await sweep();
+  clock += 1800;
+  await sweep();
+  const point = deps.cf.pointDns;
+  let writes = 0;
+  deps.cf.pointDns = async (record, tunnel) => {
+    if (++writes === 1) throw new Error('interrupted');
+    await point(record, tunnel);
+  };
+  assert.equal((await renew(c, id)).status, 502);
+  const [tunnel] = fake.tunnels.keys();
+  assert.ok(tunnel);
+  fake.setStatus(tunnel, 'healthy');
+  await sweep();
+  const retry = await renew(c, id);
+  assert.equal(retry.json.tunnel_token, 'connector-token-' + tunnel);
+  assert.ok(fake.tunnels.get(tunnel)?.ingress);
+  assert.ok([...fake.records.values()].some(r => r.name === hostname && r.content === tunnel + '.cfargotunnel.com'));
+  assert.deepEqual((await renew(c, id)).json, retry.json);
+  assert.equal(writes, 2);
+  await sweep();
+  assert.deepEqual((await renew(c, id)).json, { unchanged: true });
+});
+
 test('renew: quitting before the reply arrives does not strand the next launch on a deleted tunnel', async () => {
   const { c, id } = await linkOne();
   await renew(c, id);

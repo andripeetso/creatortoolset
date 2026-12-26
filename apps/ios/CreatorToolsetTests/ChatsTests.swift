@@ -31,6 +31,45 @@ final class ChatsTests: XCTestCase {
         try JSONDecoder().decode(T.self, from: data)
     }
 
+    func testLostTunnelKeepsProjectsAndExplainsEmptyChatsUntilRecovery() async throws {
+        let api = API(server: URL(string: "https://studio.example/")!, cookie: nil, username: UUID().uuidString)
+        let sources = ChatsModel.sources
+        ChatsModel.sources = []
+        StubServer.reset()
+        defer {
+            StubServer.reset()
+            ChatsModel.sources = sources
+            let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            try? FileManager.default.removeItem(at: cache.appendingPathComponent("toolset/chats-\(api.cacheKey).json"))
+        }
+
+        let model = ChatsModel()
+        StubServer.answers["/api/review"] = (200, String(decoding: Self.reviews, as: UTF8.self))
+        // The older server has no chat list. Its Review projects still load.
+        await model.load(from: api, session: StubServer.session)
+        XCTAssertTrue(model.rows.contains { $0.title == "V1A-1" })
+        StubServer.answers["/api/review"] = (530, "")
+        await model.load(from: api, session: StubServer.session)
+        XCTAssertTrue(model.offline)
+        XCTAssertTrue(model.rows.contains { $0.title == "V1A-1" })
+        XCTAssertFalse(model.hasChats)
+        let failure = ConnectionFailure.status(530, route: .account(api.server))
+        let notice = ConnectionWords.notice("Studio", .init(phase: .backoff, lastFailure: failure), offline: false, thing: "chats")
+        XCTAssertTrue(try XCTUnwrap(notice).detail.contains("open Creator Toolset"))
+
+        // Read the cache in a fresh model. A failed chat list must also leave it intact.
+        let reopened = ChatsModel()
+        StubServer.answers["/api/review"] = (200, "[]")
+        StubServer.answers["/api/assistant/chats"] = (502, "")
+        await reopened.load(from: api, session: StubServer.session)
+        XCTAssertTrue(reopened.offline)
+        XCTAssertTrue(reopened.rows.contains { $0.title == "V1A-1" })
+        StubServer.answers["/api/assistant/chats"] = (200, #"{"chats":[]}"#)
+        await reopened.load(from: api, session: StubServer.session)
+        XCTAssertFalse(reopened.offline)
+        XCTAssertFalse(reopened.rows.contains { $0.title == "V1A-1" })
+    }
+
     func testReviewRowsWithoutTheEditor() throws {
         // a server with no AI Editor rows: every Review video is its own row
         let rows = ChatList.arrange(rows: ChatList.merge(videos: try decode(Self.reviews), others: []))

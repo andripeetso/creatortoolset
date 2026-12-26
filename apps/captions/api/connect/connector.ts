@@ -113,9 +113,24 @@ let renewTimer: ReturnType<typeof setTimeout> | undefined;
 let asking: AbortController | undefined;
 let retryDelay = 1_000;
 
+function scheduleRenewal(delay: number): void {
+  if (stopping || !run) return;
+  clearTimeout(renewTimer);
+  renewTimer = setTimeout(() => void renewNow(), delay);
+  renewTimer.unref?.();
+}
+
+function nextRetry(): number {
+  const delay = retryDelay;
+  retryDelay = Math.min(30_000, retryDelay * 2);
+  return delay;
+}
+
 export async function renewNow(): Promise<void> {
+  if (asking) return;
   const s = connectState();
-  if (!s || asking) return;
+  // Unlink stops the supervisor explicitly. A missing file while running can just be a disconnected disk.
+  if (!s) return scheduleRenewal(nextRetry());
   const request = new AbortController();
   asking = request;
   const currentLink = () => {
@@ -142,17 +157,12 @@ export async function renewNow(): Promise<void> {
       await unlinkConnector();
     } else if (!(e instanceof BrokerError) || e.status >= 500) {
       // A lost renewal response can leave the saved token unusable. Retry with a fresh proof.
-      delay = retryDelay;
-      retryDelay = Math.min(30_000, retryDelay * 2);
+      delay = nextRetry();
     }
   } finally {
     if (asking === request) {
       asking = undefined;
-      if (!stopping && run) {
-        clearTimeout(renewTimer);
-        renewTimer = setTimeout(() => void renewNow(), delay);
-        renewTimer.unref?.();
-      }
+      scheduleRenewal(delay);
     }
   }
 }
@@ -178,7 +188,11 @@ async function supervise(): Promise<void> {
   let delay = 1_000;
   while (!stopping) {
     const token = connectState()?.tunnelToken; // read on every start: a renew may have replaced it
-    if (!token) return;
+    if (!token) {
+      await pause(delay);
+      delay = Math.min(delay * 2, 30_000);
+      continue;
+    }
     const began = Date.now();
     // The token goes in the environment, not in argv (argv shows in `ps`). Only PATH is passed on, not the server's env.
     const p = spawn(bin, ["tunnel", "--no-autoupdate", "run"], {

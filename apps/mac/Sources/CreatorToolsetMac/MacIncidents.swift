@@ -72,13 +72,16 @@ enum MacIncidents {
         let since = defaults.object(forKey: "lastCrashScan") as? Date
         let previousLaunchAllowed = defaults.bool(forKey: "lastCrashScanEnabled")
         let interrupted = beginLaunch(defaults: defaults)
-        defaults.set(enabled, forKey: "lastCrashScanEnabled")
+        // Checking the opt-out file can wait on an external disk. An exit before that check finishes
+        // must not inherit permission from an earlier launch.
+        defaults.set(false, forKey: "lastCrashScanEnabled")
         defaults.set(now, forKey: "lastCrashScan")
-        guard let since else { return }
-        if let interrupted {
-            record("mac-launch-interrupted", status: Int32(interrupted.rawValue), at: since, eligible: previousLaunchAllowed)
-        }
         queue.async {
+            UserDefaults.standard.set(enabled, forKey: "lastCrashScanEnabled")
+            guard let since else { return }
+            if let interrupted {
+                record("mac-launch-interrupted", status: Int32(interrupted.rawValue), at: since, eligible: previousLaunchAllowed)
+            }
             let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/DiagnosticReports")
             let names = [Bundle.main.executableURL?.lastPathComponent, Bundle.main.infoDictionary?["CFBundleName"] as? String].compactMap { $0 }
             let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []

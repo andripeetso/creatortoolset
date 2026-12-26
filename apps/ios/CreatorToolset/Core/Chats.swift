@@ -146,19 +146,11 @@ struct Tolerant<Item: Decodable>: Decodable {
     }
 }
 
-/// A list the server may not have for this account or on this version: then it is nothing.
-/// "The server did not answer" is an error, so a list is never emptied by a lost connection.
-/// An answer this version of the app cannot read is nothing too, but it is counted
-/// (`ChatsModel.unreadable`), so Chats says so instead of showing less without a word.
+/// Optional features can be unavailable on older servers or for this account. A failed refresh must keep the cache.
 func orNothing<T>(_ nothing: T, _ read: () async throws -> T) async throws -> T {
     do {
         return try await read()
-    } catch let failure as ToolsetAPI.Failure where failure.status == 0 || failure.status == 401 {
-        throw failure
-    } catch is DecodingError {
-        await MainActor.run { ChatsModel.shared.unreadable += 1 }
-        return nothing
-    } catch {
+    } catch let failure as ToolsetAPI.Failure where failure.status == 403 || failure.status == 404 {
         return nothing
     }
 }
@@ -315,6 +307,7 @@ final class ChatsModel: ObservableObject {
 
     /// In the order of the screen (`ChatList.arrange`); each tab shows its own (`ChatList.onChats`).
     @Published private(set) var rows: [ChatRow] = []
+    var hasChats: Bool { rows.contains(where: ChatList.onChats) }
     @Published private(set) var link = Link.ok
     @Published private(set) var offline = false
     /// The server has answered once since launch: an empty list is then really empty.
@@ -368,7 +361,7 @@ final class ChatsModel: ObservableObject {
     private var soon: Task<Void, Never>?
     private var bag = Set<AnyCancellable>()
 
-    private init() {
+    init() {
         let defaults = UserDefaults.standard
         opened = defaults.dictionary(forKey: "chats.opened") as? [String: Double] ?? [:]
         dismissed = defaults.dictionary(forKey: "chats.dismissed") as? [String: Double] ?? [:]
@@ -568,6 +561,10 @@ final class ChatsModel: ObservableObject {
         #if DEBUG
         if PhoneDemo.on { return demo(api) }
         #endif
+        await load(from: api)
+    }
+
+    func load(from api: ToolsetAPI, session: URLSession = API.session) async {
         if api.cacheKey != key { restore(api) }   // another computer or workspace picked: its own last copy, then its answer
         guard !loading else {
             again = true
@@ -584,15 +581,17 @@ final class ChatsModel: ObservableObject {
             again = false
             unreadable = 0
             do {
-                async let list: Tolerant<ReviewListItem> = orNothing(Tolerant()) { try await api.get("/api/review") }
+                async let list: Tolerant<ReviewListItem> = orNothing(Tolerant()) { try await api.get("/api/review", session: session) }
                 // an older server has no list of chats: then every chat shows
                 let asked = Date()
-                async let chats = (try? await api.get("/api/assistant/chats") as ChatSummary.List)?.chats.items
+                async let chats: ChatSummary.List? = orNothing(nil) {
+                    try await api.get("/api/assistant/chats", session: session) as ChatSummary.List
+                }
                 var fresh: [ChatRow] = []
                 for source in Self.sources { fresh += try await source(api) }
                 let read = try await list
                 let seen = read.items
-                let spaces = await chats
+                let spaces = try await chats?.chats.items
                 guard api.cacheKey == key else { return }
                 if let spaces { take(chats: spaces, asked: asked) }
                 couldNotRead = unreadable + read.skipped
@@ -612,6 +611,11 @@ final class ChatsModel: ObservableObject {
             } catch {
                 // the list stays as it was
                 guard api.cacheKey == key else { return }   // the computer that was left did not answer: nothing to say about this one
+                if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
+                if error is DecodingError {
+                    couldNotRead = unreadable + 1
+                    return
+                }
                 let expired = (error as? ToolsetAPI.Failure)?.status == 401
                 offline = !expired
                 if expired { link = .expired }
@@ -876,7 +880,7 @@ struct ChatsView: View {
         .listStyle(.insetGrouped)
         .toolsetPage()
         .overlay {
-            if model.link == .ok, model.rows.isEmpty, let entry = connections.current,
+            if model.link == .ok, !model.hasChats, let entry = connections.current,
                connections.state(entry.serverId).phase != .connected,
                model.offline || connections.offline || connections.state(entry.serverId).lastFailure != nil {
                 ConnectionNotice(entry: entry, thing: "chats")
