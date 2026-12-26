@@ -43,7 +43,7 @@ async function fixture(t) {
     await new Promise(resolve => server.close(resolve));
     await rm(dir, { recursive: true, force: true });
   });
-  const run = (args, code = 0, workspace = "tiny") => new Promise((resolve, reject) => {
+  const run = (args, code = 0, workspace = "tiny", event) => new Promise((resolve, reject) => {
     const child = execFile(process.execPath, [cli, "--server", "http://127.0.0.1:" + server.address().port, "--workspace", workspace, ...args],
       (error, out, err) => {
         try {
@@ -52,7 +52,7 @@ async function fixture(t) {
           resolve(out && JSON.parse(out));
         } catch (e) { reject(e); }
       });
-    child.stdin.end(args.includes("--key-file") ? "" : key + "\n");
+    child.stdin.end(event ? JSON.stringify(event) : args.includes("--key-file") ? "" : key + "\n");
   });
   return { dir, run, key, state };
 }
@@ -64,6 +64,9 @@ test("list, get and batch import use the named workspace and both forms of key i
   const list = await run(["list", "--query", "sound & vision", "--kind", "skill", "--key-file", keyfile]);
   assert.equal(list.length, 2);
   assert.equal(state.requests.at(-1).searchParams.get("q"), "sound & vision");
+  await run(["list", "--source", "media:clip", "--from", "12.2", "--to", "13"]);
+  const params = state.requests.at(-1).searchParams;
+  assert.deepEqual([params.get("source"), params.get("from_s"), params.get("to_s")], ["media:clip", "12.2", "13"]);
   assert.equal((await run(["get", list[0].id, "--revision", "1"])).text, "a");
   const file = join(dir, "refs.json");
   const rows = [{ title: "Opening", kind: "reference", text: "One" }, { title: "Ending", text: "Two" }];
@@ -111,4 +114,20 @@ test("an unowned copy and a redirected folder are skipped", { skip: process.plat
   await symlink(target, join(b, ".."));
   assert.deepEqual((await run(["sync", dir], 2)).conflicts, [a, b]);
   await assert.rejects(readFile(join(target, "SKILL.md")), { code: "ENOENT" });
+});
+
+test("capture only sends prompt links, once per prompt, and quotes the user only when requested", async t => {
+  const { dir, run, key, state } = await fixture(t);
+  const keyfile = join(dir, "key");
+  await writeFile(keyfile, key, { mode: 0o600 });
+  const args = ["capture", "--key-file", keyfile, "--production", "Tiny Acrobatics"];
+  const source = "https://example.org/article_(figure)?t=10";
+  const event = { prompt: `Compare [this](${source}) with ${source}.`, transcript_path: "private" };
+  await run(args, 0, "tiny", { prompt: "Keep the gesture." });
+  assert.equal(state.requests.length, 0);
+  await run(args, 0, "tiny", event);
+  assert.deepEqual(state.rows, [{ title: source, source, production: "Tiny Acrobatics", kind: "reference" }]);
+  await run([...args, "--quote"], 0, "tiny", event);
+  assert.equal(state.rows[0].quote, event.prompt);
+  assert.equal(state.rows[0].transcript_path, undefined);
 });

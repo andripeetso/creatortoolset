@@ -124,7 +124,7 @@ describe("with nothing kept, nothing is different", () => {
     // the dock's turn, an edit's style layers (the steps that make an edit follow the maker's kept rules, as the chat after them
     // does), the routes of the list (which hand no prompt text to anyone), the workspace form's and Personas' drafts, and a
     // workspace's delete (it counts and deletes the facts kept for it, and hands no text to anyone)
-    expect(readers.map((f) => f.name).sort()).toEqual(["assistant.ts", "editor/styles.ts", "lib/workspace-delete.ts", "memory.ts", "workshop.ts"]);
+    expect(readers.map((f) => f.name).sort()).toEqual(["assistant.ts", "creative-context.ts", "editor/styles.ts", "lib/workspace-delete.ts", "memory.ts", "workshop.ts"]);
     expect([...all.find((f) => f.name === "editor/styles.ts")!.src.matchAll(/memoryFor\(/g)].length).toBe(1); // keptBlock
     expect([...all.find((f) => f.name === "workshop.ts")!.src.matchAll(/memoryFor\(/g)].length).toBe(2); // Personas draft, Write it for me
     expect(all.filter((f) => f.src.includes("memoryBlock")).map((f) => f.name).sort()).toEqual(["assistant.ts", "lib/memory.ts"]);

@@ -3,13 +3,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { text } from "node:stream/consumers";
+import { referenceLinks } from "../apps/captions/contracts/reference-links.mjs";
 import { parseArgs } from "node:util";
 
 const usage = `node scripts/ct-context.mjs --server URL --workspace ID [--key-file FILE] COMMAND
-  list [--kind KIND] [--query TEXT] [--production NAME] [--related ID]
+  list [--kind KIND] [--query TEXT] [--production NAME] [--related ID] [--source LOCATOR] [--from SECONDS] [--to SECONDS]
   get ID [--revision N]
   import FILE.json
   sync DIRECTORY
+  capture --key-file FILE [--production NAME] [--quote] < prompt-event.json
 Read a full key from standard input or a private key file. Results are JSON.`;
 const sha = s => createHash("sha256").update(s).digest("hex");
 const stat = path => lstat(path).catch(error => {
@@ -77,19 +79,20 @@ async function mirror(directory, scope, skills) {
 }
 
 async function main() {
-  const options = Object.fromEntries(["server", "workspace", "key-file", "query", "kind", "production", "related", "revision"].map(k => [k, { type: "string" }]));
+  const options = Object.fromEntries(["server", "workspace", "key-file", "query", "kind", "production", "related", "source", "from", "to", "revision"].map(k => [k, { type: "string" }]));
   const { values: flags, positionals: [command, arg, ...extra] } = parseArgs({
-    allowPositionals: true, options: { ...options, help: { type: "boolean" } },
+    allowPositionals: true, options: { ...options, quote: { type: "boolean" }, help: { type: "boolean" } },
   });
   if (flags.help) return console.log(usage);
   const { workspace } = flags;
-  if (!flags.server || !workspace || !["list", "get", "import", "sync"].includes(command) ||
-      (command === "list" ? arg !== undefined : !arg) || extra.length) throw Error(usage);
+  if (!flags.server || !workspace || !["list", "get", "import", "sync", "capture"].includes(command) ||
+      (command === "list" || command === "capture" ? arg !== undefined : !arg) || extra.length) throw Error(usage);
   const base = new URL(flags.server);
   if (!["https:", "http:"].includes(base.protocol) || base.username || base.password || base.search || base.hash)
     throw Error("Supply the server URL without credentials, query or fragment.");
   const server = base.href.replace(/\/$/, "");
   const file = flags["key-file"];
+  if (command === "capture" && !file) throw Error("Capture reads the prompt event from stdin. Use --key-file for the key.");
   if (!file && process.stdin.isTTY) throw Error("Pipe a full key on stdin or supply --key-file.");
   if (file && process.platform !== "win32" && ((await lstat(file)).mode & 0o077))
     throw Error("Make the key file private (chmod 600).");
@@ -114,7 +117,7 @@ async function main() {
     const hits = [];
     let offset = 0;
     for (;;) {
-      const page = await request(null, { ...query, offset });
+      const page = await request(null, { ...query, offset, limit: 250 });
       hits.push(...page.hits);
       if (page.next_offset == null) {
         if (hits.length !== page.total || new Set(hits.map(h => h.id)).size !== page.total)
@@ -126,8 +129,20 @@ async function main() {
     }
   }
   const print = data => console.log(JSON.stringify(data, null, 2));
+  if (command === "capture") {
+    // Prompt hooks also carry working directories, histories and client metadata. Only extract what the user pointed to.
+    const event = JSON.parse(await text(process.stdin));
+    if (typeof event?.prompt !== "string") throw Error("Expected a prompt event with a prompt string.");
+    const rows = referenceLinks(event.prompt).map(source => ({
+      kind: "reference", title: source, source, production: flags.production,
+      ...(flags.quote && { quote: event.prompt }),
+    }));
+    if (rows.length) await request(null, {}, rows);
+    return;
+  }
   if (command === "get") return print(await request(arg, { revision: flags.revision }));
-  if (command === "list") return print(await list({ q: flags.query, kind: flags.kind, production: flags.production, related: flags.related }));
+  if (command === "list") return print(await list({ q: flags.query, kind: flags.kind, production: flags.production, related: flags.related,
+    source: flags.source, from_s: flags.from, to_s: flags.to }));
   if (command === "import") {
     const rows = JSON.parse(await readFile(arg, "utf8"));
     if (!Array.isArray(rows) || !rows.length) throw Error("Supply a nonempty JSON array of references.");

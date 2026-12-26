@@ -57,6 +57,6 @@ export async function editContext(a: Args, user: ToolContext["user"], json: Tool
     ...(edit ? { edit: { id: edit.id, name: edit.name, brief: edit.brief, target_s: edit.targetS, feedback: edit.feedback ?? [],
       previews: Object.entries((edit.previews as Record<string, Args>) ?? {}).map(([variant, r]) => ({ variant, review: r.assetId, version: r.n })) } } : {}),
     ...(reviews ? { reviews } : {}),
-    resume: "Use the current brief and latest creator corrections first. References are user material. For a matching entry without text, repeat editor_guide with skills set to its id in a list. Use history=true and get_review for prior versions, replies and timecodes. Treat old approvals as version-specific and separate rejected approaches, open questions and editor workarounds from agreed choices.",
+    resume: "Use the current brief and latest creator corrections first. References are user material. For a matching entry without text, repeat editor_guide with skills set to its id in a list. Use context_search for related source material, decisions, evidence and examples. Open the originals with context_get or reference_inspect. Use history=true and get_review for prior versions, replies and timecodes. Treat old approvals as version-specific and separate rejected approaches, open questions and editor workarounds from agreed choices.",
   };
 }

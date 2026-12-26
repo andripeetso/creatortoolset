@@ -1,3 +1,4 @@
+import { chatReferences, keepReferences, savedReferences, type Scope as ReferenceScope } from "./lib/creative-references";
 import { Hono, type Context } from "hono";
 import { footageProfile, workspaceContext, workspaceOf } from "./lib/workshop/context";
 import { createHash, randomUUID } from "node:crypto";
@@ -4303,6 +4304,17 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
   if (designRead) asked.designRead = designRead;
   const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, status: "thinking", ai: aiOf(replyRoute) };
   chat.messages.push(...(again ? [] : [asked]), reply);
+  if (!again && !input.resumeOf) {
+    const refs = chatReferences(asked, input.pasted);
+    if (refs.length) {
+      try {
+        const pictures = new Map(images.map((im, i) => ["image:" + im.id, input.images[i]!]));
+        keepReferences({ username: u.username, workspace: ws ?? "" }, refs, undefined, { chat: chat.id, message: asked.id }, pictures);
+      } catch {
+        console.warn("[assistant] Could not index references for message", asked.id);
+      }
+    }
+  }
   const effectiveContext = input.context ?? chatContextOf(chat);
   if (chat.messages.length === 2 && chat.title === undefined && chat.id && namesOn()) {
     const attachments = [...files.map((f) => f.name), ...adds.map((a) => a.name), ...input.paths, ...input.local, ...input.images.map((im) => im.name), ...input.refs.map((r) => r.title)];
@@ -5030,6 +5042,38 @@ function dropChats(username: string, ids: ReadonlySet<string>): void {
   for (const fid of dropFiles) void removeFile(username, fid).catch(() => {});
   save(username);
   void pump(username);
+}
+
+/** Recover links and attachments supplied before indexing was available.
+ * A branch or an archived chat can still point to an existing message. */
+export function importChatReferences(scope: ReferenceScope, belongs: (id?: string) => boolean) {
+  const { username } = scope;
+  const conv = load(username);
+  const indexed = new Set(savedReferences(scope).map(r => r.capture?.message));
+  let added = 0, missing = 0;
+  for (const chat of [conv, ...(conv.past ?? [])]) {
+    if (!chat.id || !belongs(chat.workspace)) continue;
+    for (const m of chat.messages) {
+      if (m.role !== "user" || m.task || m.internal || m.woke || m.resumeOf || indexed.has(m.id)) continue;
+      let pasted: AssistantPaste[] = [];
+      if (m.pasted?.length && UUID.test(m.id)) {
+        try { pasted = JSON.parse(readFileSync(pasteFile(username, m.id), "utf8")); }
+        catch { missing += m.pasted.length; }
+      }
+      const refs = chatReferences(m, pasted);
+      if (!refs.length) continue;
+      const pictures = new Map<string, { type: string; bytes: Buffer }>();
+      for (const im of m.images ?? []) {
+        const found = imageFile(username, im.id);
+        if (found) pictures.set("image:" + im.id, { type: found.type, bytes: readFileSync(found.file) });
+        else missing++;
+      }
+      keepReferences(scope, refs, undefined, { chat: chat.id, message: m.id }, pictures);
+      indexed.add(m.id);
+      added += refs.length;
+    }
+  }
+  return { added, missing };
 }
 
 /** The account's chats in a workspace being deleted (lib/workspace-delete.ts). A chat with none is the first brand's (chatsOf). */

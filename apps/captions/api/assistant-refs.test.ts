@@ -137,12 +137,20 @@ describe("tagged refs on POST /api/assistant/turn", () => {
     expect(r.status).toBe(202);
     const v = (await r.json()) as View;
     const asked = v.messages.at(-2)!;
+    const indexed = await app.request("/api/context?kind=reference", { headers: { cookie: p.cookie } });
+    expect(await indexed.json()).toMatchObject({ total: 3, hits: expect.arrayContaining([expect.objectContaining({ title: "A-roll Smart" })]) });
     expect(asked.refs).toEqual([
       { kind: "libraryFolder", id: "col_ada", subId: "lib_ada", title: "Tiny Acrobatics ada footage", detail: "Media Library" },
       { kind: "libraryFolder", id: "col_ada_smart", subId: "lib_ada", title: "A-roll Smart", detail: "Smart folder" },
       { kind: "skill", id: skill.id, title: "hook-check", detail: "Skill" },
     ]);
 
+    const recover = () => app.request("/api/context/from-chats", { method: "POST", headers: { cookie: p.cookie } });
+    expect(await (await recover()).json()).toMatchObject({ added: 0 });
+    const { referenceStore } = await import("./lib/creative-references");
+    await referenceStore("ada").drop();
+    expect(await (await recover()).json()).toMatchObject({ added: 3 });
+    expect(await (await recover()).json()).toMatchObject({ added: 0 });
     const job = await p.claim();
     expect(job.user).toContain("folder id col_ada");
     expect(job.user).toContain("folder id col_ada_smart");

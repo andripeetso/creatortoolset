@@ -1,3 +1,4 @@
+import { ReferenceSection } from "./ReferenceSection";
 import { useEffect, useRef, useState } from "react";
 import type { MemoryFact } from "@contracts/memory";
 import { MEMORY_RULE_MAX } from "@contracts/memory";
@@ -74,6 +75,7 @@ export function MemorySection() {
         </Card>
         {editing && <EditRule key={editing.fact.id} fact={editing.fact} rewriteFirst={editing.rewrite} onClose={() => setEditing(null)} onSaved={() => void refresh().catch(() => {})} />}
       </Section>
+      <ReferenceSection />
     </>
   );
 }

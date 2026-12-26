@@ -103,6 +103,7 @@ export async function deleteUserContent(username: string): Promise<void> {
       if (safe) signOutInstagram(username);
     },
     () => (safe ? dropOwnSettings(username) : Promise.resolve()),
+    async () => (await import("./lib/creative-references")).referenceStore(username).drop(),
     // remove memory file directly instead of importing lib/memory.ts (memory.test.ts pins its importers)
     () => (safe ? rm(path.join(env.dataDir, "memory", `${username}.json`), { force: true }) : Promise.resolve()),
     () => (safe ? rm(path.join(env.dataDir, "storage", `${username}.json`), { force: true }) : Promise.resolve()),

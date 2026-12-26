@@ -114,6 +114,7 @@ const STATIC_ROWS = [
   // Memory: the rules the assistant keeps from one chat to the next
   { section: "memory", id: "memory-workspaces", title: "Workspaces", keywords: ["memory", "remember", "workspace", "shared", "each", "separate", "apart", "client"] },
   { section: "memory", id: "memory-rules", title: "Rules", keywords: ["memory", "remember", "rule", "chat", "assistant", "forget", "workspace"] },
+  { section: "memory", id: "creative-references", title: "Creative references", keywords: ["sources", "links", "evidence", "skills", "decisions", "material", "memory"] },
   // Usage: the plan here, the numbers on the Usage page (/usage)
   { section: "providers", id: "your-plan", title: "Plan", description: "On Pro or Plus, big jobs start after a confirmation", keywords: ["plan", "pro", "plus", "max", "chatgpt", "claude", "subscription", "limit"] },
   { section: "providers", id: "usage-page", title: "Usage", keywords: ["cost", "tokens", "calls", "tool", "api price", "usage", "workspace", "period", "limits", "session", "weekly", "quota", "spend"] },

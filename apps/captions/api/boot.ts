@@ -71,6 +71,7 @@ import { pictureLinkApp } from "./picture-link";
 import { answersAtRisk, leave } from "./lib/mac-claude";
 import { captionJobsAtRisk } from "./captions-job";
 import { sweepAll, uploadLinkApp } from "./assistant-files";
+import { contextApp } from "./creative-context";
 import { memoryApp } from "./memory";
 import { automationsApp, startAutomations } from "./automations";
 import { providersApp } from "./providers";
@@ -637,6 +638,7 @@ app.route("/api/mcp", mcpApp((path, init) => Promise.resolve(app.request(path, i
 app.route("/api/assistant", assistantApp);
 // what the assistant keeps from one chat to the next (memory.ts): only a reply being written can add to it
 app.route("/api/memory", memoryApp);
+app.route("/api/context", contextApp);
 // automations (automations.ts): scheduled prompts for the account's own assistant; REST here, and the MCP tools in mcp.ts
 app.route("/api/automations", automationsApp);
 startAutomations();

@@ -355,6 +355,7 @@ describe("where a skill reaches", () => {
     expect(job.system).not.toContain("[Skill ");
     expect((await toolsOf(`Bearer ${job.mcp!.token}`)).filter(t => String(t.name).startsWith("skill_"))).toEqual([]);
     expect((await tool(`Bearer ${job.mcp!.token}`, "skill_create", { ...HOOKS, quote: "Three hooks." })).error).toBe(true);
+    expect((await tool(`Bearer ${job.mcp!.token}`, "context_search", { kind: "skill" })).error).toBe(true);
     const scheduled = await tool(`Bearer ${job.mcp!.token}`, "editor_guide", { brief: "Hook rules", skills: ["Hook rules"] });
     expect(scheduled.text).not.toContain(HOOKS.body);
     // not listed, and called by its name anyway it opens nothing

@@ -12,6 +12,9 @@ import { finalsTools } from "./finals";
 import { foldersTools } from "./folders";
 import { documentaryTools } from "./documentary";
 import { libraryTools } from "./library";
+import { creativeContextTools } from "./creative-context";
+import { productionTools } from "./production";
+import { sceneInspectTools } from "./scene-inspect";
 import { memoryTools } from "./memory";
 import { nleTools } from "./nle";
 import { notesTools } from "./notes";
@@ -22,7 +25,7 @@ import type { ToolDef, ToolModule } from "./types";
 import { workshopTools } from "./workshop";
 
 /** The tools kept in their own files, in the order the AI lists them (after api/mcp.ts's own). */
-export const MODULES: ToolModule[] = [workshopTools, analyzerTools, channelsTools, libraryTools, documentaryTools, foldersTools, editorTools, editorAgentTools, sandboxTools, animatorTools, designTools, motionTools, reviewTools, finalsTools, captionsTools, notesTools, memoryTools, skillsTools, chatsTools, nleTools];
+export const MODULES: ToolModule[] = [workshopTools, sceneInspectTools, productionTools, creativeContextTools, analyzerTools, channelsTools, libraryTools, documentaryTools, foldersTools, editorTools, editorAgentTools, sandboxTools, animatorTools, designTools, motionTools, reviewTools, finalsTools, captionsTools, notesTools, memoryTools, skillsTools, chatsTools, nleTools];
 
 /**
  * Clean MCP tool domains:
@@ -114,6 +117,20 @@ export const RETIRED_TOOL_ALIASES: ReadonlyMap<string, string> = new Map([
 export const TOOL_DOMAIN_MAP: Readonly<Record<string, ToolDomain>> = {
   // core (~30 essential non-overlapping tools)
   tools_enable: "core",
+  context_search: "assistant",
+  context_get: "assistant",
+  skill_search: "assistant",
+  reference_inspect: "assistant",
+  reference_search: "assistant",
+  reference_compare: "assistant",
+  truth_get: "assistant",
+  decision_search: "assistant",
+  production_history: "editor_admin",
+  feedback_trace: "editor_admin",
+  scene_inspect: "editor_admin",
+  reference_add: "assistant",
+  production_attach: "editor_admin",
+
   media_search: "core",
   media_get: "core",
   media_inspect: "core",
