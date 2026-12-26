@@ -175,7 +175,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   // a failed sign-in comes back to /login?error=…
   const [error, setError] = useState(() => new URLSearchParams(window.location.search).get("error") ?? "");
   // a team that signs in with Google / Apple: the providers this account must link first (auth.ts ruleFor)
-  const [mustLink, setMustLink] = useState<("apple" | "google")[]>([]);
+  const [mustLink, setMustLink] = useState<SignInProvider[]>([]);
   // the password was right and the sign-in code comes next (api/auth.ts codeStep): its one-time step token
   const [step, setStep] = useState<{ token: string; setup: boolean } | null>(null);
   const setAuth = useAuth((s) => s.setAuth);
@@ -189,7 +189,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     fetch("/api/auth/check")
       .then((r) => r.json())
-      .then(async (d: { required: boolean; authed: boolean; user: Me | null; kind?: ServerKind; viewedBy?: string | null; mustLink?: ("apple" | "google")[] | null }) => {
+      .then(async (d: { required: boolean; authed: boolean; user: Me | null; kind?: ServerKind; viewedBy?: string | null; mustLink?: SignInProvider[] | null }) => {
         // the Mac app signs its window in through its own account where the server takes that: no sign-in page then
         if (d.required && !d.authed && !publicShare && (await macSignsWindowIn())) {
           window.location.reload();
@@ -221,14 +221,21 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
       .catch(() => setState("ok")); // server unreachable — let the app surface it
   }, [setAuth, pathname, publicShare]);
 
+  const needProviders = state === "login" || (state !== "checking" && !!invite && team);
   useEffect(() => {
-    if (state !== "login") return;
+    if (!needProviders) return;
+    const request = new AbortController();
     // only a server that mounts the route answers ok; elsewhere the account gate's 401 must not read as providers
-    fetch("/api/account/providers?login=1")
+    fetch("/api/account/providers?login=1", { signal: request.signal })
       .then((r) => (r.ok ? (r.json() as Promise<SignInProviders>) : Promise.reject(new Error(String(r.status)))))
-      .then(setProviders)
-      .catch(() => setProviders({ apple: false, google: false, github: false }));
-  }, [state]);
+      .then((result) => {
+        if (!request.signal.aborted) setProviders(result);
+      })
+      .catch(() => {
+        if (!request.signal.aborted) setProviders({ apple: false, google: false, github: false });
+      });
+    return () => request.abort();
+  }, [needProviders]);
 
   // a plug-in's product site on its own host (the hosted front page): shown signed in or not
   const site = siteFrameFor(window.location.hostname, pathname, window.location.search, webPlugins);
@@ -244,17 +251,17 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
 
   if (site) return <>{site.element}</>;
   if (state === "checking") return <div className="h-screen bg-background" />;
-  if (invite && team) return <JoinPage token={invite} />;
+  if (invite && team) return <JoinPage key={invite} token={invite} providers={providers} />;
   if (state === "ok") return <>{children}</>;
   if (state === "link") {
     return (
       <div className="flex h-screen flex-col items-center justify-center gap-3 bg-zinc-950 px-4 text-center text-zinc-200">
         <p className="max-w-sm text-sm">
-          Your team signs in with {mustLink.map((p) => (p === "apple" ? "Apple" : "Google")).join(" or ")}.
+          Your team signs in with {mustLink.map((p) => PROVIDER_NAME[p]).join(" or ")}.
         </p>
         {mustLink.map((p) => (
           <a key={p} href={`/api/account/login/${p}?for=link`} className="w-72 rounded-lg bg-violet-600 py-2 text-sm font-medium text-white hover:bg-violet-500">
-            Link {p === "apple" ? "Apple" : "Google"}
+            Link {PROVIDER_NAME[p]}
           </a>
         ))}
       </div>

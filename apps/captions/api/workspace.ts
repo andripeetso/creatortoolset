@@ -257,16 +257,18 @@ function offFrom(asked: unknown[], had: (Tool | PluginGateId)[], admin: boolean)
   return [...new Set([...want, ...had])].filter(keep);
 }
 
+const INVITE_CLOSED = "This invite is no longer open. If the person joined, change their access under Members.";
+
 workspaceApp.patch("/invites/:id", async (c) => {
   const m = managed(c);
   if (m.error) return m.error;
   const b = await body(c);
   const invite = invitesOf(m.w).find((i) => i.id === c.req.param("id"));
-  if (!invite) return c.json({ error: "Invite not found" }, 404);
+  if (!invite) return c.json({ error: INVITE_CLOSED }, 404);
   if (b.scripts !== undefined && typeof b.scripts !== "boolean") return c.json({ error: "Scripts is on or off" }, 400);
   const allowedBrands = allowedBrandsFor(m.me, m.role);
   try {
-    updateInvite(
+    const saved = updateInvite(
       m.w,
       invite.id,
       {
@@ -279,6 +281,7 @@ workspaceApp.patch("/invites/:id", async (c) => {
       },
       m.role,
     );
+    if (!saved) return c.json({ error: INVITE_CLOSED }, 409);
   } catch (e) {
     return bad(c, e);
   }
@@ -288,7 +291,7 @@ workspaceApp.patch("/invites/:id", async (c) => {
 workspaceApp.delete("/invites/:id", (c) => {
   const m = managed(c);
   if (m.error) return m.error;
-  return revokeInvite(m.w, c.req.param("id")) ? c.json({ ok: true }) : c.json({ error: "Invite not found" }, 404);
+  return revokeInvite(m.w, c.req.param("id")) ? c.json({ ok: true }) : c.json({ error: INVITE_CLOSED }, 404);
 });
 
 workspaceApp.patch("/members/:username", async (c) => {

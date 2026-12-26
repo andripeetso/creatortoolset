@@ -7,7 +7,7 @@ import path from "node:path";
 import { joinToken } from "../contracts/workspaces";
 import { env, hasTeam } from "./lib/env";
 import { escHtml, plainPage } from "./lib/plain-page";
-import { acceptInvite, inviteByToken } from "./lib/workspaces";
+import { acceptInvite, inviteByToken, inviteSignInProblem } from "./lib/workspaces";
 import { SIGNIN_NAME, bumpUsage, createUser, findByIdentity, findByLogin, findUser, isSignInProvider, linkIdentity, refreshPicture, setDisplayName, type SignInProvider, type UserRecord } from "./users";
 
 /**
@@ -513,14 +513,19 @@ function finish(c: Context, mode: Mode, who: Who, withCookie: boolean) {
     return c.redirect(`/settings/account?linked=${kind}`);
   }
   const known = findByIdentity(kind, who.sub);
-  const token = known ? null : inviteOf(mode);
+  const token = inviteOf(mode);
   const invite = token ? inviteByToken(token) : null;
-  if (invite?.closed) return fail(invite.closed);
+  if (token && !invite) return fail("This invite link is not valid. Ask for a new one.");
+  if (invite?.closed && !known) return fail(invite.closed);
+  if (invite && !invite.closed) {
+    const problem = inviteSignInProblem(invite.workspace, [who]);
+    if (problem) return fail(problem);
+  }
   // closed unless the server's owner opened it or invited them: nobody gets an account here just by signing in
   if (!known && !invite && process.env.SIGN_UPS !== "open") return fail(`There is no account here for that sign-in. Sign in another way, then add ${SIGNIN_NAME[kind]} in Settings → Account`);
   if (known) refreshPicture(known, who);
   const user = known ?? newAccountFor(who, invite?.workspace.plan === "team" ? "team" : "user");
-  if (token && invite) {
+  if (!known && token && invite) {
     if (who.name) setDisplayName(user, who.name); // what the team sees
     acceptInvite(token, user.username);
   }

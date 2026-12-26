@@ -44,6 +44,19 @@ describe("passwords on a hosted server", () => {
     const res = await login("solo", "solopass12");
     expect(res.status).toBe(403);
     expect(res.headers.get("set-cookie")).toBeNull();
+
+    const { createInvite, inviteByToken, workspaceOf } = await import("./lib/workspaces");
+    const team = workspaceOf("admin")!;
+    const { token } = createInvite(team, team.members[0]!, {});
+    const join = await app.request(`/api/auth/invite/${token}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username: "guest", password: "guest-password" }),
+    });
+    expect(join.status).toBe(403);
+    expect(findUser("guest")).toBeNull();
+    expect(inviteByToken(token)?.used).toBe(false);
+    expect(await loginScreen()).toMatchObject({ password: false });
   });
 
   it("come back for everyone when one account has no linked sign-in", async () => {

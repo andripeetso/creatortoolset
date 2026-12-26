@@ -131,6 +131,10 @@ export interface InviteInfo {
   signedInAs: string | null;
   /** already a member: nothing to accept */
   member: boolean;
+  /** A member may have different access from the person this link was made for. */
+  missingWorkspaces?: string;
+  /** A signed-in account needs to link an allowed sign-in before joining. */
+  needsLink?: boolean;
 }
 
 /** An invite link lives this long. */

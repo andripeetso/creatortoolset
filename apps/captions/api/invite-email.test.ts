@@ -24,6 +24,11 @@ const call = (method: string, url: string, cookie?: string, body?: unknown) =>
 const login = async () =>
   ((await call("POST", "/api/auth/login", undefined, { username: env.adminUsername, password: env.appSecret })).headers.get("set-cookie") ?? "").split(";")[0];
 const invites = async (cookie: string) => ((await (await call("GET", "/api/workspace", cookie)).json()) as { invites: { email?: string }[]; mail?: boolean });
+const makeInvite = async (cookie: string, body: unknown = {}) => {
+  const res = await call("POST", "/api/workspace/invites", cookie, body);
+  expect(res.status).toBe(200);
+  return (await res.json()) as { invite: { id: string }; token: string };
+};
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -70,7 +75,7 @@ it("the join page names the inviter by their name, and the new account keeps the
 it("access set on a pending invite is what the person gets once they join", async () => {
   const cookie = await login();
   const { findUser } = await import("./users");
-  const { invite, token } = (await (await call("POST", "/api/workspace/invites", cookie, {})).json()) as { invite: { id: string }; token: string };
+  const { invite, token } = await makeInvite(cookie);
   const set = await call("PATCH", `/api/workspace/invites/${invite.id}`, cookie, { off: ["design", 42], scripts: true });
   expect(set.status).toBe(200);
   const shown = ((await set.json()) as { invites: { id: string; off: string[]; scripts: boolean }[] }).invites.find((i) => i.id === invite.id);
@@ -85,13 +90,17 @@ it("access set on a pending invite is what the person gets once they join", asyn
   expect(view.members.find((m) => m.username === "bo")).toMatchObject({ off: ["design"], scripts: true });
 });
 
-it("the email and the join page name the workspaces the invite gives and the server, else the server alone", async () => {
-  const cookie = await login();
+async function makeBrand(owner = env.adminUsername, id = "bbbbbbbb-0000-4000-8000-0000000000aa") {
   const { mkdirSync, writeFileSync } = await import("node:fs");
   const dir = path.join(process.env.DATA_DIR!, "workshop", "projects");
   mkdirSync(dir, { recursive: true });
-  const id = "bbbbbbbb-0000-4000-8000-0000000000aa";
-  writeFileSync(path.join(dir, `${id}.json`), JSON.stringify({ id, owner: env.adminUsername, name: "Tiny Acrobatics", createdAt: 1, updatedAt: 1 }));
+  writeFileSync(path.join(dir, `${id}.json`), JSON.stringify({ id, owner, name: "Tiny Acrobatics", createdAt: 1, updatedAt: 1 }));
+  return id;
+}
+
+it("the email and the join page name the workspaces the invite gives and the server, else the server alone", async () => {
+  const cookie = await login();
+  const id = await makeBrand();
   process.env.RESEND_API_KEY = "re_test";
   process.env.MAIL_FROM = "Creator Toolset <invites@example.com>";
   const sent: { subject: string; text: string }[] = [];
@@ -106,7 +115,7 @@ it("the email and the join page name the workspaces the invite gives and the ser
 
 it("a used link says so: a member who opens it again is in, anyone else can't join with it, and it leaves the pending list", async () => {
   const cookie = await login();
-  const { invite, token } = (await (await call("POST", "/api/workspace/invites", cookie, {})).json()) as { invite: { id: string }; token: string };
+  const { invite, token } = await makeInvite(cookie);
   const url = `/api/auth/invite/${token}`;
   const pending = async () => ((await (await call("GET", "/api/workspace", cookie)).json()) as { invites: { id: string }[] }).invites.some((i) => i.id === invite.id);
   // the owner trying their own link does not use it up
@@ -121,4 +130,71 @@ it("a used link says so: a member who opens it again is in, anyone else can't jo
   expect((await call("POST", url, undefined, { name: "Flo", username: "flo", password: "flo-secret-12" })).status).toBe(410);
   expect((await import("./users")).findUser("flo")).toBeNull();
   expect(await pending()).toBe(false);
+});
+
+it("checks the second team's rule and reports actual workspace access when a member returns", async () => {
+  const { createUser, linkIdentity } = await import("./users");
+  const { addMember, createInvite, createWorkspace, inviteByToken, setSignInWith, updateMember, workspaceOf, workspaceRoleOf } = await import("./lib/workspaces");
+  const { sessionCookieFor } = await import("./auth");
+  const owner = createUser("second-owner", "owner-password");
+  linkIdentity(owner, { provider: "google", sub: "second-google", email: "" });
+  const team = createWorkspace(owner.username, "Second team");
+  const brand = await makeBrand(owner.username, "bbbbbbbb-0000-4000-8000-0000000000bb");
+  const guest = createUser("two-teams", "guest-password");
+  addMember(workspaceOf(env.adminUsername)!, guest.username);
+  const cookie = sessionCookieFor(guest.username, false)!;
+  setSignInWith(team, owner.username, ["google"]);
+  const { token } = createInvite(team, team.members[0]!, { workspaces: [brand] });
+  const url = `/api/auth/invite/${token}`;
+  const info = async () => (await call("GET", url, cookie)).json();
+  expect(await info()).toMatchObject({ needsLink: true, member: false });
+  expect((await call("POST", url, undefined, { username: "wrong-method", password: "guest-password" })).status).toBe(403);
+  expect((await call("POST", url, cookie, {})).status).toBe(403);
+  expect(inviteByToken(token)?.used).toBe(false);
+  linkIdentity(guest, { provider: "google", sub: "guest-google", email: "" });
+  expect((await call("POST", url, cookie, {})).status).toBe(200);
+  expect(workspaceRoleOf(guest.username, brand)).toBe("editor");
+  expect(await info()).not.toHaveProperty("missingWorkspaces");
+  updateMember(team, guest.username, "owner", { workspaces: [] });
+  expect(await info()).toMatchObject({ member: true, missingWorkspaces: "Tiny Acrobatics" });
+  const fresh = createInvite(team, team.members[0]!, { workspaces: [brand] });
+  const other = `/api/auth/invite/${fresh.token}`;
+  expect(await (await call("GET", other, cookie)).json()).toMatchObject({ member: true, missingWorkspaces: "Tiny Acrobatics" });
+  await call("POST", other, cookie, {});
+  expect(inviteByToken(fresh.token)?.used).toBe(false);
+  expect(workspaceRoleOf(guest.username, brand)).toBeNull();
+});
+
+it("refuses an edit if the invite is accepted while the server checks workspace ownership", async () => {
+  const cookie = await login();
+  const brand = await makeBrand();
+  const { invite, token } = await makeInvite(cookie, { workspaces: [brand] });
+  const projects = await import("./lib/workshop/workspace");
+  const read = projects.ownedProjects;
+  const duringEdit = vi.spyOn(projects, "ownedProjects").mockImplementationOnce(async (owner) => {
+    const joined = await call("POST", `/api/auth/invite/${token}`, undefined, { username: "early", password: "early-password" });
+    expect(joined.status).toBe(200);
+    return read(owner);
+  });
+  try {
+    const change = await call("PATCH", `/api/workspace/invites/${invite.id}`, cookie, { workspaces: [] });
+    expect(change.status).toBe(409);
+    expect(await change.json()).toMatchObject({ error: expect.stringContaining("Members") });
+  } finally {
+    duringEdit.mockRestore();
+  }
+  const { inviteByToken, workspaceRoleOf } = await import("./lib/workspaces");
+  expect(workspaceRoleOf("early", brand)).toBe("editor");
+  expect(inviteByToken(token)?.invite.workspaces).toEqual([brand]);
+  expect((await call("DELETE", `/api/workspace/invites/${invite.id}`, cookie)).status).toBe(404);
+  expect(inviteByToken(token)?.used).toBe(true);
+});
+
+it("removing a workspace from an open invite also removes its role", async () => {
+  const cookie = await login();
+  const brand = await makeBrand();
+  const { invite, token } = await makeInvite(cookie, { workspaceRoles: { [brand]: "reviewer" } });
+  expect((await call("PATCH", `/api/workspace/invites/${invite.id}`, cookie, { workspaces: [] })).status).toBe(200);
+  expect((await call("POST", `/api/auth/invite/${token}`, undefined, { username: "later", password: "later-password" })).status).toBe(200);
+  expect((await import("./lib/workspaces")).workspaceRoleOf("later", brand)).toBeNull();
 });

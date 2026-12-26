@@ -61,6 +61,12 @@ const open = async (path: string) => {
   return host.textContent ?? "";
 };
 
+it("loads sign-in options once for the invite page", async () => {
+  const text = await open(`/join/${"a".repeat(40)}`);
+  expect(text).toContain("Continue with Google");
+  expect(vi.mocked(fetch).mock.calls.filter(([url]) => url === "/api/account/providers?login=1")).toHaveLength(1);
+});
+
 it("gives a Mac browser the sign-in form and an Open in Creator Toolset link that remembers the choice", async () => {
   const text = await open("/review/11111111-2222-3333-4444-555555555555?v=2");
   expect(text).toContain("Continue with Google");

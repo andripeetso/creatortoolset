@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { AtSign, Lock, UserRound } from "lucide-react";
 import { ToolsetLogo } from "@/components/HomeLink";
 import { ProviderButtons, onMacBrowser, type SignInProvider, type SignInProviders } from "@/components/AuthGate";
-import { SIGN_IN_BUTTON } from "@/components/ProviderMark";
+import { PROVIDER_NAME, SIGN_IN_BUTTON } from "@/components/ProviderMark";
 import type { InviteInfo } from "@contracts/workspaces";
 import { inviteInfo, joinWithInvite } from "@/lib/workspaces";
 import { DOWNLOAD_URL } from "@/lib/setup";
@@ -17,11 +17,8 @@ import { DOWNLOAD_URL } from "@/lib/setup";
 // the Mac app marks every page it opens (apps/mac TitleBar.swift)
 const inMacApp = typeof document !== "undefined" && document.documentElement.dataset.macLocalFiles !== undefined;
 
-const NONE: SignInProviders = { apple: false, google: false, github: false };
-
-export function JoinPage({ token }: { token: string }) {
+export function JoinPage({ token, providers }: { token: string; providers: SignInProviders | null }) {
   const [info, setInfo] = useState<InviteInfo | null>(null);
-  const [providers, setProviders] = useState<SignInProviders | null>(null);
   const [usePassword, setUsePassword] = useState(false);
   // a failed Google, Apple or GitHub sign-in comes back here with ?error=…
   const [error, setError] = useState(() => new URLSearchParams(window.location.search).get("error") ?? "");
@@ -31,11 +28,12 @@ export function JoinPage({ token }: { token: string }) {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    inviteInfo(token).then(setInfo).catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)));
-    fetch("/api/account/providers?login=1")
-      .then((r) => (r.ok ? (r.json() as Promise<SignInProviders>) : NONE))
-      .catch(() => NONE)
-      .then(setProviders);
+    let current = true;
+    inviteInfo(token).then(
+      (value) => { if (current) setInfo(value); },
+      (e: unknown) => { if (current) setError(e instanceof Error ? e.message : String(e)); },
+    );
+    return () => { current = false; };
   }, [token]);
 
   const join = async (e?: React.FormEvent) => {
@@ -63,12 +61,20 @@ export function JoinPage({ token }: { token: string }) {
   const rule = info?.signInWith;
   const shown = providers && (Object.fromEntries((["apple", "google", "github"] as SignInProvider[]).map((p) => [p, providers[p] && (!rule || rule.includes(p))])) as SignInProviders);
   const anyProvider = !!shown && (shown.apple || shown.google || shown.github);
-  const passwords = !rule || !anyProvider;
+  const passwords = !rule && providers?.password === true;
+  const required = rule?.filter((p) => !anyProvider || shown?.[p]).map((p) => PROVIDER_NAME[p]).join(" or ");
 
   const target = info ? (info.target ?? info.workspace) : "";
   const closed = !!info && !info.member && (info.used || info.expired);
   const open = !!info && !info.member && !closed;
-  const title = !info ? "Creator Toolset" : info.member ? `You're in ${target}` : info.used ? "This invite was already used" : info.expired ? "This invite has expired" : `Join ${target}`;
+  const signIn = info && !info.member && !info.signedInAs && (open || info.used);
+  const linkSignIn = open && info.needsLink;
+  const title = !info ? "Creator Toolset"
+    : info.missingWorkspaces ? "You're on the team"
+    : info.member ? `You're in ${target}`
+    : info.used ? "This invite was already used"
+    : info.expired ? "This invite has expired"
+    : `Join ${target}`;
   const appLink = `creatortoolset://join?link=${encodeURIComponent(window.location.origin + window.location.pathname)}`;
   const offerApp = !inMacApp && onMacBrowser();
 
@@ -93,6 +99,9 @@ export function JoinPage({ token }: { token: string }) {
 
           {info?.member && (
             <>
+              {info.missingWorkspaces && (
+                <p className="text-sm">Ask {info.invitedBy} to give you access to {info.missingWorkspaces} in Settings → Team.</p>
+              )}
               {offerApp ? (
                 <>
                   <p className="text-sm text-muted-foreground">You work in the Mac app. A browser is for viewing.</p>
@@ -120,7 +129,17 @@ export function JoinPage({ token }: { token: string }) {
             </p>
           )}
 
-          {open && info.signedInAs && (
+          {(signIn || linkSignIn) && providers && !anyProvider && !passwords && (
+            <p role="alert" className="text-sm">
+              {required ? `This team requires ${required}, which is unavailable on this server.` : "Sign-in options are unavailable."} Try again or contact {info.invitedBy}.
+            </p>
+          )}
+          {linkSignIn && anyProvider && (
+            <p className="text-sm">
+              Add {required} to your account in <a href="/settings/account" className="underline">Settings → Account</a>, then reopen this invite.
+            </p>
+          )}
+          {open && info.signedInAs && !info.needsLink && (
             <>
               <button type="button" className={button} disabled={busy} onClick={() => void join()}>
                 {busy ? "Joining…" : `Join as ${info.signedInAs}`}
@@ -129,7 +148,7 @@ export function JoinPage({ token }: { token: string }) {
             </>
           )}
 
-          {info && !info.member && !info.signedInAs && providers && (open || info.used) && (
+          {signIn && providers && (
             <div className="flex flex-col gap-2">
               {anyProvider && <ProviderButtons providers={shown} />}
               {open && anyProvider && passwords && !usePassword && (

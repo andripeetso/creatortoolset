@@ -11,11 +11,11 @@ const { JoinPage } = await import("./JoinPage");
 const token = "a".repeat(40);
 let root: Root;
 let host: HTMLElement;
-const show = async (over: Partial<InviteInfo>) => {
+const show = async (over: Partial<InviteInfo>, providers = { apple: true, google: true, github: false, password: true }) => {
   const info: InviteInfo = { workspace: "Team", target: "Tiny Acrobatics", server: "tools.example.com", invitedBy: "Ann", expired: false, used: false, signedInAs: null, member: false, ...over };
-  vi.stubGlobal("fetch", async (url: string) => Response.json(url.includes("/providers") ? { apple: true, google: true, github: false, password: true } : info));
+  vi.stubGlobal("fetch", async () => Response.json(info));
   window.history.replaceState(null, "", `/join/${token}`);
-  await act(async () => root.render(<JoinPage token={token} />));
+  await act(async () => root.render(<JoinPage token={token} providers={providers} />));
   await act(async () => new Promise((r) => setTimeout(r, 0)));
 };
 const link = (text: string) => [...host.querySelectorAll("a")].find((a) => a.textContent === text);
@@ -44,6 +44,33 @@ it("shows only the sign-ins the team takes", async () => {
   expect(link("Continue with Google")).toBeTruthy();
   expect(link("Continue with Apple")).toBeUndefined();
   expect(button("Use a password instead")).toBeUndefined();
+});
+
+it("does not offer a password when the server has disabled passwords", async () => {
+  await show({}, { apple: false, google: true, github: false, password: false });
+  expect(link("Continue with Google")).toBeTruthy();
+  expect(button("Use a password instead")).toBeUndefined();
+  expect(host.querySelector("form")).toBeNull();
+});
+
+it("explains an unavailable required provider instead of creating a password account", async () => {
+  await show({ signInWith: ["github"] });
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain("GitHub");
+  expect(host.querySelector("form")).toBeNull();
+  expect(link("Continue with Google")).toBeUndefined();
+});
+
+it("sends a signed-in invitee missing a required sign-in to their account", async () => {
+  await show({ signInWith: ["google"], signedInAs: "bo", needsLink: true });
+  expect(link("Settings → Account")?.getAttribute("href")).toBe("/settings/account");
+  expect(button("Join as bo")).toBeUndefined();
+});
+
+it("distinguishes team membership from access to the invited workspace", async () => {
+  await show({ member: true, signedInAs: "bo", missingWorkspaces: "Tiny Acrobatics" });
+  expect(host.querySelector("h1")?.textContent).toBe("You're on the team");
+  expect(host.textContent).toContain("Ask Ann to give you access to Tiny Acrobatics");
+  expect(button("Join as bo")).toBeUndefined();
 });
 
 it("tells a member who opens the used link again that they are in", async () => {

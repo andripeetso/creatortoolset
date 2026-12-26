@@ -10,6 +10,7 @@ import {
   findUser,
   isWorkspaceRbacRole,
   listUsers,
+  type SignInProvider,
   type WorkspacePermissions,
   type WorkspaceRbacRole,
 } from "../users";
@@ -408,6 +409,13 @@ export function setSignInWith(w: Workspace, owner: string, list: unknown[]): voi
   persist();
 }
 
+/** Check the team being joined, which need not be the account's first team. */
+export function inviteSignInProblem(w: Workspace, identities: { provider: SignInProvider }[] = []): string | null {
+  const allowed = w.signInWith;
+  if (!allowed?.length || identities.some(({ provider }) => allowed.includes(provider))) return null;
+  return `This team requires ${allowed.map((p) => SIGNIN_NAME[p]).join(" or ")}. The invite is still open.`;
+}
+
 const isAi = (x: unknown): x is AiRoute => x === "own" || x === "budget";
 const budget = (x: unknown): number => {
   const n = typeof x === "number" && Number.isFinite(x) ? x : 0;
@@ -456,6 +464,16 @@ function cleanWorkspaceRoles(raw: unknown, by?: AnyWorkspaceRole): Record<string
     };
   }
   return out;
+}
+
+/** Removing a workspace also removes the role that would otherwise still grant it. */
+function setWorkspaces(person: WorkspaceMember | StoredInvite, ids: string[]) {
+  person.workspaces = ids;
+  if (!person.workspaceRoles) return;
+  const keep = new Set(ids);
+  const next = Object.fromEntries(Object.entries(person.workspaceRoles).filter(([id]) => keep.has(id)));
+  if (Object.keys(next).length) person.workspaceRoles = next;
+  else delete person.workspaceRoles;
 }
 
 /** Change a member's AI route, budget, role or per-workspace permissions. `by`: owner or admin. */
@@ -507,16 +525,7 @@ export function updateMember(
       m.workspaces = [...new Set([...(m.workspaces ?? []), ...Object.keys(m.workspaceRoles)])];
     }
   }
-  if (patch.workspaces !== undefined) {
-    m.workspaces = patch.workspaces;
-    // Drop per-workspace role grants for workspaces that were revoked
-    if (m.workspaceRoles) {
-      const keep = new Set(patch.workspaces);
-      const next = Object.fromEntries(Object.entries(m.workspaceRoles).filter(([id]) => keep.has(id)));
-      if (Object.keys(next).length) m.workspaceRoles = next;
-      else delete m.workspaceRoles;
-    }
-  }
+  if (patch.workspaces !== undefined) setWorkspaces(m, patch.workspaces);
   if (patch.off !== undefined) {
     m.off = cleanOff(patch.off);
   }
@@ -744,11 +753,18 @@ export function invitesOf(w: Workspace): Invite[] {
 export function revokeInvite(w: Workspace, id: string): boolean {
   const s = store();
   const before = s.invites.length;
-  s.invites = s.invites.filter((i) => !(i.id === id && i.workspaceId === w.id));
+  s.invites = s.invites.filter((i) => !(i.id === id && i.workspaceId === w.id && !i.usedAt));
   if (s.invites.length === before) return false;
   persist();
   return true;
 }
+
+const closedReason = (i: StoredInvite) =>
+  i.usedAt
+    ? "This invite link was already used. Ask for a new one."
+    : i.expiresAt <= Date.now()
+      ? "This invite link has expired. Ask for a new one."
+      : null;
 
 /** The invite behind a link, and why it lets nobody in any more (`closed`); null when there is none (or its workspace is gone). */
 export function inviteByToken(token: string): { invite: Invite; workspace: Workspace; used: boolean; closed: string | null } | null {
@@ -756,12 +772,7 @@ export function inviteByToken(token: string): { invite: Invite; workspace: Works
   const i = store().invites.find((x) => x.tokenHash === hash);
   const w = i && workspaceById(i.workspaceId);
   if (!i || !w) return null;
-  const closed = i.usedAt
-    ? "This invite link was already used. Ask for a new one."
-    : i.expiresAt <= Date.now()
-      ? "This invite link has expired. Ask for a new one."
-      : null;
-  return { invite: publicInvite(i), workspace: w, used: !!i.usedAt, closed };
+  return { invite: publicInvite(i), workspace: w, used: !!i.usedAt, closed: closedReason(i) };
 }
 
 export const workspaceById = (id: string): Workspace | null => store().workspaces.find((w) => w.id === id) ?? null;
@@ -779,13 +790,13 @@ export function updateInvite(
     workspaceRoles?: Record<string, WorkspaceAccessGrant>;
   },
   by?: AnyWorkspaceRole,
-): void {
+): boolean {
   const i = store().invites.find((x) => x.id === id && x.workspaceId === w.id);
-  if (!i) throw new Error("Invite not found");
+  // The route awaited the owner's workspace files. Someone may have joined in the meantime.
+  if (!i || closedReason(i)) return false;
   if (patch.off) i.off = patch.off;
   if (patch.read) i.read = patch.read;
   if (patch.scripts !== undefined) i.scripts = patch.scripts;
-  if (patch.workspaces) i.workspaces = patch.workspaces;
   if (patch.rbacRole !== undefined) {
     if (!isWorkspaceRbacRole(patch.rbacRole) || patch.rbacRole === "owner") throw new Error("Invalid role");
     if (patch.rbacRole === "admin" && by !== undefined && by !== "owner") {
@@ -795,11 +806,13 @@ export function updateInvite(
   }
   if (patch.workspaceRoles !== undefined) {
     i.workspaceRoles = cleanWorkspaceRoles(patch.workspaceRoles, by);
-    if (Object.keys(i.workspaceRoles).length) {
+    if (patch.workspaces === undefined && Object.keys(i.workspaceRoles).length) {
       i.workspaces = [...new Set([...(i.workspaces ?? []), ...Object.keys(i.workspaceRoles)])];
     }
   }
+  if (patch.workspaces !== undefined) setWorkspaces(i, patch.workspaces);
   persist();
+  return true;
 }
 
 /**
@@ -813,8 +826,10 @@ export function acceptInvite(token: string, username: string): Workspace {
   const workspace = stored && workspaceById(stored.workspaceId);
   if (!stored || !workspace) throw new Error("This invite link is not valid. Ask for a new one.");
   if (memberIn(workspace, username)) return workspace;
-  const closed = inviteByToken(token)?.closed;
+  const closed = closedReason(stored);
   if (closed) throw new Error(closed);
+  const problem = inviteSignInProblem(workspace, findUser(username)?.identities);
+  if (problem) throw new Error(problem);
   const member: WorkspaceMember = {
     username,
     role: "member",

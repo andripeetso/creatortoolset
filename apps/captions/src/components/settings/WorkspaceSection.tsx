@@ -72,7 +72,7 @@ export function WorkspaceSection() {
   const [aiFor, setAiFor] = useState<MemberView | null>(null);
   // a tool switch sends the whole list: the others wait until it is saved, or a second one would undo the first
   const [savingTools, setSavingTools] = useState(false);
-  const [spacesFor, setSpacesFor] = useState<{ who: string; given: string[]; save: (ids: string[]) => Promise<unknown> } | null>(null);
+  const [spacesFor, setSpacesFor] = useState<{ who: string; given: string[]; save: (ids: string[]) => Promise<unknown>; inviteId?: string } | null>(null);
   // the sign-ins this server has switched on (the Account page's list): the team can only be set to these
   const apps = useSignInApps();
   const on: SignInProvider[] | null = apps ? PROVIDERS.filter((p) => apps[p]) : null;
@@ -125,11 +125,13 @@ export function WorkspaceSection() {
   }
   // every change reloads the view; a failure throws, so the control that asked shows its toast
   const act = (p: Promise<unknown>) => markSave(p).then(load);
+  // A failed edit can mean the invite is now a member. Refresh the list in either case.
+  const editInvite = (p: Promise<unknown>) => markSave(p).finally(load);
   const attempt = (p: Promise<unknown>) => act(p).catch((e) => saveFailed(msg(e)));
   const brands: Brand[] = view.brands ?? [];
   /** A row menu's "Workspaces…": only when the owner has workspaces to give. */
-  const spacesItem = (who: string, given: string[] | undefined, save: (ids: string[]) => Promise<unknown>) =>
-    brands.length ? [{ label: "Workspaces…", onSelect: () => setSpacesFor({ who, given: given ?? [], save }) }] : [];
+  const spacesItem = (who: string, given: string[] | undefined, save: (ids: string[]) => Promise<unknown>, inviteId?: string) =>
+    brands.length ? [{ label: "Workspaces…", onSelect: () => setSpacesFor({ who, given: given ?? [], save, inviteId }) }] : [];
 
   return (
     <>
@@ -270,8 +272,8 @@ export function WorkspaceSection() {
                   <RowMenu
                     label={`More for ${i.email ?? "this invite"}`}
                     items={[
-                      ...spacesItem(i.email ?? "this invite", i.workspaces, (workspaces) => act(updateInvite(i.id, { workspaces }))),
-                      { label: "Delete", destructive: true, confirm: { title: "Delete this invite?", body: "Nobody can join with it after this." }, onSelect: () => act(revokeInvite(i.id)) },
+                      ...spacesItem(i.email ?? "this invite", i.workspaces, (workspaces) => editInvite(updateInvite(i.id, { workspaces })), i.id),
+                      { label: "Delete", destructive: true, confirm: { title: "Delete this invite?", body: "Nobody can join with it after this." }, onSelect: () => editInvite(revokeInvite(i.id)) },
                     ]}
                   />
                 }
@@ -299,7 +301,7 @@ export function WorkspaceSection() {
                 off: i.off ?? [],
                 read: i.read ?? [],
                 scripts: !!i.scripts,
-                save: (p: AccessPatch) => act(updateInvite(i.id, p as InvitePatch)),
+                save: (p: AccessPatch) => editInvite(updateInvite(i.id, p as InvitePatch)),
               })),
             ]}
           />
@@ -342,7 +344,9 @@ export function WorkspaceSection() {
       {accounts.dialogs}
       <InviteDialog open={inviting} mail={Boolean(view.mail)} brands={brands} onOpenChange={setInviting} onCreated={() => void load()} />
       {aiFor && <AiDialog member={aiFor} onClose={() => setAiFor(null)} onSave={(m, patch) => act(updateMember(m.username, patch))} />}
-      {spacesFor && <WorkspacesDialog who={spacesFor.who} brands={brands} given={spacesFor.given} onClose={() => setSpacesFor(null)} onSave={spacesFor.save} />}
+      {spacesFor && (!spacesFor.inviteId || view.invites.some((i) => i.id === spacesFor.inviteId)) && (
+        <WorkspacesDialog who={spacesFor.who} brands={brands} given={spacesFor.given} onClose={() => setSpacesFor(null)} onSave={spacesFor.save} />
+      )}
     </>
   );
 }

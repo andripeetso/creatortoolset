@@ -41,7 +41,7 @@ import {
   listUsers,
 } from "./users";
 import { INVITE_TOKEN_RE, type InviteInfo } from "../contracts/workspaces";
-import { acceptInvite, inviteByToken, isTeamMember, memberIn, workspaceOf } from "./lib/workspaces";
+import { acceptInvite, hasWorkspaceRole, inviteByToken, inviteSignInProblem, isTeamMember, memberIn, workspaceOf } from "./lib/workspaces";
 import { tunnelHostname } from "./connect/state";
 import { originOf } from "./sign-in";
 import { inviteTarget } from "./lib/workshop/workspace";
@@ -833,16 +833,22 @@ inviteApp.get("/invite/:token", async (c) => {
   if (!found) return c.json({ error: "This invite link is not valid. Ask for a new one." }, 404);
   const me = signedInAccount(c.req.header("cookie"));
   const server = new URL(originOf(c)).host;
+  const owner = found.workspace.members.find((m) => m.role === "owner")?.username ?? found.invite.createdBy;
+  const target = await inviteTarget(owner, found.invite.workspaces, server);
+  const member = !!me && !!memberIn(found.workspace, me.username);
+  const missing = me && member ? found.invite.workspaces?.filter((id) => !hasWorkspaceRole(me.username, id, "viewer")) : undefined;
   const info: InviteInfo = {
     workspace: found.workspace.name,
-    target: await inviteTarget(found.invite.createdBy, found.invite.workspaces, server),
+    target,
     server,
     invitedBy: findUser(found.invite.createdBy)?.displayName || found.invite.createdBy,
     expired: found.invite.expiresAt <= Date.now(),
     used: found.used,
     ...(found.workspace.signInWith?.length ? { signInWith: found.workspace.signInWith } : {}),
     signedInAs: me?.username ?? null,
-    member: !!me && !!memberIn(found.workspace, me.username),
+    member,
+    ...(missing?.length ? { missingWorkspaces: await inviteTarget(owner, missing, "the workspaces in this invite") } : {}),
+    ...(me && !member && inviteSignInProblem(found.workspace, findUser(me.username)?.identities) ? { needsLink: true } : {}),
   };
   return c.json(info);
 });
@@ -858,7 +864,10 @@ inviteApp.post("/invite/:token", async (c) => {
   if (!found) return c.json({ error: "This invite link is not valid. Ask for a new one." }, 404);
   if (user && memberIn(found.workspace, user.username)) return c.json({ ok: true, username: user.username });
   if (found.closed) return c.json({ error: found.closed }, 410);
+  const signInProblem = inviteSignInProblem(found.workspace, user?.identities);
+  if (signInProblem) return c.json({ error: signInProblem }, 403);
   if (!user) {
+    if (passwordsOff()) return c.json({ error: PASSWORDS_OFF }, 403);
     const username = typeof b.username === "string" ? b.username.trim().toLowerCase() : "";
     const password = typeof b.password === "string" ? b.password : "";
     try {

@@ -298,6 +298,22 @@ describe("first sign-in (hosted mode, GitHub faked): refused unless the server o
     expect(findByIdentity("github", "5151")).toBeNull();
   });
 
+  it("checks the team's current sign-in rule before making an account or using the link", async () => {
+    const { createInvite, createWorkspace, inviteByToken, setSignInWith } = await import("./lib/workspaces");
+    const owner = createUser("provider-owner", "owner-password");
+    linkIdentity(owner, { provider: "google", sub: "owner-google", email: "" });
+    const team = createWorkspace(owner.username, "Tiny Acrobatics");
+    const { token } = createInvite(team, team.members[0]!, {});
+    const start = await app.request(`/api/account/login/github?for=site&next=/join/${token}`);
+    const state = new URL(start.headers.get("location")!).searchParams.get("state");
+    setSignInWith(team, owner.username, ["google"]);
+    const back = await app.request(`/api/auth/github/callback?code=good-code&state=${state}`);
+    expect(decodeURIComponent(back.headers.get("location")!)).toContain(`/join/${token}?error=This team requires Google`);
+    expect(cookieOf(back)).toBe("");
+    expect(findByIdentity("github", "5151")).toBeNull();
+    expect(inviteByToken(token)?.closed).toBeNull();
+  });
+
   it("started for an open invite, makes the account and joins the team; a used invite lets nobody else in", async () => {
     const { createInvite, inviteByToken, memberIn, workspaceOf } = await import("./lib/workspaces");
     const { env } = await import("./lib/env");
@@ -341,6 +357,24 @@ describe("first sign-in (hosted mode, GitHub faked): refused unless the server o
     person(6004);
     expect((await from(`/join/${"0".repeat(40)}`)).headers.get("location")).toContain("error=");
     expect(findByIdentity("github", "6004")).toBeNull();
+  });
+
+  it("does not turn a revoked invite into a regular sign-up on an open server", async () => {
+    const { createInvite, revokeInvite, workspaceOf } = await import("./lib/workspaces");
+    const { env } = await import("./lib/env");
+    const team = workspaceOf(env.adminUsername)!;
+    const { invite, token } = createInvite(team, team.members[0]!, {});
+    process.env.SIGN_UPS = "open";
+    try {
+      const start = await app.request(`/api/account/login/github?for=site&next=/join/${token}`);
+      const state = new URL(start.headers.get("location")!).searchParams.get("state");
+      revokeInvite(team, invite.id);
+      const back = await app.request(`/api/auth/github/callback?code=good-code&state=${state}`);
+      expect(cookieOf(back)).toBe("");
+      expect(findByIdentity("github", "5151")).toBeNull();
+    } finally {
+      delete process.env.SIGN_UPS;
+    }
   });
 
   it("with SIGN_UPS=open, makes the account on the first sign-in, named from the person (a taken name takes the next)", async () => {
