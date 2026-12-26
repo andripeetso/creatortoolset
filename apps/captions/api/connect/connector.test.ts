@@ -203,6 +203,30 @@ describe("the tunnel process", () => {
     brokerReply = () => Response.json({ unchanged: true });
   });
 
+  it.skipIf(process.getuid?.() === 0)("retires a revoked link on read-only storage without deleting a replacement", async () => {
+    brokerReply = () => Response.json({ error: "unknown_computer" }, { status: 404 });
+    try {
+      for (const replace of [false, true]) {
+        saveConnectState(linked);
+        chmodSync(process.env.DATA_DIR!, 0o500);
+        try {
+          await renewNow();
+          expect(connectState()).toBeNull();
+          expect(existsSync(statePath)).toBe(true);
+        } finally {
+          chmodSync(process.env.DATA_DIR!, 0o700);
+        }
+        if (replace) saveConnectState({ ...linked, tunnelToken: "replacement" });
+        await sleep(1200);
+        expect(existsSync(statePath)).toBe(replace);
+        if (replace) expect(connectState()?.tunnelToken).toBe("replacement");
+      }
+    } finally {
+      brokerReply = () => Response.json({ unchanged: true });
+      saveConnectState(null);
+    }
+  });
+
   it("retries the first download and cancels a stalled retry on stop", async () => {
     saveConnectState(linked);
     delete process.env.CT_CLOUDFLARED_PATH;

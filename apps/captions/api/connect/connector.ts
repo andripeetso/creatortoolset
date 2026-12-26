@@ -5,7 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { env } from "../lib/env";
 import { BrokerError, currentOrigin, renewTunnel } from "./broker";
-import { connectState, saveConnectState } from "./state";
+import { connectState, revokeConnectState, saveConnectState } from "./state";
 
 // The tunnel's byte carrier: cloudflared, a pinned release, run by this server as a child process. It connects out to
 // Cloudflare and routes the tunnel hostname to this server's loopback origin, so nothing listens on the network. The
@@ -157,7 +157,8 @@ export async function renewNow(): Promise<void> {
     if (!currentLink()) return;
     if (e instanceof BrokerError && e.code === "unknown_computer") {
       console.warn("connector: this computer was removed from the account; unlinking");
-      await unlinkConnector();
+      revokeConnectState();
+      await stopConnector();
     } else if (!(e instanceof BrokerError) || e.status >= 500) {
       // A lost renewal response can leave the saved token unusable. Retry with a fresh proof.
       delay = nextRetry();

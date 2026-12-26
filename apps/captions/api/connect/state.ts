@@ -25,6 +25,30 @@ export interface ConnectState {
 const file = () => path.join(env.dataDir, "connect.json");
 let cache: ConnectState | null | undefined;
 let cacheStamp = "";
+let revokedStamp: string | undefined;
+
+// Ignore the revoked file immediately, even if the disk refuses deletion. A replacement link has its own stamp.
+export function revokeConnectState(): void {
+  const p = file();
+  const revoked = cacheStamp;
+  revokedStamp = revoked;
+  let delay = 1_000;
+  const remove = () => {
+    if (!revoked || revokedStamp !== revoked) return;
+    const stamp = stampOf(p);
+    if (stamp && stamp !== revoked) return;
+    if (stamp) {
+      try {
+        rmSync(p, { force: true });
+        revokedStamp = undefined;
+        return;
+      } catch { /* A read-only disk can come back writable. */ }
+    }
+    setTimeout(remove, delay).unref();
+    delay = Math.min(delay * 2, 30_000);
+  };
+  remove();
+}
 
 function stampOf(p: string): string | null {
   try {
@@ -38,7 +62,7 @@ function stampOf(p: string): string | null {
 export function connectState(): ConnectState | null {
   const p = file();
   const stamp = stampOf(p);
-  if (!stamp) {
+  if (!stamp || stamp === revokedStamp) {
     cache = null;
     cacheStamp = "";
     return null;
@@ -61,6 +85,7 @@ export function saveConnectState(next: ConnectState | null): void {
     cache = null;
     cacheStamp = "";
     rmSync(p, { force: true });
+    revokedStamp = undefined;
     return;
   }
   mkdirSync(env.dataDir, { recursive: true });
@@ -68,6 +93,7 @@ export function saveConnectState(next: ConnectState | null): void {
   const tmp = `${p}.${process.pid}.${randomUUID()}.tmp`;
   writeFileSync(tmp, JSON.stringify(next), { mode: 0o600 });
   renameSync(tmp, p);
+  revokedStamp = undefined;
   cache = next;
   cacheStamp = stampOf(p) ?? "";
 }

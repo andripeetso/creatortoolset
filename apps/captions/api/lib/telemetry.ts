@@ -316,28 +316,37 @@ export function reportCrash(where: "server" | "web", error: unknown, now = Date.
 }
 
 type Crash = { where: "server" | "web"; message: string; stack: string; count: number; version: string };
-let pendingCrashes: Crash[] | undefined;
+let pendingCrashes: Crash[] = [];
+let crashesLoaded = false;
 const sending = new Set<Crash>();
 
 function crashes(): Crash[] {
-  if (pendingCrashes) return pendingCrashes;
+  if (crashesLoaded) return pendingCrashes;
+  const buffered = pendingCrashes.length > 0;
   try {
     const kept = JSON.parse(readFileSync(crashFile(), "utf8"));
     // Earlier releases kept just one fatal error, without its version.
-    pendingCrashes = (Array.isArray(kept) ? kept : [kept]).filter(r => typeof r?.message === "string").map(r => ({
+    const saved: Crash[] = (Array.isArray(kept) ? kept : [kept]).filter(r => typeof r?.message === "string").map(r => ({
       where: r.where === "web" ? "web" : "server",
       message: scrub((r.name && r.name !== "Error" ? r.name + ": " : "") + r.message).slice(0, 500),
       stack: scrub(typeof r.stack === "string" ? r.stack : "").slice(0, 4000),
       count: Number.isSafeInteger(r.count) ? r.count : 1, version: typeof r.version === "string" ? r.version : "",
     }));
-  } catch { pendingCrashes = []; }
+    pendingCrashes.unshift(...saved);
+  } catch (error) {
+    // Never replace a queue we could not read. New reports stay in memory until storage recovers.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return pendingCrashes;
+  }
+  crashesLoaded = true;
+  if (buffered) saveCrashes();
   return pendingCrashes;
 }
 
 function saveCrashes() {
+  if (!crashesLoaded) return;
   try {
     const file = crashFile();
-    if (!pendingCrashes?.length) return rmSync(file, { force: true });
+    if (!pendingCrashes.length) return rmSync(file, { force: true });
     writeFileSync(file + ".tmp", JSON.stringify(pendingCrashes), { mode: 0o600 });
     renameSync(file + ".tmp", file);
   } catch { /* Keep reporting failures out of the crash path. */ }
@@ -435,6 +444,7 @@ telemetryApp.put("/", async (c) => {
     mkdirSync(env.dataDir, { recursive: true });
     writeFileSync(offFile(), "");
     pendingCrashes = [];
+    crashesLoaded = true;
     saveCrashes();
     events = [];
     inFlight = [];

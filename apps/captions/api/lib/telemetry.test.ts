@@ -33,6 +33,25 @@ afterEach(() => {
 });
 
 describe("usage and crash reports", () => {
+  it("merges crashes recorded during a temporary read failure with the previous queue", async () => {
+    process.env.CT_CHANNEL = "release";
+    const spool = path.join(process.env.DATA_DIR!, "crash-pending.json");
+    mkdirSync(spool); // simulates a read error even when running as root
+    try {
+      fakeFetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
+      t.reportCrash("server", new Error("during outage"), Date.now(), true);
+      await new Promise(resolve => setImmediate(resolve));
+    } finally {
+      rmdirSync(spool);
+    }
+    writeFileSync(spool, JSON.stringify([{ message: "before outage" }]));
+    fakeFetch.mockResolvedValueOnce(new Response(null, { status: 503 })).mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await t.sendPendingCrashes();
+    expect(JSON.parse(readFileSync(spool, "utf8")).map((r: { message: string }) => r.message)).toEqual(["before outage", "during outage"]);
+    await t.sendPendingCrashes();
+    expect(existsSync(spool)).toBe(false);
+  });
+
   it("imports only known native events once and does not replay incidents collected with reporting off", async () => {
     vi.stubEnv("CT_CHANNEL", "release");
     vi.stubEnv("CT_SERVER", "mac");
