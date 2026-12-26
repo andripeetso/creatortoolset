@@ -63,6 +63,8 @@ describe("what is kept of a skill", () => {
     expect(checkSkill({ when: "x", body: "x" })).toEqual({ error: "Give the skill a name." });
     expect(checkSkill({ name: "x", body: "x" })).toEqual({ error: "Say when to use it, in one line." });
     expect(checkSkill({ name: "x", when: "x", body: 7 })).toEqual({ error: "The skill has no text yet." });
-    expect(checkSkill({ name: "x", when: "w".repeat(SKILL_LIMITS.when + 1), body: "x" })).toEqual({ error: "That line takes up to 160 characters. This one has 161." });
+    const long = { name: "x", when: "w".repeat(241), body: "b".repeat(28_000) };
+    expect(checkSkill(long)).toEqual({ skill: long });
+    expect(parseSkillFile(`---\nname: x\ndescription: ${long.when}\n---\n${long.body}`)).toEqual(long);
   });
 });

@@ -6,7 +6,6 @@ import { undoable } from "@/lib/undo";
 import { FormDialog } from "@/components/settings/ui";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { SKILL_LIMITS } from "@contracts/skills";
 import { cn } from "@/lib/utils";
 
 /**
@@ -73,10 +72,10 @@ function Confirm({ q, onView }: { q: AssistantConfirm; onView: (v: AssistantView
                 </details>
               )}
               <label className="block space-y-1 text-sm">When to use it
-                <Input required value={when} maxLength={SKILL_LIMITS.when} onChange={e => setWhen(e.target.value)} />
+                <Input required value={when} onChange={e => setWhen(e.target.value)} />
               </label>
               <label className="block space-y-1 text-sm">Proposed instructions
-                <Textarea required className="min-h-40 max-h-[40vh]" value={body} maxLength={SKILL_LIMITS.body} onChange={e => setBody(e.target.value)} />
+                <Textarea required className="min-h-40 max-h-[40vh]" value={body} onChange={e => setBody(e.target.value)} />
               </label>
             </FormDialog>
           )}

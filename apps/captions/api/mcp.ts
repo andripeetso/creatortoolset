@@ -1,3 +1,4 @@
+import { nativeSkills, privateResult, skillExtension } from "./mcp-tools/native-skills";
 import { creativeContextTools } from "./mcp-tools/creative-context";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -131,22 +132,21 @@ song; with none named, one among the sources, else the library's.
 An edit waits while the Media Library is still describing its footage, and its step says so; when the user says to cut
 it now, editor_run with now=true cuts from what is ready. editor_get lists the footage a cut left out (left_out): say
 that first when it is there. Requested changes to a cut go to editor_feedback in their own words, never into the brief:
-the last version is patched with the editor tools (editor_view first; editor_rebuild only starts over). When a talking-head cut is already made and the
+editor_view reads a version, editor_patch changes it, and editor_rebuild starts over. When a talking-head cut is already made and the
 user only asks to add or change B-roll or animated cards (or updates broll_folder / animation_style), use editor_run from
 broll or cards so V1 stays untouched — never re-run from script or draft unless they ask to recut the speaker takes. For
-targeted trims, cuts, punch-ins, B-roll, cards, or sound effects on an existing draft, use editor_patch (and card_make /
-sfx_add) instead of regenerating the whole cut; when combining multiple edits, cards, SFX, or post steps (editor_update) in one turn, pass
-render=false to stage each change and call editor_render once at the end. Use editor_history and editor_restore to roll a
+targeted trims, punch-ins, B-roll, cards and sound effects, editor_patch, card_make and sfx_add support selective changes.
+With render=false you can stage edits and combine them in one editor_render. Use editor_history and editor_restore to roll a
 version back to any prior saved revision or filed Review version.
-Use a saved editing style when the creator names it or it matches this series. Apply new feedback to the current edit.
+Follow the requested style. Saved styles are available for matching series. Apply new feedback to the current edit.
 Keep reusable preferences in a style when requested. Starting a video does not require creating a style.
 
 For a directed cut, editor_create with mode direct and start false gives an editable v1. Custom renders can be individual
 clips. timeline_compose accepts replacements to swap only those clips without changing the duration or rebuilding other layers.
 documentary_sources can store moment evidence, compare actions in credits and trace Review notes with changes.
 voice_list with favorites true reads personal narrator settings. voice_favorite saves them on request.
-For a narrated video use voice_plan on spoken copy before voice_make spends ElevenLabs credits. Honor script
-review and audition requests before a full read. Check uncut takes with voice_check and audition the joins when useful.
+voice_plan can estimate narration before recording. voice_make spends credits and requires authorization. Honor script
+review and audition requests before a full read. voice_check can audition existing takes and joins.
 For automatic B-roll give editor_create their version ids in order and the complete spoken script. A take with no
 picture gets its whole picture from B-roll: the edit's broll_folder, or every clip sorted B-roll when it names none.
 
@@ -157,7 +157,7 @@ script from each goes in a new Workshop project: workshop_new_session, then work
 Editing paths (use whichever makes the best video):
 1. Direct local build/render on the Mac: inspect pre-work via editor_pack / media_inspect (real local file paths, word timestamps, LUFS, beats, shot descriptions), build/render in the edit's working folder (FFmpeg, Remotion, frame-rendered Playwright/Canvas, ct-designer animate, Animator via tools_enable("animator") + anim_build, Python, EffectCraft), use render_check according to this server’s instructions and confirm the actual Review version.
 2. Isolated bespoke motion or hybrid composites (when no local shell is available): use render_sandbox (stage_only=true to inspect _images and Audio QC, fix if needed, then file_to_review=true for a Closed-First symbolic Review version).
-3. Structured footage & fast intent edits: use plan and high-level intent tools (timeline_compose, timeline_reframe, timeline_audio_mix, timeline_arrange), or surgical editor_patch, sfx_add, card_make, and nle_run tweaks. Never invent procedural local WAV sound effects when real/library SFX exist, and never mutate original footage files.`;
+3. Structured footage & fast intent edits: use plan and high-level intent tools (timeline_compose, timeline_reframe, timeline_audio_mix, timeline_arrange), or surgical editor_patch, sfx_add, card_make, and nle_run tweaks. Use library or original procedural effects as appropriate. Keep original footage intact.`;
 
 const INSTRUCTIONS = `Creator Toolset, as the signed-in user's account.
 Write replies in plain, everyday language for content creators: never mention internal tool names, parameter or field names, flag keys, raw setting values, IDs, or timeline track codes, and do not wrap ordinary words, settings, numbers, or aspect ratios in backticks.
@@ -192,7 +192,7 @@ Animator: layered motion graphics and transparent overlays that both you and the
 For quick simple titles/callouts on an open timeline, prefer nle_run addGraphic/editGraphic. For full kinetic
 typography, Bezier easing, glow/3D/expressions, or transparent WebM overlays (call tools_enable("animator") if anim_* tools are not yet loaded outside /animator), use anim_build, anim_inspect,
 anim_patch (preserves hand edits), anim_preview (fast preview frames over real footage or dark checkerboard), and anim_render.
-Always inspect the preview frames before calling anim_render.
+anim_preview can show frames separately from anim_render.
 
 Review: his videos waiting for feedback, their versions and timed comments (with the frame each points at).
 Resolve a comment only once the change it asks for is made. review_set_approval marks a video approved or sent back.
@@ -2432,13 +2432,34 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
   if (msg.id === undefined) return null;
   const params = (msg.params ?? {}) as Args;
   const ok = (result: unknown) => ({ jsonrpc: "2.0", id: msg.id, result });
+  const native = !isJob(auth) && auth.get("x-ct-skill-source") !== "mirror";
+  const serverInfo = { name: "creator-toolset", version: "1.0.0" };
+  const advertise = msg.method === "server/discover" || !!(params.capabilities as { extensions?: Args } | undefined)?.extensions?.[skillExtension];
+  const capabilities = isJob(auth) ? { tools: {} } : { tools: {}, resources: {}, ...(native && advertise && { extensions: { [skillExtension]: {} } }) };
+  const readSkill = async () => {
+    const error = { jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "Refresh the enabled skills for this workspace." } };
+    if (!native) return error;
+    try {
+      const catalog = await (await apiOf(call, auth)("/api/context/catalog")).json() as Parameters<typeof nativeSkills>[0];
+      const result = nativeSkills(catalog, String(msg.method), params);
+      return result ? ok(result) : error;
+    } catch (e) {
+      if (!(e instanceof ToolError)) throw e;
+      return { ...error, error: { code: -32603, message: e.message } };
+    }
+  };
   switch (msg.method) {
+    case "skills/list":
+    case "skills/get":
+      return readSkill();
+    case "server/discover":
     case "initialize":
       return ok({
-        protocolVersion: typeof params.protocolVersion === "string" ? params.protocolVersion : "2025-06-18",
+        ...(msg.method === "initialize"
+          ? { protocolVersion: typeof params.protocolVersion === "string" ? params.protocolVersion : "2025-06-18", serverInfo }
+          : { ...privateResult, supportedVersions: ["2026-07-28"], _meta: { "io.modelcontextprotocol/serverInfo": serverInfo } }),
         // the dock's assistant gets tools only; an AI app outside also reads the card's page (resources)
-        capabilities: isJob(auth) ? { tools: {} } : { tools: {}, resources: {} },
-        serverInfo: { name: "creator-toolset", version: "1.0.0" },
+        capabilities,
         // a plug-in's paragraph stays last: it speaks for this install
         instructions: [INSTRUCTIONS, isJob(auth) || pluginReplaces("/api/editor") ? "" : await referenceHint(user), pluginReplaces("/api/editor") ? EDIT_START : EDITOR_GUIDE + "\n" + localDelivery(), (await mainSourceFor(user.username)) ? "" : FINALS_GUIDE, isJob(auth) ? "" : CARDS_GUIDE, WRITER_GUIDE, plugged.guide, await plugged.guideHere(user.username)].filter(Boolean).join("\n\n"),
       });
@@ -2506,6 +2527,7 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
     case "resources/templates/list":
       return ok({ resourceTemplates: [] });
     case "resources/read": {
+      if (String(params.uri ?? "").startsWith("skill://")) return readSkill();
       // any card name answers with the page as it is now, under the name asked for: an app may still hold an older
       // name from its last listing (an AI app's store keeps the one it scanned)
       if (!String(params.uri ?? "").startsWith("ui://creator-toolset/card")) return { jsonrpc: "2.0", id: msg.id, error: { code: -32002, message: "Resource not found" } };

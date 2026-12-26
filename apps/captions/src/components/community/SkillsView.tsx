@@ -280,7 +280,7 @@ function SkillDialog({ places, initial, draft, onClose, onSaved }: { places: rea
     setBusy(true);
     try {
       if (initial) await updateSkill(initial, { ...checked.skill, ...(place !== placeOf(initial) ? { place } : {}) });
-      else if (!(await addSkill({ ...checked.skill, place })).on) toast(`Saved and turned off: ${SKILL_LIMITS.perTurn} skills are already on here`);
+      else await addSkill({ ...checked.skill, place });
       onSaved();
     } catch (e) {
       setError(msg(e));
@@ -320,7 +320,7 @@ function SkillDialog({ places, initial, draft, onClose, onSaved }: { places: rea
         )}
         {byLine && (
           <Field label="When to use it">
-            <Input value={d.when} onChange={(e) => set({ when: e.target.value })} maxLength={SKILL_LIMITS.when} aria-label="When to use it" className="h-8" />
+            <Input value={d.when} onChange={(e) => set({ when: e.target.value })} aria-label="When to use it" className="h-8" />
           </Field>
         )}
         <Field label="Skill">

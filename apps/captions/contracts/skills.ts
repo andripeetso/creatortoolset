@@ -38,14 +38,12 @@ export const placeOf = (s: { place?: unknown }): SkillPlace => (isSkillPlace(s.p
 export const SKILL_LIMITS = {
   /** Characters in a name. */
   name: 60,
-  /** Characters in the line that says when to use it: the only part of a skill every turn carries. */
+  /** Initial prompt hint length only. Retain the original description for retrieval. */
   when: 160,
-  /** Characters in a body: what the Workshop's project instructions may hold (api/lib/workshop/prompt.ts INSTRUCTIONS_MAX). */
+  /** Inline video format settings, separate from uploaded skill files. */
   body: 20_000,
-  /** Skills an account keeps. */
-  perAccount: 30,
-  /** Skills on for one project, so the most skill lines one AI turn gets. */
-  perTurn: 8,
+  /** Initial hints only. All enabled entries remain available on demand. */
+  promptHints: 8,
   /** Characters of a dropped file read to find a skill in it. */
   file: 200_000,
 } as const;
@@ -121,10 +119,7 @@ export function checkSkill(raw: { name?: unknown; when?: unknown; body?: unknown
   if (!name) return { error: "Give the skill a name." };
   if (name.length > SKILL_LIMITS.name) return { error: `A name takes up to ${SKILL_LIMITS.name} characters.` };
   if (!when && opensByLine(place)) return { error: "Say when to use it, in one line." };
-  if (when.length > SKILL_LIMITS.when) return { error: `That line takes up to ${SKILL_LIMITS.when} characters. This one has ${when.length}.` };
   if (!body) return { error: "The skill has no text yet." };
-  if (body.length > SKILL_LIMITS.body)
-    return { error: `A skill takes up to ${SKILL_LIMITS.body.toLocaleString("en-US")} characters. This one has ${body.length.toLocaleString("en-US")}.` };
   return { skill: { name, when, body } };
 }
 
@@ -161,7 +156,7 @@ export function parseSkillFile(text: string, fileName = ""): SkillDraft | { erro
   const fromFile = fileName.replace(/^.*[\\/]/, "").replace(/\.[a-z0-9]+$/i, "");
   const name = oneLine((header && headerField(header[1]!, "name")) || heading || (/^skill$/i.test(fromFile) ? "" : fromFile));
   const when = oneLine(header ? headerField(header[1]!, "description") : "");
-  return { name: name.slice(0, SKILL_LIMITS.name), when: when.slice(0, SKILL_LIMITS.when), body };
+  return { name: name.slice(0, SKILL_LIMITS.name), when, body };
 }
 
 /**

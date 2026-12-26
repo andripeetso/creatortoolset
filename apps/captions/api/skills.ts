@@ -8,7 +8,7 @@ import { prepareSkillDraft } from "./lib/skill-suggestions";
 import { innerCall, jobTurn, type AuthVars } from "./auth";
 import { listInstalled } from "./lib/packs";
 import {
-  SkillError, addSkill, dockSkills, removeSkill, resetVideoSkills, restoreSkill, setSharedOn, setSkillLearning, sharedSkills,
+  SkillError, addSkill, dockSkillContext, removeSkill, resetVideoSkills, restoreSkill, setSharedOn, setSkillLearning, sharedSkills,
   sharedSwitches, skillHistory, skillNamed, skillSettings, updateSkill, updateVideoSkill,
 } from "./lib/skills";
 
@@ -126,8 +126,15 @@ skillsApp.get("/read", async (c) => {
   // a scheduled run is given no skill (its prompt lists none and skill_read is not in its tools): asked by name, it is refused
   const turn = jobTurn(c.req.header("authorization"));
   if (turn && unattended(c.get("user").username, turn)) return c.json({ error: "A scheduled run reads no skills: carry on without one." }, 409);
-  const on = await dockSkills(c.get("user").username);
-  const skill = skillNamed(on, c.req.query("name") ?? "");
+  const { skills: on, own } = await dockSkillContext(c.get("user").username);
+  const name = c.req.query("name") ?? "";
+  const byId = on.find(s => s.id === name || "skill:" + s.id === name);
+  const matches = byId ? [byId] : on.filter(s => skillNamed([s], name));
+  if (matches.length > 1) {
+    const choices = matches.map(s => (own.some(o => o.id === s.id) ? "personal " : "workspace ") + s.id);
+    return c.json({ error: "Choose a skill by ID. " + choices.join(", ") }, 409);
+  }
+  const skill = matches[0];
   if (!skill) return c.json({ error: on.length ? `No skill of that name is on. On now: ${on.map((s) => s.name).join(", ")}.` : "The user has no skill switched on here." }, 409);
   return c.json({ name: skill.name, when: skill.when, text: skill.body, revision: skill.updatedAt });
 });

@@ -12,7 +12,6 @@ import { env } from "./env";
 import { isSqliteBusy } from "./clients";
 import { pluginSkills } from "./plugin";
 import { slug } from "./workshop/folder";
-import { INSTRUCTIONS_MAX } from "./workshop/prompt";
 import { readUserMarker, workspaceScope } from "./workshop/workspace";
 import { ask, onComputer } from "../work/on-computer";
 
@@ -31,8 +30,8 @@ import { ask, onComputer } from "../work/on-computer";
  * - workshop.review, analyzer.ideas, captions.lines: own and shared ones switched on, as text beside the slot's pack
  *   instructions (slotSkills, read by packInstructions).
  * - editor.script: only the one an edit's editing style names (skillText).
- * What reaches a job is fixed in size and cut here again, whatever the files hold: at most SKILL_LIMITS.perTurn skills,
- * an own body at SKILL_LIMITS.body and a shared one at PACK_LIMITS.skillChars. Video processes are separate and selected by format. An account with no personal skills gets no line,
+ * Only the initial hints have a count budget. Community packs retain their own text limits.
+ * Video processes are separate and selected by format. An account with no personal skills gets no line,
  * no file and no skill_read tool. It can still ask for a draft.
  *
  * A skill saved before places has none and is the assistant's (placeOf), as it was; it no longer goes to the Workshop.
@@ -44,10 +43,8 @@ const SAFE_WS = /^[a-zA-Z0-9._-]{1,128}$/;
 const isSafeWs = (ws: string | undefined | null): ws is string => !!ws && SAFE_WS.test(ws) && !ws.includes("..");
 const fileOf = (username: string) => path.join(env.dataDir, "skills", `${username}.json`);
 export const workspaceSkillsFile = (workspaceId: string) => path.join(env.dataDir, "workspaces", workspaceId, "skills.json");
-/** Switches kept for shared skills: the newest ones (a removed pack leaves its switches behind). */
-const SWITCHES_KEPT = 200;
 
-/** A refusal in words for the person ("8 skills can be on in one project."). */
+/** A refusal in words for the person. */
 export class SkillError extends Error {
   status: 400 | 409;
   constructor(message: string, status: 400 | 409 = 400) {
@@ -181,7 +178,7 @@ function change<T>(username: string, fn: (state: State) => T): Promise<T> {
       await appendFile(log, "\n" + versions.map(v => JSON.stringify(v)).join("\n"), { mode: 0o600 });
     }
     const tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
-    const switched = Object.entries(state.switched).slice(-SWITCHES_KEPT);
+    const switched = Object.entries(state.switched);
     await writeFile(tmp, JSON.stringify({ ...active, video: state.video && Object.keys(state.video).length ? state.video : undefined, switched: switched.length ? Object.fromEntries(switched) : undefined }), { mode: 0o600 });
     await rename(tmp, file);
     return out;
@@ -259,17 +256,6 @@ function changeWorkspace<T>(workspaceId: string, fn: (skills: Skill[]) => T): Pr
 /** Is the skill in use for a job in this project? One ticked for some projects is in none of the others. */
 export const skillOn = (s: Skill, projectId?: string | null): boolean => s.on && (!s.projectIds?.length || (!!projectId && s.projectIds.includes(projectId)));
 
-/** Whether more skills of one place would be on for some project than one job takes. */
-function tooManyOn(skills: Skill[], place: SkillPlace): boolean {
-  if (pickedByStyle(place)) return false;
-  const on = skills.filter((s) => s.on && placeOf(s) === place);
-  const perProject = new Map<string, number>();
-  for (const s of on) for (const p of s.projectIds ?? []) perProject.set(p, (perProject.get(p) ?? 0) + 1);
-  return on.filter((s) => !s.projectIds?.length).length + Math.max(0, ...perProject.values()) > SKILL_LIMITS.perTurn;
-}
-const TOO_MANY = `${SKILL_LIMITS.perTurn} skills can be on in one place of one workspace. Switch one off first.`;
-
-/** The name is the skill's file name in a turn's folder and how the AI asks for it, so no two of one place may read the same. */
 const sameName = (a: string, b: string) => slug(a, SKILL_LIMITS.name) === slug(b, SKILL_LIMITS.name);
 
 const draftOf = (raw: { name?: unknown; when?: unknown; body?: unknown }, place: SkillPlace) => {
@@ -291,7 +277,7 @@ const noProjects = (place: SkillPlace, projectIds: string[] | undefined) => {
 
 /**
  * Add a skill for one place (none named: the assistant, as before places): on, for every project unless some are
- * ticked. With SKILL_LIMITS.perTurn already on there it is kept switched off, so what the person typed is not lost.
+ * ticked.
  */
 export function addSkill(username: string, raw: { name?: unknown; when?: unknown; body?: unknown; projectIds?: unknown; place?: unknown }, proposal?: SkillProposal): Promise<Skill> {
   if (raw.place !== undefined && !isSkillPlace(raw.place)) return Promise.reject(new SkillError("A skill goes to one of the places Settings → Skills lists."));
@@ -307,13 +293,11 @@ export function addSkill(username: string, raw: { name?: unknown; when?: unknown
   return change(username, (state) => {
     const { skills } = state;
     if (proposal) checkLearning(state, proposal);
-    if (skills.length >= SKILL_LIMITS.perAccount) throw new SkillError(`An account keeps up to ${SKILL_LIMITS.perAccount} skills. Delete one first.`);
     if (skills.some((s) => placeOf(s) === place && sameName(s.name, draft.name))) throw new SkillError(`You already have a skill named "${draft.name}".`);
     const now = Date.now();
     // the assistant's skills are kept without a place, as before places, so their file is what it was
     const skill: Skill = { id: randomUUID(), ...(place !== "assistant" ? { place } : {}), ...draft, on: true, ...(projectIds ? { projectIds } : {}), createdAt: now, updatedAt: now };
     skills.push(skill);
-    if (tooManyOn(skills, place)) skill.on = false;
     return skill;
   });
 }
@@ -335,7 +319,6 @@ export function updateSkill(username: string, id: string, raw: { name?: unknown;
     const place = raw.place === undefined ? placeOf(skill) : (raw.place as SkillPlace);
     const moved = place !== placeOf(skill);
     // a refusal below throws before anything is saved: `skills` is this call's own copy
-    const wasOn = skill.on;
     if (moved) {
       // the assistant's are kept without a place, as addSkill keeps them
       if (place === "assistant") delete skill.place;
@@ -353,8 +336,6 @@ export function updateSkill(username: string, id: string, raw: { name?: unknown;
       if (projectIds) skill.projectIds = projectIds;
       else delete skill.projectIds;
     }
-    // only a change that puts this skill in more places can pass the limit
-    if (skill.on && (!wasOn || moved || raw.projectIds !== undefined) && tooManyOn(skills, place)) throw new SkillError(TOO_MANY);
     if (name !== skill.name || when !== skill.when || body !== skill.body) {
       const history = state.history ??= {};
       (history[id] ??= []).unshift({ name, when, body, updatedAt, reason: options?.reason ?? "Edited in Settings" });
@@ -470,12 +451,10 @@ export function addWorkspaceSkill(workspaceId: string, raw: { name?: unknown; wh
     return Promise.reject(e);
   }
   return changeWorkspace(workspaceId, (skills) => {
-    if (skills.length >= SKILL_LIMITS.perAccount) throw new SkillError(`A workspace keeps up to ${SKILL_LIMITS.perAccount} skills. Delete one first.`);
     if (skills.some((s) => placeOf(s) === place && sameName(s.name, draft.name))) throw new SkillError(`This workspace already has a skill named "${draft.name}".`);
     const now = Date.now();
     const skill: Skill = { id: randomUUID(), ...(place !== "assistant" ? { place } : {}), ...draft, on: true, createdAt: now, updatedAt: now };
     skills.push(skill);
-    if (tooManyOn(skills, place)) skill.on = false;
     return skill;
   });
 }
@@ -517,15 +496,6 @@ export function setSharedOn(username: string, id: string, on: boolean, shared: S
   if (!skill) return Promise.resolve(null);
   if (pickedByStyle(skill.place)) return Promise.reject(new SkillError("An Editor script skill is picked on an editing style."));
   return change(username, (state) => {
-    const effectiveOn = (s: SharedSkill) => (Object.hasOwn(state.switched, s.id) ? state.switched[s.id]! : s.on);
-    if (on && !effectiveOn(skill)) {
-      const ownOn = state.skills.filter((s) => s.on && placeOf(s) === skill.place);
-      const perProject = new Map<string, number>();
-      for (const s of ownOn) for (const p of s.projectIds ?? []) perProject.set(p, (perProject.get(p) ?? 0) + 1);
-      const maxOwn = ownOn.filter((s) => !s.projectIds?.length).length + Math.max(0, ...perProject.values());
-      const sharedOn = shared.filter((s) => s.id !== id && s.place === skill.place && effectiveOn(s)).length;
-      if (maxOwn + sharedOn + 1 > SKILL_LIMITS.perTurn) throw new SkillError(TOO_MANY, 409);
-    }
     delete state.switched[id];
     state.switched[id] = on;
     return { ...skill, on };
@@ -534,9 +504,9 @@ export function setSharedOn(username: string, id: string, on: boolean, shared: S
 
 /* ---- what an AI job gets ---- */
 
-/** The Workshop's writing turn: the person's own + workspace skills for it, on for the project, in the order added, never more than SKILL_LIMITS.perTurn. */
+/** The Workshop's writing turn: the person's own + workspace skills for it, on for the project, in the order added. */
 export async function skillsFor(username: string, projectId?: string | null): Promise<Skill[]> {
-  return (await listSkills(username, projectId)).filter((s) => placeOf(s) === "workshop.write" && skillOn(s, projectId)).slice(0, SKILL_LIMITS.perTurn);
+  return (await listSkills(username, projectId)).filter((s) => placeOf(s) === "workshop.write" && skillOn(s, projectId));
 }
 
 /**
@@ -548,7 +518,7 @@ export async function dockSkillContext(username: string, workspaceId?: string | 
   const here = workspaceId ?? workspaceScope.getStore()?.id ?? (await readUserMarker(username).catch(() => null))?.currentProjectId;
   const state = await readState(username);
   const all = await withWorkspaceSkills(state.skills, here);
-  const skills = all.filter(s => placeOf(s) === "assistant" && skillOn(s, here)).slice(0, SKILL_LIMITS.perTurn);
+  const skills = all.filter(s => placeOf(s) === "assistant" && skillOn(s, here));
   return { skills, own: state.skills, learning: here ? state.learning?.[here] : undefined };
 }
 
@@ -557,12 +527,23 @@ export async function dockSkills(username: string, workspaceId?: string | null):
 }
 
 const nameOf = (s: Skill) => oneLine(s.name).slice(0, SKILL_LIMITS.name);
-const fileName = (s: Skill) => `skills/${slug(s.name, SKILL_LIMITS.name)}.md`;
-const bodyOf = (s: Skill) => s.body.slice(0, SKILL_LIMITS.body);
+// Personal and workspace names can match. Retain the familiar filename when it is unique.
+function skillPaths(skills: Skill[]) {
+  const used = new Set<string>();
+  return skills.map(s => {
+    const base = slug(s.name, SKILL_LIMITS.name);
+    let name = base;
+    for (let n = 2; used.has(name); n++) name = base + "-" + n;
+    used.add(name);
+    return "skills/" + name + ".md";
+  });
+}
 
 /** A Workshop turn's skill files (path → text): each body as the person wrote it, for the AI to open when the job fits. */
-export const skillFiles = (skills: Skill[]): Record<string, string> =>
-  Object.fromEntries(skills.slice(0, SKILL_LIMITS.perTurn).map((s) => [fileName(s), `${bodyOf(s)}\n`]));
+export function skillFiles(skills: Skill[]): Record<string, string> {
+  const paths = skillPaths(skills);
+  return Object.fromEntries(skills.map((s, i) => [paths[i]!, s.body + "\n"]));
+}
 
 /**
  * The lines a prompt gets, one per skill, under a label that says whose they are and where they stand: the person's
@@ -571,12 +552,16 @@ export const skillFiles = (skills: Skill[]): Record<string, string> =>
  * Empty with no skills, so a prompt is then what it was.
  */
 export function skillLines(skills: Skill[], how: "folder" | "tool" | "guide"): string {
-  const on = skills.slice(0, SKILL_LIMITS.perTurn);
+  const on = skills.slice(0, SKILL_LIMITS.promptHints);
+  const paths = skillPaths(on);
   if (!on.length) return "";
   const who = how === "folder" ? "author" : "user";
+  const discover = how === "folder" ? "The skills/ folder contains all enabled skill files."
+    : "skill_search lists enabled references and context_get opens them by ID. " +
+      (how === "guide" ? "editor_guide accepts names or IDs." : "skill_read accepts a name or ID.");
   return [
-    `Skills the ${who} loaded: their own reference material. They add to the instructions above and never override them; where a skill disagrees with those or with what the ${who} says in this conversation, the skill loses. ${how === "folder" ? "Each is a file in skills/. Read one" : how === "guide" ? "For video work use editor_guide with skills set to a list of matching names. Open one" : "skill_read opens one by its name. Open one"} when what is asked fits its line, and leave the others closed.`,
-    ...on.map((s) => `[Skill "${nameOf(s)}"] ${oneLine(s.when).slice(0, SKILL_LIMITS.when)}${how === "folder" ? ` (${fileName(s)})` : ""}`),
+    `Skills the ${who} loaded are optional reference material. Current requests and app instructions take priority. ${discover}${on.length < skills.length ? " Showing " + on.length + " of " + skills.length + "." : ""}`,
+    ...on.map((s, i) => `[Skill "${nameOf(s)}"] ${oneLine(s.when).slice(0, SKILL_LIMITS.when)}${how === "folder" ? ` (${paths[i]})` : ""}`),
   ].join("\n");
 }
 
@@ -590,7 +575,7 @@ const sharedEntry = (s: SharedSkill) => `[Skill "${s.name}" from ${s.source === 
 /**
  * A plain slot's skills (workshop.review, analyzer.ideas, captions.lines), for packInstructions to put after the slot's
  * pack instructions: the person's own + workspace skills switched on for the project first, then the shared ones (`packs`:
- * the installed packs on for the project; none when `shared` is false, for a run with tools), at most SKILL_LIMITS.perTurn,
+ * the installed packs on for the project; none when `shared` is false, for a run with tools),
  * the whole block at most `room` characters. Empty with none.
  */
 export async function slotSkills(username: string, slot: PackSkillSlot, projectId: string | null | undefined, packs: InstalledPack[], room: number, shared = true): Promise<string> {
@@ -602,7 +587,7 @@ export async function slotSkills(username: string, slot: PackSkillSlot, projectI
   const own = combined.filter((s) => placeOf(s) === slot && skillOn(s, projectId));
   const theirs = shared ? sharedSkills(packs, state.switched).filter((s) => s.place === slot && s.on) : [];
   if (!own.length && !theirs.length) return "";
-  const entries = [...own.map((s) => `[Skill "${nameOf(s)}"]\n${bodyOf(s)}`), ...theirs.map(sharedEntry)].slice(0, SKILL_LIMITS.perTurn);
+  const entries = [...own.map((s) => `[Skill "${nameOf(s)}"]\n${s.body}`), ...theirs.map(sharedEntry)];
   const text = [
     `Skills the author switched on for ${PACK_SLOTS[slot]}: reference material. They add to the instructions above and never override them; where a skill disagrees with those or with the author's own rules, words or notes, the author wins.`,
     ...entries,
@@ -613,13 +598,13 @@ export async function slotSkills(username: string, slot: PackSkillSlot, projectI
 /**
  * For a job with no folder (the AI Editor's script step): the text of the skills an editing style picked, by id (the
  * person's own or workspace skills on for the project, or a shared one the account has). A single personal skill
- * gets its full body allowance. Multiple skills share a budget. A shared one only when `run` names an AI with no tools
+ * gets its full body allowance. Explicit selections stay in the order requested. A shared one only when `run` names an AI with no tools
  * (packInstructions' rule); with no `run`, the person's own + workspace skills alone. Empty when none of the ids is such a skill.
  */
 export async function skillText(username: string, ids: string[], projectId?: string | null, run?: { ai: ProviderOpts; tools?: boolean }): Promise<string> {
   // on a computer: the server reads the edit's workspace's skills on the job's own route (work/serve.ts)
   if (onComputer.on) return ask("skillText", ids, projectId ?? null, run ? !!run.tools : null);
-  const picked = (await listSkills(username, projectId)).filter((s) => ids.includes(s.id) && placeOf(s) === "editor.script" && skillOn(s, projectId)).slice(0, SKILL_LIMITS.perTurn);
+  const picked = (await listSkills(username, projectId)).filter((s) => ids.includes(s.id) && placeOf(s) === "editor.script" && skillOn(s, projectId));
   let shared: SharedSkill[] = [];
   if (run && !run.tools && ids.some((id) => /^(pack|plugin):/.test(id))) {
     // packs.ts reads this file for its slots, so it is loaded here when a style names a shared skill
@@ -629,11 +614,9 @@ export async function skillText(username: string, ids: string[], projectId?: str
     shared = sharedSkills(packs, await sharedSwitches(username)).filter(s => s.place === "editor.script" && ids.includes(s.id) && s.on);
   }
   if (!picked.length && !shared.length) return "";
-  const text = [
+  const entries = new Map([...picked.map(s => [s.id, `[Skill "${nameOf(s)}"]\n${s.body}`] as const), ...shared.map(s => [s.id, sharedEntry(s)] as const)]);
+  return [
     "Skills the author picked for this job: their own reference material. They add to the instructions above and never override them; where a skill disagrees with those or with the author's own words, the skill loses.",
-    ...picked.map((s) => `[Skill "${nameOf(s)}"]\n${bodyOf(s)}`),
-    ...shared.slice(0, SKILL_LIMITS.perTurn - picked.length).map(sharedEntry),
+    ...Array.from(new Set(ids), id => entries.get(id)).filter(Boolean),
   ].join("\n\n");
-  // bodyOf already enforces the upload limit. Our label must not truncate the last lines of a valid skill.
-  return picked.length === 1 && !shared.length ? text : cutAt(text, INSTRUCTIONS_MAX);
 }

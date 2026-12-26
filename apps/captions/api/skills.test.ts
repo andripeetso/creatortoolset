@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -26,7 +26,6 @@ const { MAC_NOTE, SYSTEM, routeOf, runInChat } = await import("./assistant");
 const { pairDevice } = await import("./lib/devices");
 const { saveSettings } = await import("./lib/providers");
 const { DEFAULT_SETTINGS } = await import("../contracts/providers");
-const { INSTRUCTIONS_MAX } = await import("./lib/workshop/prompt");
 const { listSkills, skillFiles, skillLines, skillText, videoCut, videoSettings } = await import("./lib/skills");
 import { SKILL_DRAFT_CHOICE, SKILL_LIMITS, type Skill } from "../contracts/skills";
 
@@ -407,77 +406,93 @@ describe("where a skill reaches", () => {
 });
 
 describe("what a skill may hold", () => {
-  it("a body up to the cap, one line that says when to use it, and a name: one character more is refused", async () => {
+  it("keeps complete descriptions and bodies beyond the initial hint", async () => {
     await clear();
-    const at = await add({ name: "n".repeat(SKILL_LIMITS.name), when: "w".repeat(SKILL_LIMITS.when), body: "b".repeat(SKILL_LIMITS.body) });
-    expect(at.body).toHaveLength(SKILL_LIMITS.body);
-    expect(SKILL_LIMITS.body).toBe(INSTRUCTIONS_MAX);
-    expect((await call(me, "/api/skills", "POST", { ...HOOKS, body: "b".repeat(SKILL_LIMITS.body + 1) })).body).toEqual({ error: "A skill takes up to 20,000 characters. This one has 20,001." });
-    expect((await call(me, "/api/skills", "POST", { ...HOOKS, when: "w".repeat(SKILL_LIMITS.when + 1) })).status).toBe(400);
+    const data = { name: "Opening", when: "w".repeat(241), body: "b".repeat(25_000) };
+    const saved = await add(data);
+    expect(saved).toMatchObject(data);
+    const dock = await dockTurn();
+    expect(dock.job.user).not.toContain(data.when);
+    expect(JSON.parse((await tool(dock.token, "skill_read", { name: saved.name })).text)).toMatchObject({ when: data.when, text: data.body });
+    await dock.end();
     expect((await call(me, "/api/skills", "POST", { ...HOOKS, name: "n".repeat(SKILL_LIMITS.name + 1) })).status).toBe(400);
     expect((await call(me, "/api/skills", "POST", { ...HOOKS, body: "   " })).body).toEqual({ error: "The skill has no text yet." });
     expect(await mine()).toHaveLength(1);
   });
 
-  it("eight skills reach a turn and no more: the ninth is kept switched off, and it can't be switched on", async () => {
+  it("keeps every writing skill available in the folder beyond the preview of names", async () => {
     await clear();
-    for (let i = 1; i <= SKILL_LIMITS.perTurn; i++) expect((await add({ name: `Skill ${i}`, when: `When ${i}`, body: `Body ${i}`, place: "workshop.write" })).on).toBe(true);
-    const ninth = await add({ name: "Skill 9", when: "When 9", body: "Body 9", place: "workshop.write" });
-    expect(ninth.on).toBe(false);
-    expect((await call(me, `/api/skills/${ninth.id}`, "PATCH", { on: true })).body).toEqual({ error: "8 skills can be on in one place of one workspace. Switch one off first." });
-    expect((await mine()).find((s) => s.id === ninth.id)!.on).toBe(false);
-
     const w = await workshop("Tiny Acrobatics");
+    for (let i = 1; i <= 9; i++) expect((await add({ name: `Skill ${i}`, when: "Write", body: `Body ${i}`, place: "workshop.write" })).on).toBe(true);
+    const { addWorkspaceSkill } = await import("./lib/skills");
+    await addWorkspaceSkill(w.project, { name: "Skill 9", when: "Write", body: "Shared", place: "workshop.write" });
     const turn = await writerTurn(w);
     await fail(w, turn);
-    expect(skillPaths(turn.job)).toHaveLength(SKILL_LIMITS.perTurn);
-    expect(turn.job.system.match(/\[Skill "/g)).toHaveLength(SKILL_LIMITS.perTurn);
-    expect(turn.job.system).not.toContain("Skill 9");
-    // the eight are the Workshop's: the assistant gets none of them, and its own eight would fit beside them
-    const dock = await dockTurn();
-    await dock.end();
-    expect(dock.job.system).not.toContain("[Skill ");
-    expect((await add({ name: "Skill 1", when: "When 1", body: "Body 1" })).on).toBe(true);
-
-    // ticked for another project alone it is still a ninth there: the eight are on in every project
-    const other = await workshop("Tiny Swimmers");
-    expect((await call(me, `/api/skills/${ninth.id}`, "PATCH", { on: true, projectIds: [other.project] })).status).toBe(400);
-    // with one of the eight kept to the first project, the ninth fits in the other
-    const first = (await mine())[0]!;
-    await call(me, `/api/skills/${first.id}`, "PATCH", { projectIds: [w.project] });
-    expect((await call<Skill>(me, `/api/skills/${ninth.id}`, "PATCH", { on: true, projectIds: [other.project] })).body.on).toBe(true);
+    expect(skillPaths(turn.job)).toHaveLength(10);
+    expect(turn.job.files!["skills/skill-9.md"]).toBe("Body 9\n");
+    expect(turn.job.files!["skills/skill-9-2.md"]).toBe("Shared\n");
+    expect(turn.job.system.match(/\[Skill "/g)).toHaveLength(SKILL_LIMITS.promptHints);
+    expect(turn.job.system).toContain("Showing 8 of 10");
   });
 
-  it("a file changed by hand still can't put more than the caps into a turn", async () => {
+  it("keeps the hint compact while exposing full file contents", async () => {
     await clear();
     const many = Array.from({ length: 12 }, (_, i) => ({ id: `s${i}`, name: `Hand ${i} ${"n".repeat(200)}`, when: `line\nbreak ${"w".repeat(500)}`, body: "b".repeat(SKILL_LIMITS.body * 2), on: true, createdAt: 1, updatedAt: 1 }));
     writeFileSync(path.join(dataDir, "skills", "ana.json"), JSON.stringify({ skills: [...many, { id: 7 }, null, "x"] }));
     const all = await listSkills("ana");
     expect(all).toHaveLength(12);
     const lines = skillLines(all, "folder").split("\n");
-    expect(lines).toHaveLength(1 + SKILL_LIMITS.perTurn);
+    expect(lines).toHaveLength(1 + SKILL_LIMITS.promptHints);
     for (const l of lines.slice(1)) expect(l.length).toBeLessThanOrEqual(SKILL_LIMITS.name + SKILL_LIMITS.when + 100);
     const files = Object.values(skillFiles(all));
-    expect(files).toHaveLength(SKILL_LIMITS.perTurn);
-    for (const f of files) expect(f).toHaveLength(SKILL_LIMITS.body + 1);
+    expect(files).toHaveLength(12);
+    for (const f of files) expect(f).toHaveLength(SKILL_LIMITS.body * 2 + 1);
     const dock = await dockTurn();
     await dock.end();
-    expect(dock.job.user.match(/\[Skill "/g)).toHaveLength(SKILL_LIMITS.perTurn);
+    expect(dock.job.user.match(/\[Skill "/g)).toHaveLength(SKILL_LIMITS.promptHints);
     // Leave the hand-edited file out of subsequent write tests.
     writeFileSync(path.join(dataDir, "skills", "ana.json"), JSON.stringify({ skills: [] }));
   });
 
-  it("an account keeps thirty", async () => {
+  it("can open the 9th, 31st and 101st skills by ID beyond the initial prompt", async () => {
     await clear();
-    for (let i = 1; i <= SKILL_LIMITS.perAccount; i++) await add({ name: `Kept ${i}`, when: `When ${i}`, body: "x" });
-    expect((await call(me, "/api/skills", "POST", { name: "One more", when: "Never", body: "x" })).body).toEqual({ error: "An account keeps up to 30 skills. Delete one first." });
+    const { addSkill } = await import("./lib/skills");
+    const saved = [];
+    for (let i = 1; i <= 101; i++) saved.push(await addSkill("ana", { name: `Kept ${i}`, when: "Write", body: `Body ${i}` }));
     expect((await call(me, "/api/skills", "POST", { name: "kept 1!", when: "Again", body: "x" })).status).toBe(400);
-    expect(await mine()).toHaveLength(SKILL_LIMITS.perAccount);
-  });
+    const dock = await dockTurn();
+    expect(dock.job.user).toContain("Showing 8 of 101");
+    for (const i of [9, 31, 101]) {
+      const id = "skill:" + saved[i - 1]!.id;
+      expect(JSON.parse((await tool(dock.token, "skill_read", { name: id })).text).text).toBe(`Body ${i}`);
+      expect(JSON.parse((await tool(fullKey, "context_get", { id })).text).text).toBe(`Body ${i}`);
+    }
+    const discovery = (await rpc(fullKey, "server/discover")).result;
+    expect(discovery).toMatchObject({ capabilities: { extensions: { "io.modelcontextprotocol/skills": {} } } });
+    expect((await rpc(dock.token, "skills/list"))).toHaveProperty("error");
+    type Metadata = { uri: string; frontmatter: { description: string }; resources: { size: number; digest: string }[] };
+    const skills: Metadata[] = [];
+    let cursor;
+    do {
+      const page = (await rpc(fullKey, "skills/list", { cursor })).result as { nextCursor?: string; skills: Metadata[] };
+      skills.push(...page.skills);
+      cursor = page.nextCursor;
+    } while (cursor);
+    const skill = skills.find(s => s.frontmatter.description.startsWith("Kept 101 "))!;
+    const uri = skill.uri;
+    expect((await rpc(fullKey, "skills/get", { uri })).result).toMatchObject({ skill });
+    const text = ((await rpc(fullKey, "resources/read", { uri })).result as { contents: { text: string }[] }).contents[0]!.text;
+    expect(text).toContain("Body 101");
+    expect(skill.resources[0]).toMatchObject({ size: Buffer.byteLength(text), digest: "sha256:" + createHash("sha256").update(text).digest("hex") });
+    await dock.end();
+    await call(me, "/api/skills/" + saved[100]!.id, "PATCH", { on: false });
+    expect((await tool(fullKey, "context_get", { id: "skill:" + saved[100]!.id })).error).toBe(true);
+    expect(await rpc(fullKey, "resources/read", { uri })).toMatchObject({ error: { code: -32602 } });
+  }, 60_000);
 });
 
 describe("the text for a job with no folder (later lanes)", () => {
-  it("is the picked skills under their label, cut at what project instructions hold, and empty when none is picked", async () => {
+  it("includes all explicitly picked skills in selection order and is empty when none is picked", async () => {
     await clear();
     const a = await add({ name: "Long one", when: "When scripting", body: "a".repeat(SKILL_LIMITS.body), place: "editor.script" });
     const b = await add({ name: "Second", when: "When scripting", body: "b".repeat(SKILL_LIMITS.body), place: "editor.script" });
@@ -490,9 +505,8 @@ describe("the text for a job with no folder (later lanes)", () => {
     const one = await skillText("ana", [b.id]);
     expect(one).toContain(`[Skill "Second"]\nbbb`);
     expect(one).not.toContain("Long one");
-    const both = await skillText("ana", [a.id, b.id]);
-    expect(both).toHaveLength(INSTRUCTIONS_MAX);
-    expect(both.endsWith("\n…[shortened]")).toBe(true);
+    const both = await skillText("ana", [b.id, a.id]);
+    expect(both).toContain("b".repeat(SKILL_LIMITS.body) + '\n\n[Skill "Long one"]\n' + "a".repeat(SKILL_LIMITS.body));
   });
 });
 

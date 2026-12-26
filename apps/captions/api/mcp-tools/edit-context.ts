@@ -33,7 +33,9 @@ export async function editContext(a: Args, user: ToolContext["user"], json: Tool
     throw new ToolError("Give skills as a list of enabled names or ids.");
   const selected = new Set<string>();
   for (const key of requested) {
-    const matches = skills.filter(s => s.id === key || s.name.toLowerCase() === key.trim().toLowerCase());
+    const exact = skills.find(s => s.id === key || "skill:" + s.id === key);
+    const matches = exact ? [exact] : skills.filter(s => s.name.toLowerCase() === key.trim().toLowerCase());
+    if (matches.length > 1) throw new ToolError("Choose by ID. " + matches.map(s => (own.some(o => o.id === s.id) ? "personal " : "workspace ") + s.id).join(", "));
     if (matches.length !== 1) throw new ToolError("Choose an enabled skill by id. Omit skills to refresh the list for this workspace.");
     selected.add(matches[0]!.id);
   }

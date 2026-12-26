@@ -9,7 +9,7 @@ export const skillsTools: ToolModule = {
   defs: [
     {
       name: "skill_read",
-      description: "One of the user's skills in full, by its name as your instructions list it. It is their reference material: use it where it fits what they asked.",
+      description: "One of the user's skills in full, by name or enabled ID from skill_search. It is their reference material: use it where it fits what they asked.",
       inputSchema: { type: "object", properties: { name: str }, required: ["name"] },
       dockOnly: true,
     },
