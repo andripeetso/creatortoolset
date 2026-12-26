@@ -1,4 +1,6 @@
-import { chatReferences, keepReferences, savedReferences, type Scope as ReferenceScope } from "./lib/creative-references";
+import { finishReferences, preserveAttachment } from "./lib/reference-media";
+import type { ContextItem } from "../contracts/creative-context";
+import { chatReferences, keepReferences, type Scope as ReferenceScope } from "./lib/creative-references";
 import { Hono, type Context } from "hono";
 import { footageProfile, workspaceContext, workspaceOf } from "./lib/workshop/context";
 import { createHash, randomUUID } from "node:crypto";
@@ -3272,6 +3274,7 @@ setWaitedFor((username) => {
 
 // a dropped file is whole: the messages that carry it stop saying it uploads, and a turn waiting for it may start
 onFileIn.push((username, file) => {
+  void finishReferences(username, "file:" + file.id).catch(() => console.warn("[assistant] Could not archive an uploaded reference"));
   let changed = false;
   for (const m of everyChat(load(username)).flat())
     for (const f of m.files ?? [])
@@ -3329,8 +3332,11 @@ function addsWait(adds: AssistantAdd[], now: Map<string, AddNow>): AssistantMess
 
 // a Media Library upload is in: an ask of its sender's that waits on it looks again (pump reads the upload itself)
 onUploadDone.push((id) => {
-  const by = (libraryDb().prepare("SELECT created_by FROM uploads WHERE id = ?").get(id) as { created_by: string } | undefined)?.created_by;
+  const upload = libraryDb().prepare("SELECT created_by, library_id FROM uploads WHERE id=?").get(id) as
+    { created_by: string; library_id: string } | undefined;
+  const by = upload?.created_by, library = upload?.library_id;
   if (by && Object.keys(load(by).held ?? {}).length) void pump(by);
+  if (by && library) void finishReferences(by, "intake:" + library + ":" + id).catch(() => console.warn("[assistant] Could not attach a Media Library reference"));
 });
 
 var _pumping: Map<string, { again: boolean; done?: Promise<void> }> | undefined;
@@ -4305,11 +4311,13 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
   const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, status: "thinking", ai: aiOf(replyRoute) };
   chat.messages.push(...(again ? [] : [asked]), reply);
   if (!again && !input.resumeOf) {
-    const refs = chatReferences(asked, input.pasted);
+    const refs = chatReferences(asked, input.pasted, chat.edit).filter(r => r.kind !== "observation");
     if (refs.length) {
       try {
         const pictures = new Map(images.map((im, i) => ["image:" + im.id, input.images[i]!]));
-        keepReferences({ username: u.username, workspace: ws ?? "" }, refs, undefined, { chat: chat.id, message: asked.id }, pictures);
+        const scope = { username: u.username, workspace: ws ?? "" };
+        const saved = keepReferences(scope, refs, undefined, { chat: chat.id, message: asked.id }, pictures);
+        for (const item of saved) void preserveAttachment(scope, item);
       } catch {
         console.warn("[assistant] Could not index references for message", asked.id);
       }
@@ -5039,9 +5047,26 @@ function dropChats(username: string, ids: ReadonlySet<string>): void {
       runsOf(username).get(m.id)?.abort();
     }
   }
-  for (const fid of dropFiles) void removeFile(username, fid).catch(() => {});
+  for (const fid of dropFiles) void finishReferences(username, "file:" + fid).then(() => removeFile(username, fid)).catch(() => {});
   save(username);
   void pump(username);
+}
+
+/** Read the creator's words directly from retained messages. A remark doesn't become a permanent rule. */
+export function retainedObservations(scope: ReferenceScope, belongs: (id?: string) => boolean): ContextItem[] {
+  const conv = load(scope.username);
+  const found = new Map<string, ContextItem>();
+  for (const chat of [conv, ...(conv.past ?? [])]) {
+    if (!chat.id || !belongs(chat.workspace)) continue;
+    for (const m of chat.messages) {
+      if (found.has(m.id) || m.pasted?.length || m.role !== "user" || m.internal || m.task || m.woke || m.resumeOf) continue;
+      const [observation] = chatReferences(m, [], chat.edit);
+      if (observation?.kind !== "observation") continue;
+      found.set(m.id, { ...observation, id: "observation:" + m.id, revision: 1, origin: "chat", updated: m.at,
+        capture: { chat: chat.id, message: m.id } });
+    }
+  }
+  return [...found.values()];
 }
 
 /** Recover links and attachments supplied before indexing was available.
@@ -5049,18 +5074,17 @@ function dropChats(username: string, ids: ReadonlySet<string>): void {
 export function importChatReferences(scope: ReferenceScope, belongs: (id?: string) => boolean) {
   const { username } = scope;
   const conv = load(username);
-  const indexed = new Set(savedReferences(scope).map(r => r.capture?.message));
   let added = 0, missing = 0;
   for (const chat of [conv, ...(conv.past ?? [])]) {
     if (!chat.id || !belongs(chat.workspace)) continue;
     for (const m of chat.messages) {
-      if (m.role !== "user" || m.task || m.internal || m.woke || m.resumeOf || indexed.has(m.id)) continue;
+      if (m.role !== "user" || m.task || m.internal || m.woke || m.resumeOf) continue;
       let pasted: AssistantPaste[] = [];
       if (m.pasted?.length && UUID.test(m.id)) {
         try { pasted = JSON.parse(readFileSync(pasteFile(username, m.id), "utf8")); }
         catch { missing += m.pasted.length; }
       }
-      const refs = chatReferences(m, pasted);
+      const refs = chatReferences(m, pasted, chat.edit).filter(r => r.kind !== "observation");
       if (!refs.length) continue;
       const pictures = new Map<string, { type: string; bytes: Buffer }>();
       for (const im of m.images ?? []) {
@@ -5068,9 +5092,11 @@ export function importChatReferences(scope: ReferenceScope, belongs: (id?: strin
         if (found) pictures.set("image:" + im.id, { type: found.type, bytes: readFileSync(found.file) });
         else missing++;
       }
-      keepReferences(scope, refs, undefined, { chat: chat.id, message: m.id }, pictures);
-      indexed.add(m.id);
-      added += refs.length;
+      const saved = keepReferences(scope, refs, undefined, { chat: chat.id, message: m.id }, pictures);
+      for (const [i, item] of saved.entries()) {
+        if (item.receipt === "created") added++;
+        if (item.source === refs[i].source) void preserveAttachment(scope, item);
+      }
     }
   }
   return { added, missing };
