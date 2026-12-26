@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { CircleCheck, Link2, Send, X, type LucideIcon } from "lucide-react";
+import { CalendarDays, CircleCheck, Link2, Send, X, type LucideIcon } from "lucide-react";
 import type { Piece, PieceItem, PostHint } from "@contracts/library";
 import { PLATFORMS } from "@contracts/connectors";
 import { Button } from "@/components/ui/button";
@@ -178,7 +178,12 @@ export function PostsCard({
       {(posts.length > 0 || adding || hinting || (video && !readOnly)) && (
         <>
           {video && item.versionId && !readOnly && (
-            <PublishRow key={item.versionId} libraryId={libraryId} pieceId={piece.id} itemId={item.id} versionId={item.versionId} text={text} disabled={locked} />
+            <div className="space-y-2">
+              {!locked && <Button size="sm" variant="outline" asChild>
+                <a href={"/finals/social/calendar?item=" + encodeURIComponent(item.id) + "&version=" + encodeURIComponent(item.versionId)}><CalendarDays /> Schedule</a>
+              </Button>}
+              <PublishRow key={item.versionId} libraryId={libraryId} pieceId={piece.id} itemId={item.id} versionId={item.versionId} text={text} disabled={locked} />
+            </div>
           )}
           {posts.map((p) => (
             <div key={p.id} className="flex items-center gap-2 text-sm">

@@ -1,0 +1,153 @@
+import type { Publication, PublishAccount, Trial } from "./publish";
+
+/** Visible in the destination picker even when a read-only connector exists. */
+export const unavailableDestinations = ["TikTok", "YouTube Shorts", "Threads", "LinkedIn", "Pinterest", "X"] as const;
+export const destinationName = (a: Pick<PublishAccount, "platform" | "handle">) =>
+  (a.platform === "instagram" ? "Instagram" : "Facebook") + " · @" + a.handle;
+
+export interface SocialVideo {
+  libraryId: string;
+  pieceId: string;
+  title: string;
+  itemId: string;
+  label: string;
+  versionId: string;
+  caption: string;
+  winner: number;
+}
+export interface Plan {
+  itemId: string;
+  versionId: string;
+  account: string;
+  caption: string;
+  trial?: Trial;
+  at: number;
+}
+export interface CalendarPost extends Omit<Publication, "state"> {
+  state: Publication["state"] | "scheduled" | "cancelled";
+  title: string;
+  label: string;
+  versionId: string;
+  caption: string;
+  mediaId?: string;
+  revision?: string;
+}
+export interface RuleInput {
+  account: string;
+  keywords: string;
+  message: string;
+  post: string;
+  enabled: boolean;
+}
+export interface ReplyRule extends Omit<RuleInput, "enabled"> {
+  id: string;
+  since: number | null;
+  revision: string;
+  checked: number | null;
+  error: string | null;
+  sent: number;
+  failed: number;
+  lastError: string | null;
+  lastSent: number | null;
+}
+export interface SocialHome {
+  accounts: PublishAccount[];
+  videos: SocialVideo[];
+  posts: CalendarPost[];
+  rules: ReplyRule[];
+}
+export interface RecentPost {
+  id: string;
+  title: string;
+  url?: string;
+}
+export interface Sample {
+  text: string;
+  source: "comment" | "message";
+}
+export interface Topic {
+  question: string;
+  comments: number;
+  messages: number;
+  idea: string;
+}
+export interface Audience {
+  topics: Topic[];
+  comments: number;
+  messages: number;
+  warnings: string[];
+}
+export interface TrialStats {
+  id: string;
+  views?: number;
+  reach?: number;
+  saved?: number;
+  shares?: number;
+  watchMs?: number;
+  error?: string;
+}
+export interface AdResult {
+  id: string;
+  name: string;
+  account: string;
+  currency: string;
+  spend: number;
+  impressions: number;
+  purchases: number;
+  value?: number;
+  video?: string;
+  mediaId?: string;
+}
+export interface AdReport {
+  rows: AdResult[];
+  warnings: string[];
+}
+
+const words = (text: string) =>
+  text
+    .normalize("NFKC")
+    .toLowerCase()
+    .match(/[\p{L}\p{N}\p{M}]+/gu) ?? [];
+export function matchesComment(keywords: string, comment: string): boolean {
+  const line = " " + words(comment).join(" ") + " ";
+  return keywords.split(",").some((k) => {
+    const phrase = words(k).join(" ");
+    return !!phrase && line.includes(" " + phrase + " ");
+  });
+}
+
+/** Cluster similar questions locally. Keep the original wording for the creator to judge. */
+export function questionIdeas(samples: Sample[]): Topic[] {
+  const groups: { terms: Set<string>; topic: Topic }[] = [];
+  const filler = new Set(
+    "i am is a an are was the my me we it this that to of at for you your can could how what when where why which do does did would should please with in on and or".split(
+      " ",
+    ),
+  );
+  for (const { text, source } of samples) {
+    const line = text
+      .split(/(?<=[.!?？])\s+|\n/u)
+      .map((x) => x.trim())
+      .find((s) => /[?？]/u.test(s) || /^(how|why|when|can|could|do|what|where|which|should|is|are)\b/i.test(s));
+    if (!line) continue;
+    const terms = new Set(words(line).filter((w) => !filler.has(w)));
+    if (!terms.size) continue;
+    let match = groups.find((g) => {
+      let common = 0;
+      for (const t of terms) if (g.terms.has(t)) common++;
+      return common >= Math.max(g.terms.size, terms.size) * 0.6;
+    });
+    if (!match) {
+      const angle = /^how\b/i.test(line)
+        ? "Show the steps"
+        : /^(can|should|is|are)\b/i.test(line)
+          ? "Explain when it works and when to skip it"
+          : "Answer with a real example";
+      match = { terms, topic: { question: line, comments: 0, messages: 0, idea: angle + " — “" + line + "”" } };
+      groups.push(match);
+    }
+    if (source === "comment") match.topic.comments++;
+    else match.topic.messages++;
+  }
+  return groups.map((g) => g.topic).sort((a, b) => b.comments + b.messages - a.comments - a.messages);
+}

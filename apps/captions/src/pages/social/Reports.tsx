@@ -1,0 +1,296 @@
+import { useState } from "react";
+import { Link, useNavigate } from "react-router";
+import { RefreshCw, Star } from "lucide-react";
+import type { AdReport, AdResult, Audience, SocialVideo, Topic, TrialStats } from "@contracts/social";
+import { Button } from "@/components/ui/button";
+import { canChange, useMe } from "@/lib/auth";
+import { patchPieceItem } from "@/lib/library";
+import { undoable } from "@/lib/undo";
+import { createSession, sessionPath } from "@/lib/workshop";
+import { Alert, base, card, input, muted, useAction, useReport, when, type Panel } from "./shared";
+
+const explain = {
+  audience: "Questions from recent comments and inbox conversations, grouped by wording. Start a draft from any idea.",
+  ads: "Last 30 days for the connected Page. Meta counts attributed purchases, which can include repeat customers.",
+  trials: "Test different openings by scheduling versions of the same Finals piece as trials. Compare results at similar ages.",
+};
+
+export function Reports(props: Panel & { page: keyof typeof explain }) {
+  const { page, account } = props;
+  const report = useReport<Audience | AdReport | TrialStats[]>("/" + page + "?account=" + encodeURIComponent(account));
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between gap-3">
+        <p className={muted}>{explain[page]}</p>
+        <Button size="sm" variant="outline" disabled={report.busy} onClick={report.refresh}>
+          <RefreshCw /> {report.busy ? "Reading…" : "Refresh"}
+        </Button>
+      </div>
+      <Alert error={report.error} />
+      {report.data && !Array.isArray(report.data) && report.data.warnings.map((w) => <Alert key={w} error={w} />)}
+      {report.data &&
+        (Array.isArray(report.data) ? (
+          <Trials {...props} report={report.data} />
+        ) : "topics" in report.data ? (
+          <Ideas report={report.data} />
+        ) : (
+          <Ads report={report.data} {...props} />
+        ))}
+    </div>
+  );
+}
+
+function Ideas({ report }: { report: Audience }) {
+  const navigate = useNavigate();
+  const write = canChange(useMe(), "workshop");
+  const draft = useAction();
+  const [filter, setFilter] = useState("all");
+  const topics = report.topics.filter(
+    (t) => filter === "all" || (filter === "recurring" ? t.comments + t.messages > 1 : filter === "comments" ? t.comments : t.messages),
+  );
+  function create(t: Topic) {
+    void draft.run(
+      () => createSession({ title: t.question.slice(0, 100), notes: t.idea + "\n" + t.comments + " comments · " + t.messages + " messages" }),
+      (s) => navigate(sessionPath(s.id)),
+    );
+  }
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="mr-auto text-sm">
+          {report.comments} comments · {report.messages} inbound messages
+        </p>
+        <select aria-label="Question filter" className={input + " sm:w-auto"} value={filter} onChange={(e) => setFilter(e.target.value)}>
+          <option value="all">All questions</option>
+          <option value="recurring">Recurring questions</option>
+          <option value="comments">In comments</option>
+          <option value="messages">In messages</option>
+        </select>
+      </div>
+      <Alert error={draft.error} />
+      {!topics.length && <p className={card}>No questions found in this sample.</p>}
+      <div className="grid gap-3 md:grid-cols-2">
+        {topics.map((t) => (
+          <article key={t.question} className={card}>
+            <p className={muted}>
+              {t.comments} comments · {t.messages} messages
+            </p>
+            <h2 className="break-words font-medium">{t.question}</h2>
+            <p className={"break-words " + muted}>{t.idea}</p>
+            {write && (
+              <Button size="sm" variant="outline" disabled={draft.busy} onClick={() => create(t)}>
+                Start in Content Workshop
+              </Button>
+            )}
+          </article>
+        ))}
+      </div>
+    </>
+  );
+}
+
+const metrics = { views: "Views", reach: "Reach", watchMs: "Avg. watch", saved: "Saves", shares: "Shares" };
+type Metric = keyof typeof metrics;
+const number = (n?: number) => (n === undefined ? "—" : n.toLocaleString());
+function Trials({ account, home, report, editable, refresh }: Panel & { report: TrialStats[] }) {
+  const [metric, setMetric] = useState<Metric>("views");
+  const [piece, setPiece] = useState("");
+  const mark = useAction();
+  const posts = home.posts.filter((p) => p.account === account && p.trial && p.state !== "cancelled");
+  const pieces = new Map(home.videos.map((v) => [v.pieceId, v.title]));
+  const groups = [...pieces].filter(([id]) =>
+    piece ? id === piece : posts.some((p) => home.videos.some((v) => v.itemId === p.itemId && v.pieceId === id)),
+  );
+  function winner(v: SocialVideo) {
+    const previous = home.videos.find((i) => i.pieceId === v.pieceId && i.winner);
+    void mark.run(
+      () => patchPieceItem(v.libraryId, v.pieceId, v.itemId, { winner: true }),
+      () => {
+        refresh();
+        undoable("Winner changed", () => patchPieceItem(v.libraryId, v.pieceId, previous?.itemId ?? v.itemId, { winner: !!previous }).then(refresh));
+      },
+    );
+  }
+  return (
+    <>
+      <div className="flex flex-wrap gap-2">
+        <select aria-label="Piece to test" value={piece} className={input + " sm:w-auto sm:max-w-sm"} onChange={(e) => setPiece(e.target.value)}>
+          <option value="">All tested pieces</option>
+          {[...pieces].map(([id, name]) => (
+            <option key={id} value={id}>
+              {name}
+            </option>
+          ))}
+        </select>
+        <select aria-label="Rank by" value={metric} className={input + " sm:w-auto"} onChange={(e) => setMetric(e.target.value as Metric)}>
+          {Object.entries(metrics).map(([k, label]) => (
+            <option key={k} value={k}>
+              Rank by {label.toLowerCase()}
+            </option>
+          ))}
+        </select>
+      </div>
+      <Alert error={mark.error} />
+      {!groups.length && (
+        <p className={card}>
+          Choose a piece above to schedule your first trial, or{" "}
+          <Link className="underline" to="/finals">
+            add versions in Finals
+          </Link>
+          .
+        </p>
+      )}
+      {groups.map(([id, title]) => {
+        const videos = home.videos.filter((v) => v.pieceId === id);
+        const rows = videos
+          .flatMap((v) => {
+            const trials = posts.filter((p) => p.itemId === v.itemId && p.versionId === v.versionId);
+            return (trials.length ? trials : [undefined]).map((p) => ({
+              v,
+              p,
+              stats: report.find((r) => r.id === p?.mediaId),
+            }));
+          })
+          .sort((a, b) => (b.stats?.[metric] ?? -1) - (a.stats?.[metric] ?? -1));
+        const top = rows[0]?.stats?.[metric];
+        const runnerUp = rows.find((r) => r.v.itemId !== rows[0]?.v.itemId)?.stats?.[metric];
+        return (
+          <section className={card} key={id}>
+            <Link to={"/finals/" + id} className="font-semibold hover:underline">
+              {title}
+            </Link>
+            {rows.map(({ v, p, stats }, i) => (
+              <div key={p?.id ?? v.itemId} className="flex flex-wrap items-center gap-4 border-t pt-3">
+                <div className="min-w-40 flex-1 space-y-1">
+                  <h3 className="font-medium">
+                    {v.label}
+                    {!!v.winner && " · Winner"}
+                  </h3>
+                  {i === 0 && top !== undefined && runnerUp !== undefined && top > runnerUp && (
+                    <p className="text-sm text-emerald-600">Leading on {metrics[metric].toLowerCase()}</p>
+                  )}
+                  {p && (
+                    <p className={muted}>
+                      {p.url ? (
+                        <a className="underline" target="_blank" rel="noreferrer" href={p.url}>
+                          View Reel
+                        </a>
+                      ) : p.state === "done" ? (
+                        "Published"
+                      ) : (
+                        p.state
+                      )}{" "}
+                      · {when(p.at)}
+                    </p>
+                  )}
+                  <Alert error={stats?.error ?? (p?.state === "done" && !p.mediaId ? "Instagram did not return a media ID for this trial." : p?.error)} />
+                </div>
+                {p?.state === "done" && (
+                  <dl className="flex flex-wrap gap-4">
+                    {(Object.keys(metrics) as Metric[]).map((k) => (
+                      <div key={k}>
+                        <dt className="text-xs text-muted-foreground">{metrics[k]}</dt>
+                        <dd className="tabular-nums">
+                          {k === "watchMs" && stats?.watchMs !== undefined ? (stats.watchMs / 1000).toFixed(1) + "s" : number(stats?.[k])}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                )}
+                {editable && (!p || p.state === "failed") && (
+                  <Button asChild size="sm" variant="outline">
+                    <Link to={base + "calendar?" + new URLSearchParams({ item: v.itemId, version: v.versionId, trial: "manual", account })}>
+                      Schedule trial
+                    </Link>
+                  </Button>
+                )}
+                {editable && !v.winner && p?.state === "done" && (
+                  <Button size="sm" variant="outline" disabled={mark.busy} onClick={() => winner(v)}>
+                    <Star /> Mark winner
+                  </Button>
+                )}
+              </div>
+            ))}
+          </section>
+        );
+      })}
+    </>
+  );
+}
+
+function byVideo(rows: AdResult[]) {
+  const grouped = new Map<string, AdResult>();
+  for (const row of rows) {
+    const id = row.currency + "/" + (row.video || row.mediaId || "ad-" + row.id);
+    const sum = grouped.get(id);
+    if (!sum) {
+      grouped.set(id, { ...row, id });
+      continue;
+    }
+    sum.spend += row.spend;
+    sum.impressions += row.impressions;
+    sum.purchases += row.purchases;
+    sum.value = sum.value === undefined || row.value === undefined ? undefined : sum.value + row.value;
+    sum.name = "Multiple ads";
+    if (sum.account !== row.account) sum.account = "Multiple accounts";
+  }
+  return [...grouped.values()].sort((a, b) => b.purchases - a.purchases);
+}
+function Ads({ report, home }: Panel & { report: AdReport }) {
+  const [group, setGroup] = useState(true);
+  const rows = group ? byVideo(report.rows) : report.rows;
+  if (!rows.length) return <p className={card}>No ads matched this Page over the last 30 days.</p>;
+  return (
+    <section className={card}>
+      <div className="flex gap-2">
+        <Button size="sm" variant={group ? "default" : "outline"} onClick={() => setGroup(true)}>
+          By creative
+        </Button>
+        <Button size="sm" variant={group ? "outline" : "default"} onClick={() => setGroup(false)}>
+          By ad
+        </Button>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-right text-sm tabular-nums">
+          <thead className="text-muted-foreground">
+            <tr>
+              {["Creative", "Impressions", "Spend", "Purchases", "Cost / purchase", "Revenue", "ROAS"].map((h) => (
+                <th className="whitespace-nowrap px-2 py-3 font-medium first:text-left" key={h}>
+                  {h}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => {
+              const post = home.posts.find((p) => p.mediaId && (p.mediaId === r.mediaId || p.mediaId === r.video));
+              const money = (n: number) => n.toLocaleString(undefined, { style: "currency", currency: r.currency });
+              return (
+                <tr key={r.id} className="border-t [&>td]:whitespace-nowrap [&>td]:p-2">
+                  <td className="text-left">
+                    {post?.url ? (
+                      <a className="underline" href={post.url} target="_blank" rel="noreferrer">
+                        {post.title} · {post.label}
+                      </a>
+                    ) : (
+                      r.name
+                    )}
+                    <p className="text-xs text-muted-foreground">
+                      {r.account} · {r.video ? "Video " + r.video : r.mediaId || r.name}
+                    </p>
+                  </td>
+                  <td>{number(r.impressions)}</td>
+                  <td>{money(r.spend)}</td>
+                  <td>{number(r.purchases)}</td>
+                  <td>{r.purchases ? money(r.spend / r.purchases) : "—"}</td>
+                  <td>{r.value === undefined ? "—" : money(r.value)}</td>
+                  <td>{r.value !== undefined && r.spend ? (r.value / r.spend).toFixed(2) + "×" : "—"}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}

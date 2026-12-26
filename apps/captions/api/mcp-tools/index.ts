@@ -8,6 +8,7 @@ import { designTools } from "./designs";
 import { motionTools } from "./motion";
 import { editorTools } from "./editor";
 import { editorAgentTools } from "./editor-agent";
+import { socialTools } from "./social";
 import { finalsTools } from "./finals";
 import { foldersTools } from "./folders";
 import { documentaryTools } from "./documentary";
@@ -22,7 +23,7 @@ import type { ToolDef, ToolModule } from "./types";
 import { workshopTools } from "./workshop";
 
 /** The tools kept in their own files, in the order the AI lists them (after api/mcp.ts's own). */
-export const MODULES: ToolModule[] = [workshopTools, analyzerTools, channelsTools, libraryTools, documentaryTools, foldersTools, editorTools, editorAgentTools, sandboxTools, animatorTools, designTools, motionTools, reviewTools, finalsTools, captionsTools, notesTools, memoryTools, skillsTools, chatsTools, nleTools];
+export const MODULES: ToolModule[] = [workshopTools, analyzerTools, channelsTools, libraryTools, documentaryTools, foldersTools, editorTools, editorAgentTools, sandboxTools, animatorTools, designTools, motionTools, reviewTools, finalsTools, socialTools, captionsTools, notesTools, memoryTools, skillsTools, chatsTools, nleTools];
 
 /**
  * Clean MCP tool domains:
@@ -220,6 +221,10 @@ export const TOOL_DOMAIN_MAP: Readonly<Record<string, ToolDomain>> = {
   finals_piece_update: "finals",
   finals_piece_trash: "finals",
   finals_publish: "finals",
+  finals_calendar: "finals",
+  finals_schedule: "finals",
+  finals_reply_rule: "finals",
+  finals_social_report: "finals",
 
   // notes (Video Notes)
   notes_get: "notes",

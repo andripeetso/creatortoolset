@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Piece } from "../../contracts/library";
 import type { PublishView } from "../../contracts/publish";
+import type { SocialHome } from "../../contracts/social";
 
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "publish-"));
 process.env.DATA_DIR = dir;
@@ -16,6 +17,7 @@ const { blobs, libraryDb } = await import("./db");
 const { indexAsset } = await import("./query");
 const { addToFinals } = await import("./finals");
 const { settleStoppedPublishes } = await import("./publish");
+const { dispatchDue, checkReplies } = await import("./social");
 const { saveAccounts, patchAccount } = await import("../lib/connectors/store");
 const { PACE } = await import("../lib/connectors/publish");
 PACE.pollMs = 1;
@@ -291,5 +293,103 @@ describe("publishing a Finals video", () => {
     } finally {
       patchAccount("ana", "facebook:pg1", { handle: "tinypage" });
     }
+  });
+});
+
+describe("social calendar", () => {
+  const root = "/api/library/social";
+  const home = async () => (await (await call(root)).json()) as SocialHome;
+  const account = "instagram:ig1";
+  it("schedules different destinations atomically, then sends the due trial once even with competing workers", async () => {
+    process.env.PUBLIC_ORIGIN = "https://studio.example.com";
+    const seen = meta();
+    const f = await final();
+    const { id: itemId, versionId } = f.piece.items[0]!;
+    const at = Date.now() + 60000;
+    const plan = { itemId, versionId, at, account, caption: "Trial hook", trial: "manual" };
+    const fb = { ...plan, account: "facebook:pg1", at: at + 60000, caption: "Page hook", trial: undefined };
+    const submit = (plans: unknown[]) => call(root + "/schedule", { plans });
+    expect((await submit([plan, { ...fb, trial: "auto" }])).status).toBe(400);
+    expect((await submit([plan, { ...fb, account: "tiktok:tt1" }])).status).toBe(400);
+    expect((await submit([plan, plan])).status).toBe(400);
+    expect((await home()).posts.filter((p) => p.itemId === itemId)).toHaveLength(0);
+    expect((await submit([plan, fb])).status).toBe(200);
+    const view = await home();
+    expect(view.accounts.map((a) => a.key)).not.toContain("tiktok:tt1");
+    const page = view.posts.find((p) => p.itemId === itemId && p.account === fb.account)!;
+    expect(page.caption).toBe("Page hook");
+    const edit = { id: page.id, revision: page.revision };
+    expect((await call(root + "/cancel", edit, nico)).status).toBe(400);
+    expect((await call(root + "/schedule", { ...edit, plans: [{ ...fb, at: at + 10000 }] })).status).toBe(200);
+    expect((await call(root + "/cancel", edit)).status).toBe(400);
+    const changed = (await home()).posts.find((p) => p.id === page.id)!;
+    expect(changed.at).toBe(at + 10000);
+    expect((await call(root + "/cancel", { ...edit, revision: changed.revision })).status).toBe(200);
+    await dispatchDue(at - 1);
+    expect(seen).toHaveLength(0);
+    await Promise.all([dispatchDue(at), dispatchDue(at)]);
+    await settled(f.at);
+    await dispatchDue(at + 90000);
+    expect(seen.filter((r) => r.url.endsWith("media_publish"))).toHaveLength(1);
+    expect(seen.find((r) => r.url.endsWith("/media"))?.body).toMatchObject({ caption: "Trial hook", trial_params: { graduation_strategy: "MANUAL" } });
+    expect((await home()).posts.filter((p) => p.itemId === itemId)).toMatchObject([{ state: "done", mediaId: "post1" }, { state: "cancelled" }]);
+    expect(await (await call(root, undefined, nico)).text()).not.toContain(itemId);
+  });
+
+  it("does not send if publishing permission was revoked after scheduling", async () => {
+    const seen = meta();
+    const f = await final();
+    const { id: itemId, versionId } = f.piece.items[0]!;
+    const at = Date.now() + 60000;
+    const plans = [{ itemId, versionId, at, account, caption: "Hook" }];
+    expect((await call(root + "/schedule", { plans })).status).toBe(200);
+    patchAccount("ana", account, { publishingPermission: "missing" });
+    try {
+      await dispatchDue(at);
+      expect(seen).toHaveLength(0);
+      expect((await home()).posts.find((p) => p.itemId === itemId)).toMatchObject({ state: "failed", error: expect.stringContaining("publishing") });
+    } finally {
+      patchAccount("ana", account, { publishingPermission: "granted" });
+    }
+  });
+
+  it("refuses a changed video at dispatch", async () => {
+    const seen = meta();
+    const f = await final();
+    const other = await final();
+    const { id: itemId, versionId } = f.piece.items[0]!;
+    const at = Date.now() + 50000;
+    expect((await call(root + "/schedule", { plans: [{ itemId, versionId, account, at, caption: "" }] })).status).toBe(200);
+    libraryDb().prepare("UPDATE piece_items SET version_id=? WHERE id=?").run(other.piece.items[0]!.versionId!, itemId);
+    await dispatchDue(at);
+    expect(seen).toHaveLength(0);
+    expect((await home()).posts.find((p) => p.itemId === itemId)?.state).toBe("failed");
+  });
+
+  it("matches only new whole keywords, prioritizes pinned posts and never repeats a lost reply", async () => {
+    const incoming = (id: string, text: string, at = Date.now() + 1000, author = "other") =>
+      ({ id, text, timestamp: new Date(at).toISOString(), from: { id: author } });
+    const seen = meta((url, b) => {
+      if (url.includes("/me?")) return { id: "pg1" };
+      if (url.includes("/ig1/media?")) return { data: [{ id: "reel", comments: { data: [
+        incoming("before", "Guide", 1), incoming("own", "Guide", Date.now() + 5000, "ig1"), incoming("partial", "Guidelines"),
+        incoming("one", "Hi, GUIDE!"), incoming("two", "guide"),
+      ] } }] };
+      if (url.includes("/messages?")) return (b.recipient as { comment_id: string }).comment_id === "two" ? new Error("lost") : { message_id: "m" };
+    });
+    const rule = { account, post: "", keywords: "guide, tips", message: "General", enabled: true };
+    expect((await call(root + "/rules", { rule })).status).toBe(200);
+    expect((await call(root + "/rules", { rule: { ...rule, post: "reel", message: "For this reel" } })).status).toBe(200);
+    await Promise.all([checkReplies(), checkReplies()]);
+    await checkReplies();
+    const sent = seen.filter((r) => r.url.includes("/messages?"));
+    expect(sent).toHaveLength(2);
+    expect(sent[0]?.body).toEqual({ recipient: { comment_id: "one" }, message: { text: "For this reel" } });
+    const result = (await home()).rules;
+    expect(result[0]).toMatchObject({ sent: 1, failed: 1 });
+    for (const r of result) expect((await call(root + "/rules", { id: r.id, revision: r.revision, rule: { ...r, enabled: false } })).status).toBe(200);
+    const count = seen.length;
+    await checkReplies();
+    expect(seen).toHaveLength(count);
   });
 });

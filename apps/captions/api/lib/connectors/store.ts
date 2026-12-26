@@ -31,6 +31,7 @@ export interface StoredAccount extends ConnectedAccount {
   /** Meta reads and Facebook posts use the Page token. */
   token?: string;
   /** Instagram publishing uses the long-lived user token. It can expire while reads still work. */
+  adsToken?: string;
   instagramPublishing?: { token: string; expiresAt?: number };
   refresh?: string;
   expiresAt?: number;
@@ -148,7 +149,7 @@ export function publishingPermission(a: StoredAccount): ConnectedAccount["publis
 
 /** Public view: no tokens, no snapshot history, no fingerprints, no speech, no post media URLs, no daily history. */
 export function publicAccount(a: StoredAccount): ConnectedAccount {
-  const { token: _t, instagramPublishing: _ig, refresh: _r, expiresAt, snapshots: _s, prints: _p, voices: _v, daily: _d, ...rest } = a;
+  const { token: _t, adsToken: _ads, instagramPublishing: _ig, refresh: _r, expiresAt, snapshots: _s, prints: _p, voices: _v, daily: _d, ...rest } = a;
   const posts = rest.posts?.map(({ mediaUrl: _m, ...p }) => p);
   return { ...rest, publishingPermission: publishingPermission(a), ...(posts ? { posts } : {}), ...(expiresAt ? { loginExpiresAt: expiresAt } : {}) };
 }

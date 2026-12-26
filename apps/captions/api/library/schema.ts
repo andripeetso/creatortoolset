@@ -1025,4 +1025,26 @@ export const MIGRATIONS: string[] = [
      account TEXT NOT NULL, platform TEXT NOT NULL, handle TEXT NOT NULL, trial TEXT, state TEXT NOT NULL, posting INTEGER NOT NULL DEFAULT 0,
      error TEXT, url TEXT, created_by TEXT NOT NULL, created_at INTEGER NOT NULL);
    CREATE INDEX publications_item ON publications(piece_item_id);`,
+  // Queued posts keep the exact approved file. Published posts link back by the same id.
+  `ALTER TABLE publications ADD COLUMN media_id TEXT;
+   ALTER TABLE publications ADD COLUMN version_id TEXT;
+   CREATE TABLE social_schedule (
+     id TEXT PRIMARY KEY, owner TEXT NOT NULL, workspace TEXT NOT NULL, account TEXT NOT NULL, handle TEXT NOT NULL,
+     platform TEXT NOT NULL, item TEXT NOT NULL, version TEXT NOT NULL, caption TEXT NOT NULL, trial TEXT,
+     title TEXT NOT NULL, label TEXT NOT NULL, at INTEGER NOT NULL, revision TEXT NOT NULL,
+     cancelled INTEGER, started INTEGER, error TEXT
+   );
+   CREATE INDEX schedule_due ON social_schedule(at) WHERE started IS NULL AND cancelled IS NULL;
+   CREATE UNIQUE INDEX schedule_once ON social_schedule(account, version, at) WHERE started IS NULL AND cancelled IS NULL;
+   CREATE TABLE social_rules (
+     id TEXT PRIMARY KEY, owner TEXT NOT NULL, workspace TEXT NOT NULL, account TEXT NOT NULL,
+     post TEXT NOT NULL, keywords TEXT NOT NULL, message TEXT NOT NULL, since INTEGER, revision TEXT NOT NULL,
+     checked INTEGER, error TEXT
+   );
+   CREATE INDEX rules_owner ON social_rules(owner,workspace);
+   CREATE TABLE social_replies (
+     account TEXT NOT NULL, comment TEXT NOT NULL, rule TEXT NOT NULL, attempted INTEGER NOT NULL,
+     sent INTEGER, error TEXT, PRIMARY KEY(account,comment)
+   );
+   CREATE INDEX replies_rule ON social_replies(rule,attempted);`,
 ];

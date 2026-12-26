@@ -3,7 +3,7 @@ import { Link, useSearchParams } from "react-router";
 import { RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { canChange, useMe } from "@/lib/auth";
+import { canChange, canUse, useMe } from "@/lib/auth";
 import { addAccount as addInstagram, patchAccount as patchInstagram } from "@/lib/instagram";
 import { useCachedLoad } from "@/lib/local-cache";
 import { patchProject } from "@/lib/workshop";
@@ -426,9 +426,10 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
         id="social-platforms"
         title="Social accounts"
         action={
-          <Button asChild size="sm" variant="ghost">
-            <Link to="/?setup=social">Setup steps</Link>
-          </Button>
+          <div className="flex flex-wrap gap-1">
+            {canUse(user, "media") && <Button asChild size="sm" variant="outline"><Link to="/finals/social/calendar">Social calendar</Link></Button>}
+            <Button asChild size="sm" variant="ghost"><Link to="/?setup=social">Setup steps</Link></Button>
+          </div>
         }
       >
         {card}

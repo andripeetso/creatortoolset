@@ -73,7 +73,8 @@ export function loginUrl(kind: LoginKind, redirect: string, state: string): { ur
   if (kind === "meta") {
     const u = new URL(`https://www.facebook.com/${META_VERSION}/dialog/oauth`);
     // a Business-type app's "Facebook Login for Business" names its permissions in a configuration (config_id), not scope
-    const which = app.configId ? { config_id: app.configId } : { scope: [...META_SCOPES, ...(process.env.META_PUBLISH === "1" ? META_PUBLISH_SCOPES : [])].join(",") };
+    const extra = process.env.META_SOCIAL === "1" ? ["instagram_manage_messages", "pages_messaging", "pages_manage_metadata", "ads_read"] : [];
+    const which = app.configId ? { config_id: app.configId } : { scope: [...META_SCOPES, ...extra, ...(process.env.META_PUBLISH === "1" ? META_PUBLISH_SCOPES : [])].join(",") };
     Object.entries({ client_id: app.id, redirect_uri: redirect, state, ...which, response_type: "code" }).forEach(([k, v]) => u.searchParams.set(k, v));
     return { url: u.toString() };
   }
@@ -173,13 +174,14 @@ export async function accountsFromGrant(kind: LoginKind, t: Grant): Promise<NewA
       const canCreate = !tasks || tasks.includes("CREATE_CONTENT");
       const facebook = canCreate ? permission("pages_manage_posts", "pages_read_engagement") : "missing";
       const instagram = canCreate || tasks?.includes("MANAGE") ? permission("instagram_content_publish", "instagram_basic", "pages_read_engagement") : "missing";
+      const adsToken = permissions?.has("ads_read") ? long.access_token : undefined;
       const instagramPublishing = instagram === "missing" ? undefined : {
         token: long.access_token, expiresAt: long.expires_in ? Date.now() + long.expires_in * 1000 : undefined,
       };
       const pic = isRec(p.picture) && isRec(p.picture.data) ? str(p.picture.data.url) : undefined;
-      out.push({ platform: "facebook", platformId: str(p.id), handle: str(p.username) || str(p.name), name: str(p.name), avatar: pic, via: "login", token, publishingPermission: facebook, stats: { followers: num(p.followers_count) } });
+      out.push({ platform: "facebook", platformId: str(p.id), handle: str(p.username) || str(p.name), name: str(p.name), avatar: pic, via: "login", token, adsToken, publishingPermission: facebook, stats: { followers: num(p.followers_count) } });
       const ig = isRec(p.instagram_business_account) ? p.instagram_business_account : null;
-      if (ig) out.push({ platform: "instagram", platformId: str(ig.id), handle: str(ig.username), name: str(ig.name), avatar: str(ig.profile_picture_url) || undefined, via: "login", token, instagramPublishing, publishingPermission: instagram, stats: { followers: num(ig.followers_count), posts: num(ig.media_count) } });
+      if (ig) out.push({ platform: "instagram", platformId: str(ig.id), handle: str(ig.username), name: str(ig.name), avatar: str(ig.profile_picture_url) || undefined, via: "login", token, adsToken, instagramPublishing, publishingPermission: instagram, stats: { followers: num(ig.followers_count), posts: num(ig.media_count) } });
     }
     if (!out.length) throw new Error("The Facebook sign-in manages no Pages");
     return out;

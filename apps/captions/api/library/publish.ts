@@ -49,7 +49,7 @@ const shown = (r: Row): Publication => ({
   ...(r.trial ? { trial: r.trial } : {}), ...(r.error ? (r.state === "done" ? { warning: r.error } : { error: r.error }) : {}), ...(r.url ? { url: r.url } : {}),
 });
 
-const publishable = (a: StoredAccount): boolean => (a.platform === "instagram" || a.platform === "facebook") && a.via === "login" && !!a.token && a.loginStatus !== "needs_reconnect";
+export const publishable = (a: StoredAccount): boolean => (a.platform === "instagram" || a.platform === "facebook") && a.via === "login" && !!a.token && a.loginStatus !== "needs_reconnect";
 
 async function viewOf(username: string, libraryId: string, pieceId: string): Promise<PublishView> {
   const workspace = await libraryWorkspaceId(db(), libraryId);
@@ -87,6 +87,11 @@ async function addressOf(key: string, type: string): Promise<{ url?: string; don
   return { url: `${origin}/api/library/s/${token}/publish`, done: () => void files.delete(token) };
 }
 
+export async function originalAvailable(key: string): Promise<boolean> {
+  const at = await blobs.locate(key, 60).catch(() => null);
+  return !!at && !!(at.kind === "url" ? await blobs.stat(key).catch(() => null) : (await stat(at.path).catch(() => null))?.isFile());
+}
+
 type Target = { user: string; libraryId: string; pieceId: string; itemId: string; versionId: string; key: string; type: string; caption: string; trial?: Trial };
 
 /** Recheck the exact file and connection after every wait that precedes a public post. */
@@ -107,7 +112,7 @@ function current(o: Target, account: StoredAccount): boolean {
 const CHANGED = "The video or social account changed. Check the version and account before publishing again.";
 
 /** Serialize the duplicate check and the whole batch across server processes. No network calls inside. */
-function writeBatch<T>(fn: () => T): T {
+export function writeBatch<T>(fn: () => T): T {
   const d = db();
   d.exec("BEGIN IMMEDIATE");
   try {
@@ -126,7 +131,7 @@ async function run(id: string, o: Target, account: StoredAccount): Promise<void>
   try {
     if (account.platform === "instagram") at = await addressOf(o.key, o.type);
     if (!current(o, account)) throw new Error(CHANGED);
-    const { url, warning } = await withPinnedCache(o.key, () =>
+    const { url, warning, mediaId } = await withPinnedCache(o.key, () =>
       publishReel({
         account: { ...account, token: account.instagramPublishing?.token ?? account.token },
         caption: o.caption, trial: o.trial, url: at?.url,
@@ -141,7 +146,10 @@ async function run(id: string, o: Target, account: StoredAccount): Promise<void>
     );
     try {
       writeBatch(() => {
-        if (settle(id, "done", { url, error: warning })) savePosting(o.itemId, account.platform, url ?? null, o.user, "published");
+        if (settle(id, "done", { url, error: warning })) {
+          db().prepare("UPDATE publications SET media_id = ? WHERE id = ?").run(mediaId ?? null, id);
+          savePosting(o.itemId, account.platform, url ?? null, o.user, "published");
+        }
       });
     } catch {
       // A local bookkeeping failure cannot undo a confirmed public post.
@@ -208,20 +216,27 @@ publishApp.post("/:id/pieces/:pid/items/:iid/publish", async (c) => {
   if (v?.kind !== "video") return bad("Only a video can be published as a Reel");
   const gate = await mayServe({ id: v.library_id, versionId: item.version_id }, "original");
   if (!gate.ok) return c.json(gate.body, gate.status);
-  const at = await blobs.locate(v.source_key, 60).catch(() => null);
-  if (!at || !(at.kind === "url" ? await blobs.stat(v.source_key).catch(() => null) : (await stat(at.path).catch(() => null))?.isFile())) return c.json({ error: NOT_HERE, code: "conflict" }, 409);
+  if (!await originalAvailable(v.source_key)) return c.json({ error: NOT_HERE, code: "conflict" }, 409);
 
   const target: Target = { libraryId, pieceId: piece.id, itemId: item.id, versionId: item.version_id, user, caption, trial: body?.trial, key: v.source_key, type: v.mime ?? "video/mp4" };
   const jobs = accounts.map((account) => ({ account, id: `pub_${randomUUID().replace(/-/g, "").slice(0, 16)}` }));
+  const conflict = startPosts(target, jobs);
+  if (conflict) return c.json({ error: conflict, code: "conflict" }, 409);
+  return c.json(await viewOf(user, libraryId, piece.id), 202);
+});
+
+// Claim a scheduled post in the same transaction as its publication, including the duplicate check.
+export function startPosts(target: Target, jobs: { account: StoredAccount; id: string }[], claim?: () => boolean) {
+  const accounts = jobs.map((j) => j.account);
   const conflict = writeBatch(() => {
     if (!accounts.every((a) => current(target, a))) return CHANGED;
     const busy = db().prepare(`SELECT 1 FROM publications p JOIN piece_items i ON i.id=p.piece_item_id
       WHERE (i.id=? OR i.version_id=?) AND p.account=? AND p.state='running'`);
-    if (accounts.some((a) => busy.get(item.id, target.versionId, a.key))) return "This version is being published there already";
-    const add = db().prepare("INSERT INTO publications (id, piece_item_id, account, platform, handle, trial, state, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)");
-    for (const { id, account } of jobs) add.run(id, item.id, account.key, account.platform, account.handle, body?.trial ?? null, user, Date.now());
+    if (accounts.some((a) => busy.get(target.itemId, target.versionId, a.key))) return "This version is being published there already";
+    if (claim && !claim()) return "Schedule changed";
+    const add = db().prepare("INSERT INTO publications (id, piece_item_id, account, platform, handle, trial, state, created_by, created_at, version_id) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)");
+    for (const { id, account } of jobs) add.run(id, target.itemId, account.key, account.platform, account.handle, target.trial ?? null, target.user, Date.now(), target.versionId);
   });
-  if (conflict) return c.json({ error: conflict, code: "conflict" }, 409);
-  for (const { id, account } of jobs) void run(id, target, account);
-  return c.json(await viewOf(user, libraryId, piece.id), 202);
-});
+  if (!conflict) for (const { id, account } of jobs) void run(id, target, account);
+  return conflict;
+}

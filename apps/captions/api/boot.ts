@@ -20,6 +20,7 @@ import { sfxApp } from "./library/sfx";
 import { searchApp } from "./library/search";
 import { relatedApp } from "./library/related";
 import { publicShareApp, shareApp } from "./library/shares";
+import { socialApp, startSocial } from "./library/social";
 import { publishApp, publishesAtRisk, publishFileApp, settleStoppedPublishes } from "./library/publish";
 import { libraryJobsAtRisk, releaseRunningJobs, startLibraryWorker } from "./library/worker";
 import { recoverLibrarySetups } from "./library/setup";
@@ -698,6 +699,7 @@ app.route("/api/upload-target", uploadTargetApp);
 app.route("/api/library", publicShareApp);
 app.route("/api/library", publishFileApp);
 app.route("/api/library", copiesApp);
+app.route("/api/library/social", socialApp);
 app.route("/api/library", libraryApp);
 app.route("/api/library", workshopLibraryApp);
 app.route("/api/library", shareApp);
@@ -740,6 +742,7 @@ if (process.env.NODE_ENV !== "test" && !workerFor) {
   void resumeHeld().catch((e) => console.warn("[library] the held files:", e instanceof Error ? e.message : e));
   void resumePhoneDeliveries().catch((e) => console.warn("[library] phone transfers:", e));
   startLibraryWorker();
+  startSocial();
   setInterval(() => {
     try {
       checkWaits();

@@ -1,6 +1,6 @@
 import { memo, useCallback, useContext, useMemo, useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
 import { Link, UNSAFE_NavigationContext, useParams, useSearchParams } from "react-router";
-import { Clapperboard, Folder, GalleryHorizontalEnd, ImageOff, Layers, LayoutGrid, Megaphone, RotateCcw, Trash2, Upload, UploadCloud } from "lucide-react";
+import { CalendarDays, Clapperboard, Folder, GalleryHorizontalEnd, ImageOff, Layers, LayoutGrid, Megaphone, RotateCcw, Trash2, Upload, UploadCloud } from "lucide-react";
 import {
   DropdownMenuItem,
   DropdownMenuRadioGroup,
@@ -800,9 +800,12 @@ export default function FinalsPage() {
         {(libraries === null || (library && finals === undefined) || reading) && !error && <FinalsFrame />}
         {library && finals !== undefined && !reading && (
           <>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Button size="sm" variant={trashView ? "outline" : "default"} aria-pressed={!trashView} onClick={() => setTrashView(false)}>
                 Pieces
+              </Button>
+              <Button asChild variant="outline" size="sm">
+                <Link to="/finals/social/calendar"><CalendarDays /> Social calendar</Link>
               </Button>
               <Button size="sm" variant={trashView ? "default" : "outline"} aria-pressed={trashView} onClick={() => setTrashView(true)}>
                 Trash{trashView ? ` (${trashed.length})` : ""}

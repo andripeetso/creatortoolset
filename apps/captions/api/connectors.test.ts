@@ -39,7 +39,7 @@ describe("connectors", () => {
       if (u.includes("fb_exchange_token")) return Response.json({ access_token: "long-user-grant", expires_in: 3600 });
       if (u.includes("/oauth/access_token")) return Response.json({ access_token: "short" });
       if (u.includes("/me/permissions")) return Response.json({ data: [
-        ...["instagram_basic", "instagram_content_publish", "pages_read_engagement"].map((permission) => ({ permission, status: "granted" })),
+        ...["instagram_basic", "instagram_content_publish", "pages_read_engagement", "ads_read"].map((permission) => ({ permission, status: "granted" })),
         { permission: "pages_manage_posts", status: "declined" },
       ] });
       if (u.includes("/me/accounts"))
@@ -55,6 +55,7 @@ describe("connectors", () => {
     ]);
     expect(graphCredsFor({ owner: "ana", username: "TinyAcrobatics" })).toEqual({ token: "page-token", userId: "ig1" });
     expect(accounts[0]?.instagramPublishing).toBeUndefined();
+    expect(accounts.map((a) => a.adsToken)).toEqual(["long-user-grant", "long-user-grant"]);
     expect(accounts[1]?.instagramPublishing?.token).toBe("long-user-grant");
     expect(accounts[1]?.instagramPublishing?.expiresAt).toBeGreaterThan(Date.now());
     expect(graphCredsFor({ owner: "ana", username: "other", mine: true })).toBeNull();
