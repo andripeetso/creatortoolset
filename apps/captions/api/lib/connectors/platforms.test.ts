@@ -53,6 +53,20 @@ describe("Meta publishing permissions", () => {
     expect(result[1]?.instagramPublishing).toBeUndefined();
   });
 
+  it("keeps portfolio Pages with unknown tasks unverified and follows the next business cursor", async () => {
+    vi.stubGlobal("fetch", async (url: string) => {
+      const query = new URL(url).searchParams;
+      if (url.includes("/me/permissions")) return Response.json({ data: ["pages_show_list", "pages_read_engagement", "pages_manage_posts", "instagram_basic", "instagram_content_publish"].map((permission) => ({ permission, status: "granted" })) });
+      if (url.includes("/me/accounts")) return Response.json({ data: [] });
+      if (query.get("fields")?.includes("tasks")) return Response.json({ error: { code: 100 } }, { status: 400 });
+      if (!query.has("after")) return Response.json({ data: [], paging: { next: "https://ignored.example/?after=second" } });
+      return Response.json({ data: [{ id: "business", client_pages: { data: [{ id: "p", access_token: "page", instagram_business_account: { id: "ig" } }] } }] });
+    });
+    const accounts = await accountsFromGrant("meta", { access_token: "user-grant" });
+    expect(accounts.map((a) => a.platformId)).toEqual(["p", "ig"]);
+    expect(accounts.map((a) => a.publishingPermission)).toEqual([undefined, undefined]);
+  });
+
   it("keeps sign-in working when the permission list fails, and distinguishes a missing grant from an unknown one", async () => {
     let available = false;
     vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
@@ -61,7 +75,7 @@ describe("Meta publishing permissions", () => {
         if (!available) return Response.json({}, { status: 503 });
         return Response.json({ data: ["pages_show_list", "pages_read_engagement", "pages_manage_posts", "instagram_basic"].map((permission) => ({ permission, status: "granted" })) });
       }
-      return Response.json({ data: url.includes("/me/accounts") ? [{ id: "p", access_token: "page", instagram_business_account: { id: "ig" } }] : [] });
+      return Response.json({ data: url.includes("/me/accounts") ? [{ id: "p", access_token: "page", tasks: ["CREATE_CONTENT"], instagram_business_account: { id: "ig" } }] : [] });
     });
     const login = () => accountsFromGrant("meta", { access_token: "user-grant" });
     const before = await login();

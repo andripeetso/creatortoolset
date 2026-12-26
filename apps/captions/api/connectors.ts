@@ -265,8 +265,10 @@ connectorsApp.patch("/accounts/:key", async (c) => {
   if (body.moveFrom !== undefined && (findAccount(user.username, c.req.param("key"))?.projectId ?? null) !== body.moveFrom)
     return c.json({ error: "Workspace changed. Try again." }, 409);
   const a = patchAccount(user.username, c.req.param("key"), { projectId });
-  if (a) await moved(user.username, a);
-  return a ? c.json(publicAccount(a)) : c.json({ error: "Not found" }, 404);
+  if (!a) return c.json({ error: "Not found" }, 404);
+  await Promise.all([moved(user.username, a), checkLinkedPages(user.username, a.key)]);
+  const current = publishingAccounts(user.username).find((account) => account.key === a.key);
+  return current ? c.json(publicAccount(current)) : c.json({ error: "Not found" }, 404);
 });
 
 connectorsApp.post("/accounts/:key/pull", async (c) => {

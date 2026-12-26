@@ -8,7 +8,7 @@ type Grant = NonNullable<StoredAccount["instagramPublishing"]>;
 type PageLogin = Pick<StoredAccount, "key" | "projectId" | "issuer" | "connectedAt" | "token">;
 type Link = { user: string; page: PageLogin; token: string };
 const links = new WeakMap<Grant, Link>();
-const checking = new WeakMap<Grant, Promise<void>>();
+const checking = new WeakMap<Grant, { pages: PageLogin[]; done: Promise<void> }>();
 
 const connected = (a: StoredAccount) => a.via === "login" && !!a.token && a.loginStatus !== "needs_reconnect";
 const legacyPage = (a: StoredAccount) => a.platform === "facebook" && connected(a) && !a.publishingPermission;
@@ -38,7 +38,7 @@ export async function readyToPublish(user: string, keys: string[]) {
   const pages = accounts.filter((a) => keys.includes(a.key) && legacyPage(a));
   if (pages.length) {
     const sources = accounts.filter(usable).filter((ig) => pages.some((page) => together(ig, page)));
-    await Promise.all(sources.map((ig) => checking.get(ig.instagramPublishing)));
+    await Promise.all(sources.map((ig) => checking.get(ig.instagramPublishing)?.done));
   }
   return publishingAccounts(user);
 }
@@ -53,8 +53,9 @@ export async function checkLinkedPages(user: string, key?: string): Promise<void
     if (!candidates.length || (key && ig.key !== key && !candidates.some((p) => p.key === key))) return;
     const grant = ig.instagramPublishing;
     const running = checking.get(grant);
-    if (running) return running;
+    if (running && running.pages.length === candidates.length && running.pages.every((p, i) => samePage(p, candidates[i]!))) return running.done;
     const check = linkedPageForPublishing(grant.token, ig.platformId).then((found) => {
+      if (found === undefined || checking.get(grant)?.done !== check) return;
       const current = findAccount(user, ig.key);
       if (!current || current.instagramPublishing !== grant || !usable(current) || !together(current, ig)) return;
       const target = candidates.find((p) => p.platformId === found?.id);
@@ -65,8 +66,10 @@ export async function checkLinkedPages(user: string, key?: string): Promise<void
         links.set(grant, { user, page: { key, projectId, issuer, connectedAt, token }, token: found.token });
       } else if (!changed) return;
       announce(user, "connectors");
-    }).finally(() => checking.delete(grant));
-    checking.set(grant, check);
+    }).finally(() => {
+      if (checking.get(grant)?.done === check) checking.delete(grant);
+    });
+    checking.set(grant, { pages: candidates, done: check });
     return check;
   });
   await Promise.all(checks);

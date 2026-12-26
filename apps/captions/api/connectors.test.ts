@@ -43,7 +43,7 @@ describe("connectors", () => {
         { permission: "pages_manage_posts", status: "declined" },
       ] });
       if (u.includes("/me/accounts"))
-        return Response.json({ data: [{ id: "p1", name: "Tiny Acrobatics", access_token: "page-token", instagram_business_account: { id: "ig1", username: "tinyacrobatics", followers_count: 900 } }] });
+        return Response.json({ data: [{ id: "p1", name: "Tiny Acrobatics", access_token: "page-token", tasks: ["CREATE_CONTENT"], instagram_business_account: { id: "ig1", username: "tinyacrobatics", followers_count: 900 } }] });
       return Response.json({ data: [] });
     });
     const done = await app.request(`/api/connectors/callback/meta?state=${state}&code=abc`);

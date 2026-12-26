@@ -90,12 +90,19 @@ describe("publishing a Finals video", () => {
     });
     await checkLinkedPages("ana");
     try {
-      const seen = meta();
+      // A background refresh while Meta takes the upload must not switch credentials before the final request.
+      let refresh: Promise<void> | undefined;
+      const seen = meta((url) => {
+        if (url.includes("/me/permissions")) return new Error("Timeout");
+        if (url.includes("rupload")) refresh = checkLinkedPages("ana");
+      });
       const res = await f.send({ accounts: ["facebook:pg1"] });
       const view = await res.json() as PublishView;
       expect(view.accounts.find((a) => a.platform === "facebook")?.publishingPermission).toBe("granted");
       expect(JSON.stringify(view)).not.toContain("linked-page-token");
       expect(await settled(f.at)).toMatchObject([{ state: "done" }]);
+      expect(refresh).toBeDefined();
+      await refresh;
       expect(seen.find((s) => s.body.upload_phase === "finish")?.auth).toBe("OAuth linked-page-token");
       const another = await final();
       const second = meta((url) => {
