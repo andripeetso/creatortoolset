@@ -185,7 +185,11 @@ connectorsCallbackApp.get("/callback/:kind", async (c) => {
     // A Meta grant can include Pages and Instagram accounts in several workspaces. Do not write or
     // start a pull for any of them until the requested platform and the person's choice are known.
     const options = fresh.filter((a) => (!st.want || a.platform === st.want) && (!st.reconnect || accountKey(a) === st.reconnect));
-    if (!options.length) throw new Error(`${PLATFORMS.find((p) => p.id === st.want)?.label ?? "Social"} account not found in this sign-in`);
+    if (!options.length) {
+      if (st.want === "instagram") throw new Error("Instagram account not found. Sign in again and select both the professional Instagram account and its linked Facebook Page in Meta.");
+      if (st.want === "facebook") throw new Error("Facebook Page not found. Sign in again and choose Edit previous settings in Meta to select the Page.");
+      throw new Error(`${PLATFORMS.find((p) => p.id === st.want)?.label ?? "Social"} account not found in this sign-in`);
+    }
     const elsewhere = options.some((a) => {
       const old = findAccount(user, accountKey(a));
       return old && old.projectId !== st.projectId;

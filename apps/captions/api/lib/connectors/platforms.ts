@@ -202,7 +202,7 @@ export async function accountsFromGrant(kind: LoginKind, t: Grant): Promise<NewA
       const ig = isRec(p.instagram_business_account) ? p.instagram_business_account : null;
       if (ig) out.push({ platform: "instagram", platformId: str(ig.id), handle: str(ig.username), name: str(ig.name), avatar: str(ig.profile_picture_url) || undefined, via: "login", token, adsToken, instagramPublishing, publishingPermission: instagram, stats: { followers: num(ig.followers_count), posts: num(ig.media_count) } });
     }
-    if (!out.length) throw new Error("The Facebook sign-in manages no Pages");
+    if (!out.length) throw new Error("No Facebook Pages available. Sign in with a profile that manages the Page and select it under “Opt in to current Pages only” in Meta.");
     return out;
   }
   if (kind === "google") {

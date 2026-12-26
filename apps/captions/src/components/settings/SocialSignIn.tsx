@@ -3,11 +3,12 @@ import { Copy } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { chooseAccount, linkAccount, loginLink, type ConnectorsView } from "@/lib/connectors";
+import { chooseAccount, linkAccount, loginLink, type ConnectorsView, type SocialPlatform } from "@/lib/connectors";
 import { undoable } from "@/lib/undo";
 import { inputCls, msg } from "./helpers";
 import { ListRow, SettingsDialog, SettingsDialogContent, saveFailed, useSettingsWorkspace } from "./ui";
 import { PlatformLogo } from "./PlatformLogos";
+import { MetaAccessGuide } from "./MetaAccess";
 
 /** Format handles and follower counts the same way in Settings and the two pickers. */
 export const at = (handle: string) => `@${handle.replace(/^@+/, "")}`;
@@ -27,24 +28,28 @@ async function copyLink(link: Promise<string>) {
   }
 }
 
-export function CopySignInLink({ href, onStart, disabled, compact }: {
+export function CopySignInLink({ href, platform, onStart, disabled, compact }: {
   href: string;
+  platform: SocialPlatform;
   onStart: () => void;
   disabled?: boolean;
   compact?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
-  const [manual, setManual] = useState<string>();
+  const [notice, setNotice] = useState<{ manual?: string }>();
+  const meta = platform === "instagram" || platform === "facebook";
   const copy = async (button: HTMLButtonElement) => {
     setBusy(true);
-    setManual(undefined);
+    setNotice(undefined);
     const link = loginLink(href);
     try {
       const [url, copied] = await Promise.all([link, copyLink(link).then(() => true, () => false)]);
       if (!button.isConnected) return;
       onStart();
-      if (copied) toast("Sign-in link copied", { description: "Open it in another browser within 15 minutes." });
-      else setManual(url);
+      if (!copied) setNotice({ manual: url });
+      // An icon on a standalone row has no Add dialog to keep beside the other browser.
+      else if (meta && compact) setNotice({});
+      else toast("Sign-in link copied", { description: "Open it in another browser within 15 minutes." });
     } catch (e) {
       if (button.isConnected) saveFailed(msg(e));
     } finally {
@@ -58,13 +63,16 @@ export function CopySignInLink({ href, onStart, disabled, compact }: {
         <Copy />
         {!compact && (busy ? "Copying" : "Copy sign-in link")}
       </Button>
-      {manual && (
-        <SettingsDialog open onOpenChange={(open) => !open && setManual(undefined)}>
-          <SettingsDialogContent aria-describedby={undefined} className="sm:max-w-md">
-            <DialogHeader><DialogTitle>Sign-in link</DialogTitle></DialogHeader>
-            <p className="text-sm">Copy this link and open it in another browser within 15 minutes.</p>
-            <input className={`${inputCls} w-full min-w-0 text-xs`} aria-label="Sign-in link" readOnly value={manual}
-              onFocus={(e) => e.currentTarget.select()} onClick={(e) => e.currentTarget.select()} />
+      {notice && (
+        <SettingsDialog open onOpenChange={(open) => !open && setNotice(undefined)}>
+          <SettingsDialogContent aria-describedby={undefined} className="max-h-[90dvh] overflow-y-auto sm:max-w-md">
+            <DialogHeader><DialogTitle>{notice.manual ? "Sign-in link" : "Sign-in link copied"}</DialogTitle></DialogHeader>
+            <p className="text-sm">{notice.manual ? "Copy this link and open it in another browser within 15 minutes." : "Open the link in another browser within 15 minutes."}</p>
+            {notice.manual && (
+              <input className={`${inputCls} w-full min-w-0 text-xs`} aria-label="Sign-in link" readOnly value={notice.manual}
+                onFocus={(e) => e.currentTarget.select()} onClick={(e) => e.currentTarget.select()} />
+            )}
+            <MetaAccessGuide platform={platform} />
           </SettingsDialogContent>
         </SettingsDialog>
       )}

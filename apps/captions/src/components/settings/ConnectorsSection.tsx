@@ -30,6 +30,7 @@ import { Card, ErrorRow, InfoTip, SettingsDialog, SettingsDialogContent, ListRow
 import { ApifyKeyRow } from "./ApiKeysSection";
 import { PlatformLogo } from "./PlatformLogos";
 import { AccountChoices, CopySignInLink, at, summaryOf } from "./SocialSignIn";
+import { MetaAccessGuide, MetaSignInButton } from "./MetaAccess";
 import { inputCls, msg } from "./helpers";
 import { cn } from "@/lib/utils";
 import type { SearchRowId } from "./search";
@@ -214,14 +215,17 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
     setParams((p) => (p.delete("connected"), p.delete("error"), p.delete("pick"), p), { replace: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  // `?add=<platform>` starts that platform's sign-in once, where its row has Add, then the parameter goes. A link is not
-  // the person's press, so it never asks the sign-in service: a platform whose sign-in comes from there is left alone.
+  // Meta links open Add so the person sees how to choose a Page before leaving. A link on its own never asks the sign-in service.
   useEffect(() => {
     const add = params.get("add");
     if (!add || compact || !view) return;
     const row = rowsOf(view).find((r) => r.platform === add && r.button);
     const login = row && loginOf(row.platform);
-    if (row && !(login && view.logins[login] && view.viaService?.includes(login))) void choose(row.platform);
+    if (row && login && view.logins[login]) {
+      if (login === "meta") {
+        if (editable) setAdding({ platform: row.platform });
+      } else if (!view.viaService?.includes(login)) void choose(row.platform);
+    }
     setParams((p) => (p.delete("add"), p), { replace: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `choose` is below the two returns this effect also stops at
   }, [params, view]);
@@ -254,7 +258,7 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
     const login = loginOf(platform);
     if (!editable || !login || !view.logins[login] || off.includes(login)) return null;
     const href = loginHref(login, { back, projectId, platform, reconnect });
-    return <CopySignInLink key={href} href={href} compact={compact} disabled={!!asking} onStart={() => waitFor(platform, projectId)} />;
+    return <CopySignInLink key={href} href={href} platform={platform} compact={compact} disabled={!!asking} onStart={() => waitFor(platform, projectId)} />;
   };
   const choice = view.choose;
   const retry = choice?.platform;
@@ -274,7 +278,7 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
     const available = login && view.logins[login] && !off.includes(login);
     return <Card>
       {available ? <ListRow title="Instagram" subtitle="Sign in to read your posts and numbers."
-        actions={<><Button size="sm" variant="outline" disabled={!!asking} onClick={() => void choose("instagram")}>Sign in to Instagram</Button>{copyButton("instagram", true)}</>} /> :
+        actions={<><MetaSignInButton platform="instagram" label="Sign in to Instagram" disabled={!!asking} onContinue={() => void choose("instagram")} />{copyButton("instagram", true)}</>} /> :
         <p className="p-3 text-sm text-muted-foreground">Instagram sign-in is unavailable here. An Apify key lets you read public posts.</p>}
       <ApifyKeyRow onChanged={() => void reload()} />
       {picker}
@@ -313,9 +317,13 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
     const login = loginOf(platform);
     return login && view.logins[login] ? (
       <>
-        <Button size="sm" variant="outline" aria-label={`Sign in to ${platform}`} disabled={asking === login} onClick={() => void choose(platform, projectId)}>
-          Sign in
-        </Button>
+        {login === "meta" ? (
+          <MetaSignInButton platform={platform} label="Sign in" ariaLabel={`Sign in to ${platform}`} disabled={asking === login} onContinue={() => void choose(platform, projectId)} />
+        ) : (
+          <Button size="sm" variant="outline" aria-label={`Sign in to ${platform}`} disabled={asking === login} onClick={() => void choose(platform, projectId)}>
+            Sign in
+          </Button>
+        )}
         {copyButton(platform, true, projectId)}
       </>
     ) : null;
@@ -444,6 +452,7 @@ function AccountRow({ id, row, a, back, tag, items, signIn, copy }: { id?: Searc
   const needsSignIn = a.loginStatus === "needs_reconnect";
   const publicOnly = a.via !== "login";
   const meta = !publicOnly && login === "meta";
+  const reconnect = login && loginHref(login, { back, platform: a.platform, projectId: a.projectId, reconnect: a.key });
   const status: ReactNode = needsSignIn ? (
     <Status tone="attention">Needs sign-in</Status>
   ) : a.pullError ? (
@@ -475,11 +484,13 @@ function AccountRow({ id, row, a, back, tag, items, signIn, copy }: { id?: Searc
         <>
           {!status && <InUse>{a.publishingPermission === "granted" ? "Publishing permission granted" : "Signed in"}</InUse>}
           {publicOnly && !needsSignIn && signIn}
-          {(needsSignIn || meta) && login && copy && (
+          {(needsSignIn || meta) && reconnect && copy && (
             <>
-              <Button asChild size="sm" variant="outline">
-                <a href={loginHref(login, { back, platform: a.platform, projectId: a.projectId, reconnect: a.key })}>Sign in again</a>
-              </Button>
+              {meta ? (
+                <MetaSignInButton key={reconnect} platform={a.platform} label="Sign in again" account={at(a.handle)} href={reconnect} />
+              ) : (
+                <Button asChild size="sm" variant="outline"><a href={reconnect}>Sign in again</a></Button>
+              )}
               {copy}
             </>
           )}
@@ -504,6 +515,13 @@ function ChooseAccountDialog({ choose, accounts, onDone, children }: {
           <DialogTitle>{choose.platform === "facebook" ? "Choose a Page" : "Choose an account"}</DialogTitle>
         </DialogHeader>
         <AccountChoices options={choose.options} accounts={accounts} projectId={choose.projectId} choice={choose} onDone={onDone} />
+        {choose.platform && loginOf(choose.platform) === "meta" && (
+          <details className="space-y-2 text-sm">
+            <summary className="cursor-pointer font-medium">{choose.platform === "facebook" ? "Page missing?" : "Instagram account missing?"}</summary>
+            <p>Only accounts shared by Meta appear here. Sign in again to change which ones are shared.</p>
+            <MetaAccessGuide platform={choose.platform} />
+          </details>
+        )}
         {children}
       </SettingsDialogContent>
     </SettingsDialog>
@@ -543,6 +561,7 @@ function AddAccountDialog({ platform, signIn, needsKey, busy, onClose, onSignIn,
     if (!needsKey) setError(null);
   }, [platform, needsKey]);
   const label = PLATFORMS.find((p) => p.id === platform)?.label ?? "";
+  const meta = signIn && platform && loginOf(platform) === "meta";
   const gives = platform ? LOGINS.find((l) => l.id === loginOf(platform))?.gives : undefined;
   const add = async () => {
     if (!platform) return;
@@ -561,7 +580,7 @@ function AddAccountDialog({ platform, signIn, needsKey, busy, onClose, onSignIn,
     <SettingsDialog open={!!platform} onOpenChange={(o) => !o && onClose()}>
       <SettingsDialogContent
         aria-describedby={undefined}
-        className="max-h-[90vh] gap-5 overflow-y-auto sm:max-w-md"
+        className={cn("max-h-[90dvh] gap-5 overflow-y-auto sm:max-w-md", meta && "max-sm:gap-3 max-sm:p-4")}
         onOpenAutoFocus={(e) => {
           e.preventDefault();
           first.current?.focus();
@@ -578,7 +597,8 @@ function AddAccountDialog({ platform, signIn, needsKey, busy, onClose, onSignIn,
                 With sign-in
                 <InfoTip label="With sign-in" text={platform === "instagram" ? `${gives}. ${IG_NEEDS}.` : `${gives}.`} />
               </div>
-              <div className="flex flex-wrap gap-2">
+              <MetaAccessGuide platform={platform} />
+              <div className={cn("flex flex-wrap gap-2", meta && "max-sm:[&>button]:flex-auto")}>
                 <Button ref={(el) => void (first.current = el)} type="button" className="flex-1" disabled={busy} onClick={() => onSignIn(platform)}>
                   {/* Instagram signs in through the Facebook login */}
                   {`Sign in with ${platform === "instagram" ? "Facebook" : label}`}

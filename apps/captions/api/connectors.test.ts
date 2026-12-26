@@ -151,7 +151,12 @@ describe("connectors", () => {
     pages([{ id: "p6", name: "No Instagram", access_token: "t6" }]);
     const none = await app.request(`/api/connectors/callback/meta?state=${await start("instagram")}&code=abc`);
     expect(decodeURIComponent(none.headers.get("location")!)).toContain("Instagram account not found");
+    expect(decodeURIComponent(none.headers.get("location")!)).toContain("linked Facebook Page");
     expect(readConnectors("ana").accounts.map((a) => a.key)).not.toContain("facebook:p6");
+
+    pages([]);
+    const noPage = await app.request(`/api/connectors/callback/meta?state=${await start("facebook")}&code=abc`);
+    expect(decodeURIComponent(noPage.headers.get("location")!)).toContain("Opt in to current Pages only");
   });
 
   it("a setup Meta login with multiple Pages asks which to connect instead of adding all of them, and accepts single or multi-key choices", async () => {
