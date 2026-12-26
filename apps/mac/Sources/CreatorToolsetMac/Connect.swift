@@ -117,7 +117,7 @@ struct BrokerClient {
     /// this Mac's own server as its owner and returns the answer.
     func link(token: String, local: (String, [String: Any]) async throws -> Data) async throws {
         struct Challenge: Decodable { let challenge: String }
-        let challenge = try JSONDecoder().decode(Challenge.self, from: try await post("/v1/computers/link-challenges", token: token, body: Data("{}".utf8)))
+        let challenge = try JSONDecoder().decode(Challenge.self, from: try await post("/v1/computers/link-challenges", token: token, body: Data(#"{"resume":true}"#.utf8)))
         let relayUrl = base.absoluteString
         let proof = try await local("/api/connect/link-proof", ["challenge": challenge.challenge, "relayUrl": relayUrl])
         let linked = try await post("/v1/computers/link", token: token, body: proof)
@@ -133,6 +133,13 @@ struct BrokerClient {
 /// it ends, and the account's computers for 60 s; both for one account token only, so another sign-in asks again.
 struct BrokerCache {
     static let listFor: TimeInterval = 60
+    private(set) var revision = UUID()
+
+    mutating func linkChanged() {
+        revision = UUID()
+        list = nil
+    }
+
     private var account: String?
     private var relay: (token: String, until: Date)?
     private var list: (at: Date, computers: [BrokerComputer])?
@@ -250,16 +257,21 @@ extension Shell {
     /// The list is asked for at most once a minute; `force`: now (the person changed something, or signed in).
     func refreshReach(force: Bool = false) async {
         let signedIn = account.profile != nil
+        let before = linkedConfig?.computerId
         var list: [BrokerComputer]?
+        var fresh = false
         if signedIn, connectService != nil {
             if !force, let token = await account.token() { list = broker.list(for: token) }
-            if list == nil { list = try? await refreshedList() }
+            if list == nil { list = try? await refreshedList(); fresh = list != nil }
         }
         let mine = linkedConfig?.computerId
+        guard mine == before, signedIn == (account.profile != nil) else { return }
         accountComputers = accountServers(list ?? [], thisComputer: mine)
-        if reachSwitch, droppedFromAccount(linkedId: mine, list: list) {
+        if fresh, reachSwitch, droppedFromAccount(linkedId: mine, list: list), let server {
             AppLog.write("the account no longer has this Mac: Reach from anywhere is off")
-            try? await client().delete("/api/connect/relay-config")
+            try? await client(for: server.url).delete("/api/connect/relay-config")
+            guard linkedConfig == nil else { return }
+            broker.linkChanged()
             reachSwitch = false
             UserDefaults.standard.set(true, forKey: reachRemovedKey)
         }
@@ -287,7 +299,7 @@ extension Shell {
             if new == nil { return }
         }
         if await BrokerClient(base: base, key: DPoPKey.shared).leave(id, oldToken: old, newToken: new) {
-            try? await client().delete("/api/connect/relay-config")
+            if let server { try? await client(for: server.url).delete("/api/connect/relay-config") }
         } else if new == nil {
             AppLog.write("this Mac stays on the account it was signed in to: the connect service couldn't be reached")
         }
@@ -297,7 +309,9 @@ extension Shell {
     private func refreshedList() async throws -> [BrokerComputer]? {
         guard let base = connectService, let accountToken = await account.token(), let token = await relayToken() else { return nil }
         do {
+            let revision = broker.revision
             let list = try await BrokerClient(base: base, key: DPoPKey.shared).computers(token: token)
+            guard await account.token() == accountToken, revision == broker.revision else { return nil }
             broker.keep(list: list, for: accountToken)
             return list
         } catch {
@@ -311,6 +325,7 @@ extension Shell {
         reachSwitch = on
         if on { UserDefaults.standard.removeObject(forKey: reachRemovedKey) }
         let problem = on ? (linkedHere ? nil : await linkThisComputer()) : await unlinkThisComputer()
+        if !on, problem != nil, linkedHere { reachSwitch = true }
         await refreshReach(force: true)
         return problem
     }
@@ -327,11 +342,15 @@ extension Shell {
     }
 
     private func linkThisComputer() async -> String? {
-        guard server != nil, runsHere else { return "turn on This Mac's server first" }
+        guard let server, runsHere else { return "turn on This Mac's server first" }
         guard let base = connectService else { return "this Mac has no connect service set" }
         guard account.profile != nil, let token = await relayToken() else { return Reach.signedOut.text }
         do {
-            try await BrokerClient(base: base, key: DPoPKey.shared).link(token: token) { path, body in try await self.client().postData(path, body) }
+            let local = await client(for: server.url)
+            try await BrokerClient(base: base, key: DPoPKey.shared).link(token: token) { path, body in
+                try await local.postData(path, body)
+            }
+            broker.linkChanged()
             return nil
         } catch BrokerError.status(403) {
             return "your account has as many computers as it can have. Remove one first"
@@ -345,7 +364,7 @@ extension Shell {
     /// Off: the account drops this Mac first (so no phone is sent to it), then the server forgets the link and stops its
     /// tunnel. A broker that can't be reached leaves it on the account, and says so.
     private func unlinkThisComputer() async -> String? {
-        guard let id = linkedConfig?.computerId else { return nil }
+        guard let server, let id = linkedConfig?.computerId else { return nil }
         guard let base = connectService, let token = await relayToken() else { return Reach.signedOut.text }
         do {
             try await BrokerClient(base: base, key: DPoPKey.shared).unlink(id, token: token)
@@ -353,7 +372,9 @@ extension Shell {
             broker.failed(error)
             return "The connect service couldn't be reached. Try again."
         }
-        try? await client().delete("/api/connect/relay-config")
+        broker.linkChanged()
+        do { try await client(for: server.url).delete("/api/connect/relay-config") }
+        catch { return "This Mac couldn’t stop its connection. Try again." }
         return nil
     }
 }

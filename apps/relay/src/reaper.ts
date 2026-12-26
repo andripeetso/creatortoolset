@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Cloudflare } from './cloudflare.ts';
 import { dropGrantsOf } from './gateway.ts';
-import { releaseTunnel } from './link.ts';
+import { finishCleanup, releaseTunnel } from './link.ts';
 
 export const REAP_BATCH_SIZE = 200;
 
@@ -44,6 +44,16 @@ export async function reap(
     'SELECT id, tunnel_id, dns_id, idle_since, released_at, recovers, token_pending, created_at FROM computers WHERE id > ? ORDER BY id ASC LIMIT ?',
   );
   const out: { id: string; action: Action }[] = [];
+  const pending = d.db.prepare('SELECT * FROM tunnel_cleanup').all() as { id: string; tunnel_id: string; dns_id: string }[];
+  for (const row of pending) {
+    if (opts.dryRun) { out.push({ id: row.id, action: 'would-remove' }); continue; }
+    try {
+      await finishCleanup(d, row);
+      out.push({ id: row.id, action: 'removed' });
+    } catch {
+      out.push({ id: row.id, action: 'failed' });
+    }
+  }
   let lastId: string | null = null;
   for (;;) {
     const rows = (lastId === null ? firstPage.all(batchSize) : nextPage.all(lastId, batchSize)) as unknown as ComputerReapRow[];

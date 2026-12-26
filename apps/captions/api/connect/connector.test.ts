@@ -203,6 +203,46 @@ describe("the tunnel process", () => {
     brokerReply = () => Response.json({ unchanged: true });
   });
 
+  it("retries the first download and cancels a stalled retry on stop", async () => {
+    saveConnectState(linked);
+    delete process.env.CT_CLOUDFLARED_PATH;
+    const previous = globalThis.fetch;
+    let downloads = 0;
+    let aborted = false;
+    globalThis.fetch = (url, init) => {
+      if (String(url).startsWith("https://broker.test")) return previous(url, init);
+      if (++downloads === 1) return Promise.resolve(new Response(null, { status: 503 }));
+      return new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => {
+        aborted = true;
+        reject(new Error("stopped"));
+      }));
+    };
+    try {
+      startConnector();
+      await until(() => downloads === 2);
+      await stopConnector();
+      expect(aborted).toBe(true);
+    } finally {
+      globalThis.fetch = previous;
+      process.env.CT_CLOUDFLARED_PATH = fake;
+      await unlinkConnector();
+    }
+  });
+
+  it("includes the running server port in renewals", async () => {
+    saveConnectState(linked);
+    vi.stubEnv("PORT", "43300");
+    brokerReply = () => Response.json({ tunnel_token: linked.tunnelToken });
+    try {
+      await renewNow();
+      expect(JSON.parse(asks.at(-1)!.body.payload).origin).toBe("http://127.0.0.1:43300");
+      expect(connectState()?.origin).toBe("http://127.0.0.1:43300");
+    } finally {
+      vi.unstubAllEnvs();
+      saveConnectState(null);
+    }
+  });
+
   it("does nothing on a computer that is not linked", async () => {
     const before = starts().length;
     startConnector();

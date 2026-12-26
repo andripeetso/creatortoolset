@@ -10,6 +10,10 @@ export function openDb(file: string): DatabaseSync {
       status TEXT NOT NULL,
       account_id TEXT,
       expires_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS tunnel_cleanup (
+      id TEXT PRIMARY KEY,
+      tunnel_id TEXT NOT NULL,
+      dns_id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS challenges (
       nonce TEXT PRIMARY KEY,
       account_id TEXT NOT NULL,

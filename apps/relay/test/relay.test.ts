@@ -348,12 +348,65 @@ test('bad account tokens are 401 on every account route; unknown routes are 404'
 // --- reaper and tunnel renew ---
 
 // What the computer's server sends for its tunnel (api/connect/broker.ts renewTunnel).
-function tunnelProof(c: ReturnType<typeof computer>, id: string, o: { at?: number; purpose?: string; jti?: string | null } = {}) {
-  const payload = JSON.stringify({ purpose: o.purpose ?? 'tunnel', computer_id: id, at: o.at ?? clock, ...(o.jti === null ? {} : { jti: o.jti ?? randomBytes(16).toString('hex') }) });
+function tunnelProof(c: ReturnType<typeof computer>, id: string, o: { at?: number; purpose?: string; jti?: string | null; origin?: string } = {}) {
+  const payload = JSON.stringify({ purpose: o.purpose ?? 'tunnel', origin: o.origin, computer_id: id, at: o.at ?? clock, ...(o.jti === null ? {} : { jti: o.jti ?? randomBytes(16).toString('hex') }) });
   return { public_key: c.spki, payload, signature: sign(null, Buffer.from(payload), c.key).toString('base64') };
 }
-const renew = (c: ReturnType<typeof computer>, id: string, o: { at?: number; purpose?: string; jti?: string | null } = {}) =>
+const renew = (c: ReturnType<typeof computer>, id: string, o: { at?: number; purpose?: string; jti?: string | null; origin?: string } = {}) =>
   api('POST', `/v1/computers/${id}/tunnel`, { body: tunnelProof(c, id, o) });
+
+test('first link recovers a lost answer at the limit, only with the original computer and account', async () => {
+  deps.limitFor = () => 1;
+  const { c, id, out } = await linkOne();
+  const nonce = async () => (await api('POST', '/v1/computers/link-challenges', { token: acct(), body: { resume: true } })).json.challenge;
+  const again = await api('POST', '/v1/computers/link', { token: acct(), body: signedLink(c, await nonce()) });
+  assert.equal(again.json.tunnelToken, out.tunnelToken);
+  assert.equal(again.json.computerId, id);
+  assert.equal(fake.tunnels.size, 1);
+  assert.equal(fake.records.size, 1);
+  assert.equal((await api('POST', '/v1/computers/link', { token: acct(), body: signedLink(computer(), await nonce()) })).status, 403);
+  const other = acct('other');
+  assert.equal((await api('POST', '/v1/computers/link', { token: other, body: signedLink(c, await challenge(other)) })).status, 409);
+});
+
+test('unfinished link can resume after the tunnel was saved but before DNS', async () => {
+  const { c, id } = await linkOne();
+  fake.records.clear();
+  deps.db.prepare("UPDATE computers SET dns_id = '' WHERE id = ?").run(id);
+  const result = await api('POST', '/v1/computers/link', { token: acct(), body: signedLink(c, await challenge()) });
+  assert.equal(result.status, 200);
+  assert.equal(fake.tunnels.size, 1);
+  assert.equal(fake.records.size, 1);
+});
+
+test('a partial unlink retires the computer immediately and a sweep finishes cleanup', async () => {
+  const { c, id } = await linkOne();
+  await renew(c, id);
+  const real = deps.cf.deleteTunnel;
+  deps.cf.deleteTunnel = async () => { throw new Error('offline'); };
+  assert.equal((await api('DELETE', '/v1/computers/' + id, { token: acct() })).status, 204);
+  assert.equal(fake.records.size, 0);
+  assert.equal(fake.tunnels.size, 1);
+  assert.equal((await renew(c, id)).status, 404);
+  assert.deepEqual((await api('GET', '/v1/computers', { token: acct() })).json.computers, []);
+  deps.cf.deleteTunnel = real;
+  await reap(deps, { afterSeconds: 1800, dryRun: false });
+  assert.equal(fake.tunnels.size, 0);
+  assert.equal(deps.db.prepare('SELECT * FROM tunnel_cleanup').get(), undefined);
+});
+
+test('renew updates a changed port and retries interrupted routing', async () => {
+  const { c, id } = await linkOne();
+  const origin = 'http://127.0.0.1:43300';
+  const real = deps.cf.configureIngress;
+  deps.cf.configureIngress = async () => { throw new Error('offline'); };
+  assert.equal((await renew(c, id, { origin })).status, 502);
+  deps.cf.configureIngress = real;
+  assert.equal((await renew(c, id, { origin })).status, 200);
+  assert.ok(JSON.stringify([...fake.tunnels.values()][0]).includes(origin));
+  assert.equal((await renew(c, id, { origin: 'http://127.0.0.1:99999' })).status, 400);
+  assert.equal((await renew(c, id, { origin: 'https://example.test' })).status, 400);
+});
 
 test('renew: a standing tunnel is unchanged, with no Cloudflare call; the ask marks the computer as one that recovers', async () => {
   const { c, id } = await linkOne();

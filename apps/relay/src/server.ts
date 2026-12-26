@@ -142,7 +142,7 @@ export async function handle(d: Deps, req: Request): Promise<Response> {
     }
 
     if (req.method === 'POST' && path === '/v1/computers') {
-      return json(200, createChallenge(link, accountOf(d, req, self)));
+      return json(200, createChallenge(link, accountOf(d, req, self), (await body(req)).resume === true));
     }
     if (req.method === 'POST' && path === '/v1/computers/link') {
       return json(200, await linkComputer(link, accountOf(d, req, self), await body(req)));
@@ -185,7 +185,7 @@ export async function handle(d: Deps, req: Request): Promise<Response> {
 
     // Account-token linking (the Mac app's switch): a challenge, then the computer's own signed proof of it.
     if (req.method === 'POST' && path === '/v1/computers/link-challenges') {
-      const c = createChallenge(link, accountOf(d, req, self));
+      const c = createChallenge(link, accountOf(d, req, self), (await body(req)).resume === true);
       return json(200, { challenge: c.nonce, expiresAt: new Date((d.now() + c.expires_in) * 1000).toISOString() });
     }
     // A phone signed in to the account (connect.ts).

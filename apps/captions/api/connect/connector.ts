@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writ
 import path from "node:path";
 import { promisify } from "node:util";
 import { env } from "../lib/env";
-import { BrokerError, renewTunnel } from "./broker";
+import { BrokerError, currentOrigin, renewTunnel } from "./broker";
 import { connectState, saveConnectState } from "./state";
 
 // The tunnel's byte carrier: cloudflared, a pinned release, run by this server as a child process. It connects out to
@@ -57,7 +57,7 @@ export async function installVerified(bytes: Buffer, pin: Pin, dest: string): Pr
  * The path of a verified cloudflared, downloading it on first use. An installed file is trusted as is, because it can
  * only get there through installVerified. ponytail: no re-hash on every start; add one if the data folder is shared.
  */
-export async function ensureCloudflared(fetchImpl: typeof fetch = fetch): Promise<string> {
+export async function ensureCloudflared(fetchImpl: typeof fetch = fetch, signal?: AbortSignal): Promise<string> {
   const override = process.env.CT_CLOUDFLARED_PATH;
   if (override) {
     if (!existsSync(override)) throw new Error(`CT_CLOUDFLARED_PATH does not exist: ${override}`);
@@ -68,7 +68,7 @@ export async function ensureCloudflared(fetchImpl: typeof fetch = fetch): Promis
   const key = `${process.platform}-${process.arch}`;
   const pin = PINNED[key];
   if (!pin) throw new Error(`no pinned cloudflared for ${key}`);
-  const res = await fetchImpl(RELEASE + pin.file, { redirect: "follow" });
+  const res = await fetchImpl(RELEASE + pin.file, { redirect: "follow", signal });
   if (!res.ok) throw new Error(`cloudflared download failed: HTTP ${res.status}`);
   await installVerified(Buffer.from(await res.arrayBuffer()), pin, dest);
   return dest;
@@ -79,6 +79,7 @@ export async function ensureCloudflared(fetchImpl: typeof fetch = fetch): Promis
 let run: Promise<void> | null = null;
 let child: ChildProcess | null = null;
 let stopping = false;
+let installing: AbortController | undefined;
 let starts = 0;
 let wake: (() => void) | null = null;
 
@@ -143,8 +144,10 @@ export async function renewNow(): Promise<void> {
     const token = await renewTunnel(s, AbortSignal.any([request.signal, AbortSignal.timeout(90_000)]));
     const now = currentLink();
     if (!now) return;
+    if (token && (token !== now.tunnelToken || now.origin !== currentOrigin(now))) {
+      saveConnectState({ ...now, origin: currentOrigin(now), tunnelToken: token });
+    }
     if (token && token !== now.tunnelToken) {
-      saveConnectState({ ...now, tunnelToken: token });
       console.log("connector: the broker gave this computer a new tunnel; restarting it");
       child?.kill("SIGTERM");
       wake?.();
@@ -184,7 +187,7 @@ export function startConnector(): void {
 }
 
 async function supervise(): Promise<void> {
-  const bin = await ensureCloudflared();
+  let bin: string | undefined;
   let delay = 1_000;
   while (!stopping) {
     const token = connectState()?.tunnelToken; // read on every start: a renew may have replaced it
@@ -192,6 +195,21 @@ async function supervise(): Promise<void> {
       await pause(delay);
       delay = Math.min(delay * 2, 30_000);
       continue;
+    }
+    if (!bin) {
+      installing = new AbortController();
+      try {
+        bin = await ensureCloudflared(fetch, AbortSignal.any([installing.signal, AbortSignal.timeout(90_000)]));
+      } catch (error) {
+        if (stopping) return;
+        console.warn("connector: installation failed, retrying", error instanceof Error ? error.message : error);
+        await pause(delay);
+        delay = Math.min(delay * 2, 30_000);
+        continue;
+      } finally {
+        installing = undefined;
+      }
+      continue; // re-read the token after the download, including any renewal during it
     }
     const began = Date.now();
     // The token goes in the environment, not in argv (argv shows in `ps`). Only PATH is passed on, not the server's env.
@@ -229,6 +247,7 @@ const pause = (ms: number) =>
 /** Stops the tunnel: SIGTERM, SIGKILL after 10 s, and no restart. Resolves once the process is gone. */
 export async function stopConnector(): Promise<void> {
   stopping = true;
+  installing?.abort();
   asking?.abort();
   asking = undefined;
   clearTimeout(renewTimer);

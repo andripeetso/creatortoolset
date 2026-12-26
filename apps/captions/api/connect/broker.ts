@@ -63,7 +63,7 @@ export async function linkThisComputer(o: {
   origin: string;
 }): Promise<ConnectState> {
   const key = computerKey();
-  const challenge = await call(o.brokerUrl, "/v1/computers", { token: o.accessToken });
+  const challenge = await call(o.brokerUrl, "/v1/computers", { token: o.accessToken, body: { resume: true } });
   const payload = JSON.stringify({ nonce: challenge.nonce, name: o.name, origin: o.origin });
   const signature = sign(null, Buffer.from(payload), key.privateKey).toString("base64");
   const publicKey = key.publicKey.export({ type: "spki", format: "der" }).toString("base64");
@@ -101,7 +101,7 @@ export async function linkThisComputer(o: {
 export async function renewTunnel(s: ConnectState, signal?: AbortSignal): Promise<string | null> {
   const key = computerKey();
   // jti: the broker takes each ask once
-  const payload = JSON.stringify({ purpose: "tunnel", computer_id: s.computerId, at: Math.floor(Date.now() / 1000), jti: randomUUID() });
+  const payload = JSON.stringify({ purpose: "tunnel", computer_id: s.computerId, origin: currentOrigin(s), at: Math.floor(Date.now() / 1000), jti: randomUUID() });
   const r = await call(s.brokerUrl, `/v1/computers/${s.computerId}/tunnel`, {
     signal,
     body: {
@@ -113,6 +113,10 @@ export async function renewTunnel(s: ConnectState, signal?: AbortSignal): Promis
   if (r.unchanged === true) return null;
   if (typeof r.tunnel_token !== "string" || !r.tunnel_token) throw new BrokerError(502, "invalid_response");
   return r.tunnel_token;
+}
+
+export function currentOrigin(s: ConnectState): string {
+  return process.env.PORT ? "http://127.0.0.1:" + process.env.PORT : s.origin;
 }
 
 /** The account id in a broker token. Read, not verified: the token came from the broker over TLS a moment ago. */

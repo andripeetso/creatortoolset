@@ -38,6 +38,17 @@ final class ConnectTests: XCTestCase {
         XCTAssertEqual(cache.list(for: "cta_a", now: t0), [])   // what was listed stays for its minute
     }
 
+    func testNewLinkDiscardsTheOldListEvenIfRefreshFails() {
+        var cache = BrokerCache()
+        cache.keep(list: [], for: "account")
+        let pending = cache.revision
+        cache.linkChanged()
+        cache.failed(BrokerError.status(503))
+        XCTAssertNotEqual(pending, cache.revision)
+        XCTAssertNil(cache.list(for: "account"))
+        XCTAssertFalse(droppedFromAccount(linkedId: "new", list: cache.list(for: "account")))
+    }
+
     func testTheComputersAreAskedForAtMostOnceAMinute() {
         var cache = BrokerCache()
         let t0 = Date()
