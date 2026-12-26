@@ -743,9 +743,9 @@ export async function saveChecked(href: string): Promise<string | null> {
     // a zip says what it would hold without being built (?check); a file starts to come and is cut off below, and a
     // redirect to where it is kept (a bucket's signed link) is the server agreeing
     const res = await fetch(`${href}${href.includes("?") ? "&" : "?"}check=1`, { redirect: "manual", signal: ask.signal });
-    const said = res.headers.get("content-type")?.includes("json") ? ((await res.json().catch(() => null)) as { error?: string; leftOut?: number; over?: number } | null) : null;
+    const said = res.headers.get("content-type")?.includes("json") ? ((await res.json().catch(() => null)) as { error?: string; leftOut?: number; over?: number; zipPlan?: string } | null) : null;
     if (!res.ok && res.type !== "opaqueredirect") return said?.error || "This can't be downloaded";
-    saveFile(href);
+    saveFile(said?.zipPlan ? `${href}${href.includes("?") ? "&" : "?"}zipPlan=${encodeURIComponent(said.zipPlan)}` : href);
     const files = (n: number) => (n === 1 ? "1 file" : `${n} files`);
     const notes = [
       said?.leftOut ? `${files(said.leftOut)} left out: not on this server` : "",

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
@@ -80,11 +80,12 @@ describe("Download as one zip", () => {
     registerLibrarySlot("test-bulk", { policies: [{ sourceId: "library", canSee: (_v, a) => a.assetId !== "hid" }] });
     try {
       // asked first by the page: what the zip would hold, with nothing zipped
-      expect(await (await call("owner-z", "GET", "/api/library/lib_z/zip?ids=c1,c2,hid,gone,nope&check=1")).json()).toEqual({ files: 2, leftOut: 3, over: 0 });
+      expect(await (await call("owner-z", "GET", "/api/library/lib_z/zip?ids=c1,c2,hid,gone,nope&check=1")).json()).toMatchObject({ files: 2, leftOut: 3, over: 0 });
       const r = await call("owner-z", "GET", "/api/library/lib_z/zip?ids=c1,c2,hid,gone,nope");
       expect(r.status).toBe(200);
       expect(r.headers.get("content-type")).toBe("application/zip");
       const zip = Buffer.from(await r.arrayBuffer());
+      expect(Number(r.headers.get("content-length"))).toBe(zip.length);
       expect(names(zip)).toEqual(["Clip.mp4", "Clip (2).mp4"]);
       expect(zip.includes("first clip bytes")).toBe(true);
       expect(zip.includes("second clip bytes")).toBe(true);
@@ -265,33 +266,79 @@ it("offers only the allowed proxy when a library retains an original for process
   }
 });
 
-it("protects earlier ZIP entries from eviction and releases them on completion, cancellation or read failure", async () => {
+it("falls back to an allowed proxy only by request when the original key is stale", async () => {
+  seed("stale", "Footage", "lost", { file: false });
+  const key = "libraries/lib_z/v/stale-v1/proxy";
+  const at = path.join(dir, "library", "blobs", key);
+  mkdirSync(path.dirname(at), { recursive: true });
+  writeFileSync(at, "proxy bytes");
+  libraryDb().prepare("INSERT INTO derivatives (version_id, kind, storage_key, bytes) VALUES ('stale-v1', 'proxy', ?, 11)").run(key);
+  const url = "/api/library/lib_z/zip?ids=stale";
+  expect((await call("owner-z", "GET", url)).status).toBe(404);
+  const withProxy = url + "&includeProxies=1";
+  const plan = await (await call("owner-z", "GET", withProxy + "&check=1")).json() as { files: number; zipPlan: string };
+  expect(plan.files).toBe(1);
+  const checked = withProxy + "&zipPlan=" + plan.zipPlan;
+  const archive = Buffer.from(await (await call("owner-z", "GET", checked)).arrayBuffer());
+  expect(names(archive)).toEqual(["Footage (proxy).mp4"]);
+  expect(archive.includes("proxy bytes")).toBe(true);
+  // Same file count, but an original has appeared since the check.
+  writeFileSync(path.join(path.dirname(at), "source"), "original");
+  expect((await call("owner-z", "GET", checked)).status).toBe(409);
+});
+
+it("reports storage errors instead of silently omitting a clip from the selection", async () => {
+  const url = "/api/library/lib_z/zip?ids=c1,c2";
+  const stat = vi.spyOn(blobs, "stat").mockRejectedValue(new Error("Storage unavailable"));
+  try {
+    expect((await call("owner-z", "GET", url + "&check=1")).status).toBe(503);
+    expect((await call("owner-z", "GET", url)).status).toBe(503);
+  } finally {
+    stat.mockRestore();
+  }
+});
+
+it("pins one ZIP file at a time and fails the stream if a promised entry cannot be read", async () => {
   const cache = path.join(dir, "small-cache");
   const first = "libraries/lib_z/v/c1-v1/source";
   const second = "libraries/lib_z/v/c2-v1/source";
   const url = "/api/library/lib_z/zip?ids=c1,c2";
-  let loseFirst = false;
+  let failure = "";
+  const observed: boolean[][] = [];
   const copy = vi.spyOn(blobs, "localCopy").mockImplementation(async (key) => {
+    observed.push([isCachePinned(first), isCachePinned(second)]);
     const file = path.join(cache, key);
     mkdirSync(path.dirname(file), { recursive: true });
-    writeFileSync(file, key);
+    copyFileSync(path.join(dir, "library", "blobs", key), file);
     await evictCache(cache, file, 1);
-    if (key === second && loseFirst) rmSync(path.join(cache, first));
+    if (key === second) {
+      if (failure === "fetch") throw new Error("Offline");
+      if (failure === "short") writeFileSync(file, "cut");
+      if (failure === "read") rmSync(file);
+    }
     return file;
   });
   const released = () => expect.poll(() => isCachePinned(first) || isCachePinned(second)).toBe(false);
   try {
     expect((await call("owner-z", "GET", url + "&check=1")).status).toBe(200);
     expect(copy).not.toHaveBeenCalled();
-    const zip = await call("owner-z", "GET", url);
+    const zip = Buffer.from(await (await call("owner-z", "GET", url)).arrayBuffer());
+    expect(observed).toEqual([[true, false], [false, true]]);
+    expect(existsSync(path.join(cache, first))).toBe(false);
+    expect(zip.includes("first clip bytes")).toBe(true);
+    expect(zip.includes("second clip bytes")).toBe(true);
+    await released();
+    for (failure of ["fetch", "read", "short"]) {
+      await expect((await call("owner-z", "GET", url)).arrayBuffer()).rejects.toThrow();
+      await released();
+    }
+    let resolve!: (file: string) => void;
+    copy.mockImplementationOnce(() => new Promise<string>((done) => { resolve = done; }));
+    const cancelled = await call("owner-z", "GET", url);
     expect(isCachePinned(first)).toBe(true);
-    expect(names(Buffer.from(await zip.arrayBuffer()))).toHaveLength(2);
+    await cancelled.body!.cancel();
     await released();
-    await (await call("owner-z", "GET", url)).body!.cancel();
-    await released();
-    loseFirst = true;
-    await expect((await call("owner-z", "GET", url)).arrayBuffer()).rejects.toThrow();
-    await released();
+    resolve(path.join(cache, first));
   } finally {
     copy.mockRestore();
   }

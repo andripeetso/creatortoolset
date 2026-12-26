@@ -671,12 +671,14 @@ function Note({ note, file, error }: { note: PlayerNote; error: string; file: Re
   return (
     <div className="flex flex-col items-center gap-2">
       <p role="status" className="text-sm">Can't play this format here</p>
-      <Button size="sm" variant="secondary" asChild>
-        <a href={file.href} download={file.name}>
-          <Download className="h-4 w-4" />
-          {file.label}
-        </a>
-      </Button>
+      {file && (
+        <Button size="sm" variant="secondary" asChild>
+          <a href={file.href} download={file.name}>
+            <Download className="h-4 w-4" />
+            {file.label}
+          </a>
+        </Button>
+      )}
       {error && (
         <details className="max-w-xs text-xs">
           <summary className="cursor-pointer py-2">Playback details</summary>

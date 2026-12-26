@@ -391,7 +391,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
-        {inFinder && (
+        {inFinder && file && (
           <DropdownMenuItem asChild>
             <a href={file.href} download={file.name}>
               <Download className="h-4 w-4" />
@@ -653,7 +653,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
               Show in Finder
             </Button>
           ) : (
-            (a.state !== "missing" || needsProxyDownload(a)) && (
+            file && (a.state !== "missing" || current?.download || needsProxyDownload(a)) && (
               <Button size="sm" variant="outline" asChild>
                 <a href={file.href} download={file.name}>
                   <Download className="h-4 w-4" />
@@ -763,8 +763,8 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
       <span className="text-xs text-zinc-500">Versions</span>
       <ul className="-mx-1 flex flex-col">
         {detail.versions.map((v) => {
-          const file = clipDownload({ title: `${a.title} v${v.n}`, versionId: v.id, proxyOnly: v.download === "proxy" || undefined });
-          const label = `${file.label} version ${v.n}`;
+          const file = clipDownload({ title: `${a.title} v${v.n}`, versionId: v.id, download: v.download });
+          const label = file ? `${file.label} version ${v.n}` : undefined;
           return (
             <li key={v.id} className="flex items-center gap-2 rounded px-1 text-sm hover:bg-zinc-500/10">
               <span className="w-5 shrink-0 tabular-nums text-zinc-500">{v.n}</span>
@@ -772,7 +772,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
                 {day(v.createdAt)}
                 <span className="text-zinc-500">{` · ${fmtBytes(v.bytes)} · ${v.createdBy}${detail.versions.some((x) => x.blurred) ? (v.blurred ? " · Blurred" : " · Original") : ""}`}</span>
               </span>
-              {v.download !== null && <Button size="icon" variant="ghost" className="h-7 w-7 shrink-0" asChild>
+              {file && <Button size="icon" variant="ghost" className="h-7 w-7 shrink-0" asChild>
                 <a href={file.href} download={file.name} aria-label={label} title={label}>
                   <Download className="h-3.5 w-3.5" />
                 </a>

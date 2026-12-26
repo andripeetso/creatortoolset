@@ -20,10 +20,11 @@ describe("saveChecked", () => {
 
   it("saves a zip, asked with ?check, and says what it leaves out", async () => {
     const click = clicked();
-    answer(json({ files: 3, leftOut: 2, over: 1 }));
+    answer(json({ files: 3, leftOut: 2, over: 1, zipPlan: "checked" }));
     expect(await saveChecked("/api/library/lib/zip?ids=a,b")).toBe("2 files left out: not on this server. 1 file left out: one zip holds no more");
     expect(vi.mocked(fetch).mock.calls[0]![0]).toBe("/api/library/lib/zip?ids=a,b&check=1");
     expect(click).toHaveBeenCalledOnce();
+    expect((click.mock.instances[0] as unknown as HTMLAnchorElement).getAttribute("href")).toBe("/api/library/lib/zip?ids=a,b&zipPlan=checked");
   });
 
   it("saves a file whose first byte comes back, with nothing to say", async () => {

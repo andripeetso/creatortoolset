@@ -228,6 +228,15 @@ describe("under Originals hosted", () => {
     expect(host.textContent).not.toContain("Proxies aren't uploaded");
   });
 
+  it("shows the playback error without a download when the version has no available file", async () => {
+    answer = undefined;
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ libraries: [{ id: "lib", settings: { upload: "all" } }] })));
+    await openWith({ state: "ready", jobs: [], versions: [{ id: "v1", download: null }] }, { ...card, proxyOnly: true });
+    await fire("error");
+    expect(host.textContent).toContain("Can't play this format here");
+    expect(host.querySelector("a[download]")).toBeNull();
+  });
+
   it("links to the proxy when the player fails and the original cannot be downloaded", async () => {
     answer = undefined;
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ libraries: [{ id: "lib", settings: { upload: "all" } }] })));

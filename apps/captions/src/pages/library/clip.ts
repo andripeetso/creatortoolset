@@ -123,7 +123,7 @@ export function playerNote(state: AssetCard["state"], detail: AssetDetail | null
 /** The lighter copy is there: a file that failed is worth one more try. */
 export const copyReady = (detail: AssetDetail | null) => !!detail?.jobs.some((j) => j.kind === "proxy" && j.state === "done");
 
-type DownloadClip = Pick<AssetCard, "versionId" | "title" | "proxyOnly">;
+type DownloadClip = Pick<AssetCard, "versionId" | "title" | "proxyOnly"> & Pick<AssetDetail["versions"][number], "download">;
 
 /** The original's address and the name it is saved under: the title, with the file's own extension when its path is known. */
 export function original(a: DownloadClip, detail: AssetDetail | null) {
@@ -135,7 +135,10 @@ export function original(a: DownloadClip, detail: AssetDetail | null) {
 export const needsProxyDownload = (a: DownloadClip) => !!a.proxyOnly;
 
 export function clipDownload(a: DownloadClip, detail: AssetDetail | null = null, originalLabel = "Download") {
-  return needsProxyDownload(a)
+  // Older servers omit the field. An explicit null means neither file may be downloaded.
+  const kind = a.download !== undefined ? a.download : detail?.versions?.find((v) => v.id === a.versionId)?.download;
+  if (kind === null) return null;
+  return kind === "proxy" || (kind === undefined && needsProxyDownload(a))
     ? { href: `/api/library/media/${a.versionId}/proxy?download=1`, name: `${a.title} (proxy).mp4`, label: "Download proxy" }
     : { ...original(a, detail), label: originalLabel };
 }

@@ -637,6 +637,18 @@ describe("failed server upload", () => {
 });
 
 
+it("hides the main download for an unavailable version but keeps an older version available", async () => {
+  mac = { v2: { state: "gone" } };
+  const remote = { ...card, placeWord: undefined, onMac: "Studio" };
+  server.detail = {
+    ...detail, ...remote, sourcePath: undefined,
+    versions: detail.versions.map((v) => ({ ...v, download: v.id === "v2" ? null : "original" })),
+  };
+  await open(false, true, remote);
+  expect(document.querySelector('a[download][href*="/v2/"]')).toBeNull();
+  expect(document.querySelector('[aria-label="Download version 1"]')?.getAttribute("href")).toBe("/api/library/media/v1/source");
+});
+
 it("saves the proxy and the whole timestamped transcript when the original is missing", async () => {
   mac = { v2: { state: "gone" } };
   const missing = { ...card, proxyOnly: true as const, state: "missing" as const, onMac: "Studio", placeWord: { word: "missing" as const, computer: "Studio" }, proxy: { w: 1280, h: 720, server: true as const } };
