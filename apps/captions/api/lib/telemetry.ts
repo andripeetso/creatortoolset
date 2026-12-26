@@ -64,13 +64,17 @@ function installId(): string {
   return id;
 }
 
-export const base = () => ({ id: installId(), version: process.env.CT_VERSION ?? "", os: platform(), arch: arch() });
+export function base() {
+  let id = "";
+  try { id = installId(); } catch { /* Missing storage must never take down the server. */ }
+  return { id, version: process.env.CT_VERSION ?? "", os: platform(), arch: arch() };
+}
 
 // "retry": offline or the site down, the counts wait for the next send; "refused": the site will never take them, so
 // they go (kept, they would be refused again each time and block what comes after)
-const post = (url: string, body: unknown): Promise<"sent" | "retry" | "refused"> =>
-  fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(10_000) })
-    .then((r) => (r.ok ? "sent" : r.status >= 500 ? "retry" : "refused"))
+const post = (url: string, body: { id: string } & Record<string, unknown>): Promise<"sent" | "retry" | "refused"> =>
+  !body.id ? Promise.resolve("retry") : fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(10_000) })
+    .then((r) => (r.ok ? "sent" : r.status >= 500 || r.status === 408 || r.status === 429 ? "retry" : "refused"))
     .catch(() => "retry" as const);
 
 /* ---- check-ins ---- */
@@ -192,8 +196,10 @@ export function loadPendingEvents(): number {
     const loaded = parsed.filter(isTelemetryEvent);
     if (loaded.length > 0) events = [...loaded, ...events].slice(0, EVENTS_MAX);
     return loaded.length;
-  } catch {
-    rmSync(file, { force: true });
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      try { rmSync(file, { force: true }); } catch { /* Storage is unavailable. */ }
+    }
     return 0;
   }
 }
@@ -288,7 +294,7 @@ let hourFrom = 0;
 let inHour = 0;
 
 /** A crash or an error. The same message is sent once an hour at most (its repeats ride along as `count`), 20 an hour in all. */
-export function reportCrash(where: "server" | "web", error: unknown, now = Date.now(), native = false): void {
+export function reportCrash(where: "server" | "web", error: unknown, now = Date.now(), native = false, version = process.env.CT_VERSION ?? ""): void {
   const e = error instanceof Error ? error : new Error(String(error));
   const message = scrub(`${e.name && e.name !== "Error" ? `${e.name}: ` : ""}${e.message}`).slice(0, 500);
   // kept even with reports off: a bug report the person sends themselves carries the last few (api/bug-report.ts)
@@ -305,40 +311,85 @@ export function reportCrash(where: "server" | "web", error: unknown, now = Date.
   lastSent.set(key, now);
   const count = 1 + (repeats.get(key) ?? 0);
   repeats.delete(key);
-  void post(`${pingUrl()}/crash`, { ...base(), where, message, stack: scrub(e.stack ?? "").slice(0, 4000), count });
+  const report = queueCrash({ where, message, stack: scrub(e.stack ?? "").slice(0, 4000), count, version });
+  void deliverCrash(report);
 }
 
-/** A crash that ends the process can't wait for a request: it is written down and sent at the next start. */
+type Crash = { where: "server" | "web"; message: string; stack: string; count: number; version: string };
+let pendingCrashes: Crash[] | undefined;
+const sending = new Set<Crash>();
+
+function crashes(): Crash[] {
+  if (pendingCrashes) return pendingCrashes;
+  try {
+    const kept = JSON.parse(readFileSync(crashFile(), "utf8"));
+    // Earlier releases kept just one fatal error, without its version.
+    pendingCrashes = (Array.isArray(kept) ? kept : [kept]).filter(r => typeof r?.message === "string").map(r => ({
+      where: r.where === "web" ? "web" : "server",
+      message: scrub((r.name && r.name !== "Error" ? r.name + ": " : "") + r.message).slice(0, 500),
+      stack: scrub(typeof r.stack === "string" ? r.stack : "").slice(0, 4000),
+      count: Number.isSafeInteger(r.count) ? r.count : 1, version: typeof r.version === "string" ? r.version : "",
+    }));
+  } catch { pendingCrashes = []; }
+  return pendingCrashes;
+}
+
+function saveCrashes() {
+  try {
+    const file = crashFile();
+    if (!pendingCrashes?.length) return rmSync(file, { force: true });
+    writeFileSync(file + ".tmp", JSON.stringify(pendingCrashes), { mode: 0o600 });
+    renameSync(file + ".tmp", file);
+  } catch { /* Keep reporting failures out of the crash path. */ }
+}
+
+function queueCrash(report: Crash) {
+  const queue = crashes();
+  const previous = queue.find(r => !sending.has(r) && r.version === report.version && r.where === report.where &&
+    r.message === report.message && r.stack === report.stack);
+  if (previous) previous.count += report.count;
+  else queue.push(report);
+  saveCrashes();
+  return previous ?? report;
+}
+
+// A crash can end the process before the request finishes. Retire only the report that got an answer.
+async function deliverCrash(report: Crash) {
+  if (sending.has(report)) return;
+  sending.add(report);
+  try {
+    if (await post(pingUrl() + "/crash", { ...base(), ...report }) === "retry") return;
+    const i = crashes().indexOf(report);
+    if (i >= 0) {
+      crashes().splice(i, 1);
+      saveCrashes();
+    }
+  } finally { sending.delete(report); }
+}
+
+export async function sendPendingCrashes() {
+  if (!telemetryOn()) return;
+  await Promise.all(crashes().slice(0, CRASHES_PER_HOUR).map(deliverCrash));
+}
+
 function keepFatal(error: unknown): void {
   if (!telemetryOn()) return;
   try {
     const e = error instanceof Error ? error : new Error(String(error));
-    writeFileSync(crashFile(), JSON.stringify({ name: e.name, message: e.message, stack: e.stack }));
-  } catch {
-    // the disk is full or gone: nothing to keep it on
-  }
-}
-
-function sendKeptFatal(): void {
-  if (!existsSync(crashFile())) return;
-  try {
-    const kept = JSON.parse(readFileSync(crashFile(), "utf-8")) as { name?: string; message?: string; stack?: string };
-    reportCrash("server", Object.assign(new Error(kept.message ?? ""), { name: kept.name ?? "Error", stack: kept.stack }));
-  } catch {
-    // unreadable: dropped
-  }
-  rmSync(crashFile(), { force: true });
+    queueCrash({ where: "server", message: scrub(e.toString()).slice(0, 500), stack: scrub(e.stack ?? "").slice(0, 4000),
+      count: 1, version: process.env.CT_VERSION ?? "" });
+  } catch { /* Nothing may interfere with process termination. */ }
 }
 
 export function readMacIncidents() {
-  consumeMacIncidents((kind, at, status, count) => {
+  consumeMacIncidents((kind, at, status, count, version) => {
     if (!telemetryOn()) return;
     track("mac incident", { kind, status, count }, at);
     if (kind !== "server-restart") {
       const stage = ["unknown", "shell", "server", "sign-in"][status] ?? "unknown";
       const message = kind === "mac-launch-interrupted" ? `mac-launch-interrupted (${stage})`
         : kind.startsWith("server-") ? `${kind} (status ${status}, ${count} in five minutes)` : kind;
-      reportCrash(kind === "web-terminated" ? "web" : "server", Object.assign(new Error(message), { stack: "" }), Date.now(), true);
+      reportCrash(kind === "web-terminated" ? "web" : "server", Object.assign(new Error(message), { stack: "" }), Date.now(), true, version);
     }
   });
 }
@@ -355,7 +406,8 @@ export function startTelemetry(): void {
   if (!telemetryBuild()) return;
   // the monitor only watches: Node still prints the error and stops, as it does without it
   process.on("uncaughtExceptionMonitor", keepFatal);
-  sendKeptFatal();
+  void sendPendingCrashes();
+  setInterval(() => void sendPendingCrashes(), EVENTS_MS).unref();
   if (!loadedPending) {
     loadedPending = true;
     loadPendingEvents();
@@ -382,6 +434,8 @@ telemetryApp.put("/", async (c) => {
   else {
     mkdirSync(env.dataDir, { recursive: true });
     writeFileSync(offFile(), "");
+    pendingCrashes = [];
+    saveCrashes();
     events = [];
     inFlight = [];
     rmSync(eventsFile(), { force: true });

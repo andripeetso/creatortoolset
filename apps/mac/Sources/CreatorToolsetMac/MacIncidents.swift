@@ -19,13 +19,16 @@ enum MacIncidents {
         (try? JSONSerialization.jsonObject(with: Data(contentsOf: file))) as? [[String: Any]] ?? []
     }
 
-    static func record(_ kind: String, status: Int32 = 0, count: Int = 0, at: Date = Date(), eligible: Bool = true) {
+    private static let version = releaseEnv(Bundle.main.infoDictionary)["CT_VERSION"] ?? ""
+
+    static func record(_ kind: String, status: Int32 = 0, count: Int = 0, at: Date = Date(), eligible: Bool = true,
+                       launchVersion: String? = nil) {
         guard !AppLog.underTests else { return }
         let allowed = eligible && enabled
         queue.async {
             let previous = rows()
             let event: [String: Any] = ["id": UUID().uuidString, "at": Int64(at.timeIntervalSince1970 * 1000), "kind": kind,
-                                        "status": Int(status), "count": count, "enabled": allowed]
+                                        "status": Int(status), "count": count, "enabled": allowed, "version": launchVersion ?? version]
             try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
             try? JSONSerialization.data(withJSONObject: Array(previous.suffix(39)) + [event]).write(to: file, options: .atomic)
         }
@@ -71,6 +74,8 @@ enum MacIncidents {
         let now = Date()
         let since = defaults.object(forKey: "lastCrashScan") as? Date
         let previousLaunchAllowed = defaults.bool(forKey: "lastCrashScanEnabled")
+        let previousVersion = defaults.string(forKey: "lastCrashScanVersion")
+        defaults.set(version, forKey: "lastCrashScanVersion")
         let interrupted = beginLaunch(defaults: defaults)
         // Checking the opt-out file can wait on an external disk. An exit before that check finishes
         // must not inherit permission from an earlier launch.
@@ -80,7 +85,7 @@ enum MacIncidents {
             UserDefaults.standard.set(enabled, forKey: "lastCrashScanEnabled")
             guard let since else { return }
             if let interrupted {
-                record("mac-launch-interrupted", status: Int32(interrupted.rawValue), at: since, eligible: previousLaunchAllowed)
+                record("mac-launch-interrupted", status: Int32(interrupted.rawValue), at: since, eligible: previousLaunchAllowed, launchVersion: previousVersion)
             }
             let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/DiagnosticReports")
             let names = [Bundle.main.executableURL?.lastPathComponent, Bundle.main.infoDictionary?["CFBundleName"] as? String].compactMap { $0 }
@@ -90,7 +95,7 @@ enum MacIncidents {
                       date > since, date <= now, let handle = try? FileHandle(forReadingFrom: url) else { continue }
                 defer { try? handle.close() }
                 if let bytes = try? handle.read(upToCount: 8192), isCrash(bytes, bundle: AppIdentity.bundleID) {
-                    record("mac-crash", at: date, eligible: previousLaunchAllowed)
+                    record("mac-crash", at: date, eligible: previousLaunchAllowed, launchVersion: previousVersion)
                 }
             }
         }

@@ -4,7 +4,7 @@ import { env, serverKind } from "./env";
 import { canUpdateProgram } from "../../contracts/local-ai";
 import { nativeIncident, type Incident } from "../../contracts/incidents";
 
-type StoredIncident = Incident & { account?: string; id?: string; enabled?: boolean };
+type StoredIncident = Incident & { account?: string; id?: string; enabled?: boolean; version?: string };
 let recent: StoredIncident[] | undefined;
 const file = () => path.join(env.dataDir, "recent-incidents.json");
 const local = () => serverKind() === "mac";
@@ -51,7 +51,7 @@ const eventId = (r: StoredIncident) => r.id ?? [r.at, r.kind, r.status, r.count,
 let position: { cursor: string; seen: string; dirty: boolean } | undefined;
 
 /** One writer (the app), one reader (its bundled server). Advance even with reports off. */
-export function consumeMacIncidents(emit: (kind: string, at: number, status: number, count: number) => void) {
+export function consumeMacIncidents(emit: (kind: string, at: number, status: number, count: number, version?: string) => void) {
   const folder = process.env.CT_APP_FOLDER;
   if (!folder || !local()) return;
   const cursor = path.join(folder, "mac-incidents-seen");
@@ -73,7 +73,10 @@ export function consumeMacIncidents(emit: (kind: string, at: number, status: num
       const e = nativeIncident(row);
       if (!e) continue;
       remember(e);
-      if (row.enabled === true) emit(e.kind, e.at, e.status, e.count);
+      if (row.enabled === true) {
+        const version = typeof row.version === "string" && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(row.version) ? row.version : undefined;
+        emit(e.kind, e.at, e.status, e.count, version);
+      }
     }
     if (!position.dirty) return;
     writeFileSync(cursor + ".tmp", position.seen, { mode: 0o600 });

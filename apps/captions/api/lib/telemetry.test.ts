@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -39,7 +39,7 @@ describe("usage and crash reports", () => {
     vi.stubEnv("CT_APP_FOLDER", process.env.DATA_DIR!);
     const { incidentsFor } = await import("./incidents");
     const record = (kind: string, at: number, enabled = true) => ({ kind, at, enabled, status: 9, count: 2, raw: "private" });
-    const rows = [record("web-terminated", 1), record("mac-crash", 2, false), record("unknown", 3), { ...record("mac-launch-interrupted", 4), status: 2 }];
+    const rows = [record("web-terminated", 1), record("mac-crash", 2, false), record("unknown", 3), { ...record("mac-launch-interrupted", 4), status: 2, version: "0.1.2" }];
     const file = path.join(process.env.DATA_DIR!, "mac-incidents.json");
     try {
       writeFileSync(file, JSON.stringify(rows));
@@ -47,6 +47,7 @@ describe("usage and crash reports", () => {
       t.readMacIncidents();
       await t.sendEvents();
       expect(sent.filter((r) => r.url.endsWith("/crash")).map((r) => r.body.message)).toEqual(["web-terminated", "mac-launch-interrupted (server)"]);
+      expect(sent.find(r => r.body.message === "mac-launch-interrupted (server)")?.body.version).toBe("0.1.2");
       expect(JSON.stringify(sent)).not.toMatch(/private|unknown|mac-crash/);
       expect(incidentsFor("ana", false)).toHaveLength(0);
       expect(incidentsFor("ana", true).map((e) => e.kind)).toEqual(["web-terminated", "mac-crash", "mac-launch-interrupted"]);
@@ -210,6 +211,34 @@ describe("usage and crash reports", () => {
     expect(String(sent[0].body.stack)).not.toContain(homedir());
     t.reportCrash("server", e, 3_700_000);
     expect(sent[1].body.count).toBe(3);
+  });
+
+  it("survives unreadable installation storage and retries the crash with its original version", async () => {
+    process.env.CT_CHANNEL = "release";
+    const id = path.join(process.env.DATA_DIR!, "install-id");
+    const spool = path.join(process.env.DATA_DIR!, "crash-pending.json");
+    await t.sendCheckin();
+    sent.length = 0;
+    renameSync(id, id + ".away");
+    mkdirSync(id);
+    try {
+      vi.stubEnv("CT_VERSION", "0.1.0");
+      t.reportCrash("server", new Error("offline at startup"));
+      await t.sendCheckin();
+      await t.sendEvents();
+      expect(sent).toHaveLength(0);
+      expect(existsSync(spool)).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+      rmdirSync(id);
+      renameSync(id + ".away", id);
+    }
+    fakeFetch.mockImplementationOnce(async () => new Response(null, { status: 503 }));
+    await t.sendPendingCrashes();
+    expect(existsSync(spool)).toBe(true);
+    await t.sendPendingCrashes();
+    expect(sent.at(-1)?.body).toMatchObject({ version: "0.1.0", message: "offline at startup" });
+    expect(existsSync(spool)).toBe(false);
   });
 
   it("the page's errors come in through its own server", async () => {
