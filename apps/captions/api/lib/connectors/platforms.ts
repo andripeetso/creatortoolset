@@ -151,6 +151,25 @@ async function metaPermissions(token: string): Promise<Set<string> | undefined> 
   return new Set(rows.filter((p) => p.status === "granted").map((p) => str(p.permission)));
 }
 
+const pageTasks = (p: Rec) => Array.isArray(p.tasks) ? p.tasks.map((task) => str(task).replace(/^PROFILE_PLUS_/, "")) : undefined;
+const pageScopes = ["pages_show_list", "pages_manage_posts", "pages_read_engagement"];
+
+/** Check the Page that Meta actually links to this Instagram login. No post, upload or new sign-in. */
+export async function linkedPageForPublishing(token: string, instagramId: string) {
+  const permissions = await metaPermissions(token);
+  if (!permissions || !pageScopes.every((scope) => permissions.has(scope))) return;
+  const fields = "id,tasks,instagram_business_account{id},access_token";
+  const pages = await getJson(`${META}/me/accounts?${new URLSearchParams({ fields, limit: "100" })}`, {
+    headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5_000),
+  }).catch(() => null);
+  if (!Array.isArray(pages?.data)) return;
+  for (const p of pages.data) {
+    if (!isRec(p) || !isRec(p.instagram_business_account) || str(p.instagram_business_account.id) !== instagramId) continue;
+    if (str(p.id) && str(p.access_token) && pageTasks(p)?.includes("CREATE_CONTENT"))
+      return { id: str(p.id), token: str(p.access_token) };
+  }
+}
+
 export async function accountsFromGrant(kind: LoginKind, t: Grant): Promise<NewAccount[]> {
   if (kind === "meta") {
     const long = t;
@@ -170,9 +189,9 @@ export async function accountsFromGrant(kind: LoginKind, t: Grant): Promise<NewA
     for (const p of all.filter((p) => str(p.access_token) && !seen.has(str(p.id)) && seen.add(str(p.id)))) {
       const token = str(p.access_token); // a Page token from a long-lived user token does not expire
       // Login permissions cover the app. Tasks can differ for each Page, and business listings may omit them.
-      const tasks = Array.isArray(p.tasks) ? p.tasks.map((task) => str(task).replace(/^PROFILE_PLUS_/, "")) : undefined;
+      const tasks = pageTasks(p);
       const canCreate = !tasks || tasks.includes("CREATE_CONTENT");
-      const facebook = canCreate ? permission("pages_manage_posts", "pages_read_engagement") : "missing";
+      const facebook = canCreate ? permission(...pageScopes) : "missing";
       const instagram = canCreate || tasks?.includes("MANAGE") ? permission("instagram_content_publish", "instagram_basic", "pages_read_engagement") : "missing";
       const adsToken = permissions?.has("ads_read") ? long.access_token : undefined;
       const instagramPublishing = instagram === "missing" ? undefined : {

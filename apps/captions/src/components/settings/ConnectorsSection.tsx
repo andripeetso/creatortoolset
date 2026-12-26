@@ -454,6 +454,8 @@ function AccountRow({ id, row, a, back, tag, items, signIn, copy }: { id?: Searc
     <Status tone="attention">No publishing permission</Status>
   ) : a.publishingPermission === "expired" ? (
     <Status tone="attention">Publishing permission expired</Status>
+  ) : meta && !a.publishingPermission ? (
+    <Status tone="attention">Publishing permission unverified</Status>
   ) : undefined;
   return (
     <ListRow

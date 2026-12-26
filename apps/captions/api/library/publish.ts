@@ -4,7 +4,8 @@ import { stat } from "node:fs/promises";
 import type { AuthVars } from "../auth";
 import { PUBLISH_MOVES, TRIALS, type Publication, type PublishAccount, type PublishInput, type PublishPlatform, type PublishState, type PublishView, type Trial } from "../../contracts/publish";
 import { publishReel, UnconfirmedPost } from "../lib/connectors/publish";
-import { findAccount, publishingPermission, readConnectors, type StoredAccount } from "../lib/connectors/store";
+import { publishingAccounts, readyToPublish } from "../lib/connectors/linked-page";
+import { publishingPermission, type StoredAccount } from "../lib/connectors/store";
 import { canMove } from "../lib/transition";
 import { libraryChanged, libraryRole } from "./access";
 import { itemIn, POST_LIMIT, savePosting, writablePiece } from "./collections";
@@ -53,7 +54,7 @@ export const publishable = (a: StoredAccount): boolean => (a.platform === "insta
 
 async function viewOf(username: string, libraryId: string, pieceId: string): Promise<PublishView> {
   const workspace = await libraryWorkspaceId(db(), libraryId);
-  const accounts = readConnectors(username).accounts.filter(publishable)
+  const accounts = publishingAccounts(username).filter(publishable)
     .map((a): PublishAccount => ({ key: a.key, platform: a.platform as PublishPlatform, handle: a.handle, ...(a.name ? { name: a.name } : {}), here: a.projectId === workspace, publishingPermission: publishingPermission(a) }))
     .sort((a, b) => Number(b.here) - Number(a.here));
   // Keep recent history and the latest result on each destination even for pieces with many versions.
@@ -97,11 +98,11 @@ type Target = { user: string; libraryId: string; pieceId: string; itemId: string
 /** Recheck the exact file and connection after every wait that precedes a public post. */
 function current(o: Target, account: StoredAccount): boolean {
   if (!libraryRole(o.user, o.libraryId)) return false;
-  const now = findAccount(o.user, account.key);
+  const now = publishingAccounts(o.user).find((a) => a.key === account.key);
   if (!now || !publishable(now) || now.token !== account.token || now.instagramPublishing?.token !== account.instagramPublishing?.token ||
     now.connectedAt !== account.connectedAt || now.projectId !== account.projectId || now.handle !== account.handle) return false;
   const permission = publishingPermission(now);
-  if (permission === "expired" || permission === "missing") return false;
+  if (permission === "expired" || permission === "missing" || (account.publishingPermission === "granted" && !permission)) return false;
   return !!db().prepare(`SELECT 1 FROM piece_items i JOIN pieces p ON p.id=i.piece_id
     JOIN delivery_versions v ON v.id=i.version_id JOIN delivery_items a ON a.id=v.asset_id
     WHERE i.id=? AND i.version_id=? AND p.id=? AND p.library_id=? AND a.library_id=p.library_id AND v.source_key=?
@@ -195,7 +196,7 @@ publishApp.post("/:id/pieces/:pid/items/:iid/publish", async (c) => {
     return c.json({ error: CHANGED, code: "conflict" }, 409);
   const wanted = Array.isArray(body?.accounts) ? [...new Set(body.accounts)] : [];
   if (!wanted.length) return bad("Choose at least one account");
-  const mine = readConnectors(user).accounts.filter(publishable);
+  const mine = (await readyToPublish(user, wanted)).filter(publishable);
   const accounts = wanted.flatMap((k) => mine.find((a) => a.key === k) ?? []);
   if (accounts.length !== wanted.length) return bad("Account not found, or its sign-in expired. See Settings → Social accounts.");
   for (const a of accounts) {

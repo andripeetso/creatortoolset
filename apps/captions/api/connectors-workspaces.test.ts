@@ -10,7 +10,8 @@ process.env.DATA_DIR = mkdtempSync(path.join(tmpdir(), "connector-workspaces-"))
 process.env.META_APP_ID = "app";
 process.env.META_APP_SECRET = "secret";
 const { connectorsApp, connectorsCallbackApp } = await import("./connectors");
-const { dropConnectors, findAccount, saveAccounts } = await import("./lib/connectors/store");
+const { dropConnectors, findAccount, patchAccount, saveAccounts } = await import("./lib/connectors/store");
+const { checkLinkedPages, readyToPublish } = await import("./lib/connectors/linked-page");
 const { inRequestWorkspace } = await import("./lib/workspace-scope");
 const app = new Hono<{ Variables: AuthVars }>();
 const projects = path.join(process.env.DATA_DIR, "workshop", "projects");
@@ -98,6 +99,72 @@ it("dismisses an expired picker but cannot remove a later one", async () => {
   await login("north");
   expect((await choose("north", id)).status).toBe(409);
   expect((await choose("north", (await view("north")).choose!.id)).status).toBe(200);
+});
+
+const linkedLogins = () => saveAccounts(owner, [
+  { platform: "facebook", platformId: "one", via: "login", projectId: "north", handle: "tinyacrobatics", token: "original" },
+  { platform: "facebook", platformId: "two", via: "login", projectId: "north", handle: "same-name", token: "another" },
+  { platform: "instagram", platformId: "ig", via: "login", projectId: "north", handle: "same-name", token: "reads", instagramPublishing: { token: "grant" }, publishingPermission: "granted" },
+]);
+const permissions = (names = ["pages_show_list", "pages_read_engagement", "pages_manage_posts"]) =>
+  Response.json({ data: names.map((permission) => ({ permission, status: "granted" })) });
+const linkedPage = (ig = "ig", tasks = ["CREATE_CONTENT"]) => Response.json({ data: [
+  { id: "one", instagram_business_account: { id: ig }, tasks, access_token: "publishing-token" },
+] });
+
+it("verifies only the linked Page, without changing either login or exposing the publishing token", async () => {
+  linkedLogins();
+  const graph = vi.fn(async (url: string, init: RequestInit) => {
+    expect(new Headers(init.headers).get("authorization")).toBe("Bearer grant");
+    expect(url).not.toContain("grant");
+    return url.includes("/me/permissions") ? permissions() : linkedPage();
+  });
+  vi.stubGlobal("fetch", graph);
+  expect((await view("north")).accounts[0]?.publishingPermission).toBeUndefined();
+  expect(graph).not.toHaveBeenCalled();
+  const [, , ready] = await Promise.all([checkLinkedPages(owner), checkLinkedPages(owner, "facebook:one"), readyToPublish(owner, ["facebook:one"])]);
+  expect(ready[0]?.token).toBe("publishing-token");
+  expect(graph).toHaveBeenCalledTimes(2);
+  const result = await view("north");
+  expect(result.accounts.map((a) => a.publishingPermission)).toEqual(["granted", undefined, "granted"]);
+  expect(JSON.stringify(result)).not.toMatch(/publishing-token|original|\breads\b/);
+  expect(findAccount(owner, "facebook:one")?.token).toBe("original");
+  expect(findAccount(owner, "instagram:ig")?.token).toBe("reads");
+  patchAccount(owner, "instagram:ig", { projectId: "south" });
+  expect((await view("north")).accounts[0]?.publishingPermission).toBeUndefined();
+  await checkLinkedPages(owner);
+  expect(graph).toHaveBeenCalledTimes(2);
+});
+
+it("does not infer Page access from an Instagram permission, a handle, or a partial Meta response", async () => {
+  linkedLogins();
+  for (const reply of [linkedPage("wrong"), linkedPage("ig", ["ANALYZE"]), linkedPage("ig", []), Response.json({}, { status: 503 })]) {
+    vi.stubGlobal("fetch", async (url: string) => url.includes("/me/permissions") ? permissions() : reply);
+    await checkLinkedPages(owner);
+    expect((await view("north")).accounts[0]?.publishingPermission).toBeUndefined();
+  }
+  const denied = vi.fn(async () => permissions(["pages_show_list", "pages_read_engagement"]));
+  vi.stubGlobal("fetch", denied);
+  await checkLinkedPages(owner);
+  expect(denied).toHaveBeenCalledTimes(1);
+  expect((await view("north")).accounts[0]?.publishingPermission).toBeUndefined();
+  patchAccount(owner, "instagram:ig", { instagramPublishing: { token: "expired", expiresAt: 1 } });
+  await checkLinkedPages(owner);
+  expect(denied).toHaveBeenCalledTimes(1);
+});
+
+it("drops results when a Page reconnects during the check and respects its explicit permission", async () => {
+  linkedLogins();
+  vi.stubGlobal("fetch", async (url: string) => {
+    if (url.includes("/me/permissions")) return permissions();
+    patchAccount(owner, "facebook:one", { token: "replacement" });
+    return linkedPage();
+  });
+  await checkLinkedPages(owner);
+  expect((await view("north")).accounts[0]?.publishingPermission).toBeUndefined();
+  patchAccount(owner, "facebook:one", { publishingPermission: "missing" });
+  await checkLinkedPages(owner);
+  expect((await view("north")).accounts[0]?.publishingPermission).toBe("missing");
 });
 
 it("reconnects just the named Page without touching another workspace or the linked Instagram", async () => {

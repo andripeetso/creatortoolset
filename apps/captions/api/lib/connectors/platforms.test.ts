@@ -41,7 +41,7 @@ afterEach(() => {
 describe("Meta publishing permissions", () => {
   it("checks the tasks on each Page even when the login granted every scope", async () => {
     vi.stubGlobal("fetch", async (url: string) => {
-      if (url.includes("/me/permissions")) return Response.json({ data: ["pages_read_engagement", "pages_manage_posts", "instagram_basic", "instagram_content_publish"].map((permission) => ({ permission, status: "granted" })) });
+      if (url.includes("/me/permissions")) return Response.json({ data: ["pages_show_list", "pages_read_engagement", "pages_manage_posts", "instagram_basic", "instagram_content_publish"].map((permission) => ({ permission, status: "granted" })) });
       if (!url.includes("/me/accounts")) return Response.json({ data: [] });
       expect(new URL(url).searchParams.get("fields")?.split(",")).toContain("tasks");
       return Response.json({ data: ["ANALYZE", "MANAGE", "CREATE_CONTENT"].map((task) => ({
@@ -59,7 +59,7 @@ describe("Meta publishing permissions", () => {
       if (url.includes("/me/permissions")) {
         if (new Headers(init?.headers).get("authorization") !== "Bearer user-grant") throw new Error("Wrong login");
         if (!available) return Response.json({}, { status: 503 });
-        return Response.json({ data: ["pages_read_engagement", "pages_manage_posts", "instagram_basic"].map((permission) => ({ permission, status: "granted" })) });
+        return Response.json({ data: ["pages_show_list", "pages_read_engagement", "pages_manage_posts", "instagram_basic"].map((permission) => ({ permission, status: "granted" })) });
       }
       return Response.json({ data: url.includes("/me/accounts") ? [{ id: "p", access_token: "page", instagram_business_account: { id: "ig" } }] : [] });
     });

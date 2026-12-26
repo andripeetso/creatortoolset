@@ -6,6 +6,7 @@ import { TRIALS, type PublishPlatform } from "../../contracts/publish";
 import { sessionOf, type AuthVars } from "../auth";
 import { adReport, audience, comments, problem, recent, replySender, trialStats } from "../lib/connectors/social";
 import { publishingPermission, readConnectors } from "../lib/connectors/store";
+import { publishingAccounts, readyToPublish } from "../lib/connectors/linked-page";
 import { env } from "../lib/env";
 import { currentWorkspaceId, explicitWorkspaceId, workspaceScope } from "../lib/workspace-scope";
 import { workspacePermissionsOf } from "../lib/workspaces";
@@ -27,9 +28,9 @@ interface Scheduled extends Scope, Plan {
 }
 class Invalid extends Error {}
 const scope = async (user: SessionUser): Promise<Scope> => ({ owner: user.username, workspace: (await currentWorkspaceId(user)) ?? "" });
-const accounts = (s: Scope) => readConnectors(s.owner).accounts.filter((a) => publishable(a) && (!a.projectId || a.projectId === s.workspace));
-function accountFor(s: Scope, key?: string) {
-  const account = accounts(s).find((a) => a.key === key);
+const accounts = (s: Scope, all = readConnectors(s.owner).accounts) => all.filter((a) => publishable(a) && (!a.projectId || a.projectId === s.workspace));
+function accountFor(s: Scope, key?: string, all = readConnectors(s.owner).accounts) {
+  const account = accounts(s, all).find((a) => a.key === key);
   if (!account) throw new Invalid("Check the account in Settings → Social accounts.");
   return account;
 }
@@ -109,7 +110,7 @@ function rules(s: Scope) {
 async function home(s: Scope): Promise<SocialHome> {
   const items = await videos(s);
   return {
-    accounts: accounts(s).map((a) => ({
+    accounts: accounts(s, publishingAccounts(s.owner)).map((a) => ({
       key: a.key,
       platform: a.platform as PublishPlatform,
       handle: a.handle,
@@ -127,7 +128,7 @@ async function target(s: Scope, plan: Plan) {
     throw new Invalid("Choose a Finals video and a caption of up to " + POST_LIMIT + " characters.");
   const video = (await videos(s, plan.itemId))[0];
   if (!video || video.versionId !== plan.versionId) throw new Invalid("The video changed or is no longer available. Check it in Finals.");
-  const account = accountFor(s, plan.account);
+  const account = accountFor(s, plan.account, await readyToPublish(s.owner, [plan.account]));
   if (["missing", "expired"].includes(publishingPermission(account) ?? "")) throw new Invalid("Allow publishing in Settings → Social accounts.");
   if (plan.trial !== undefined && (!TRIALS.includes(plan.trial) || account.platform !== "instagram"))
     throw new Invalid("Choose an Instagram account to publish a trial reel.");

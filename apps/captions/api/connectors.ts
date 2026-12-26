@@ -6,6 +6,7 @@ import { env } from "./lib/env";
 import { hasKey } from "./my-keys";
 import { LOGINS, PLATFORMS, type ConnectorsView, type OwnInstagram, type LoginKind, type SocialPlatform, type SocialVideo } from "../contracts/connectors";
 import { accountsFromGrant, finishLogin, freshToken, loginUrl, pullAccount, refreshGrant } from "./lib/connectors/platforms";
+import { checkLinkedPages, publishingAccounts } from "./lib/connectors/linked-page";
 import { issuerFor, loginsHere, serviceRedeem, serviceRefresh, serviceStart, viaService, type Issuer } from "./lib/connectors/signin-service";
 import { sessionSources } from "./lib/connectors/provider";
 import { printPosts } from "./lib/connectors/prints";
@@ -61,7 +62,7 @@ async function view(c: Context<{ Variables: AuthVars }>): Promise<ConnectorsView
   const projectId = await destination(c);
   const all = c.req.query("all") === "1";
   const here = (a: { projectId?: string }) => all || a.projectId === projectId;
-  const accounts = readConnectors(user.username).accounts;
+  const accounts = publishingAccounts(user.username);
   const pick = pickOf(user.username, projectId, all);
   return {
     // known without asking the sign-in service: it is asked when the person presses Add (/apps/:kind), never for a list
@@ -293,6 +294,7 @@ async function pullOne(user: SessionUser | string, key: string): Promise<void> {
   if (running && running.connectedAt === a.connectedAt && running.token === a.token && running.refresh === a.refresh &&
       (running.projectId === a.projectId || a.refresh)) return;
   pulling.set(id, a);
+  if (a.platform === "facebook" || a.platform === "instagram") void checkLinkedPages(name, key);
   // A slower read (or token renewal) from before a reconnect must never overwrite the new sign-in.
   const current = () => {
     const now = findAccount(name, key);
@@ -339,6 +341,9 @@ async function pullOne(user: SessionUser | string, key: string): Promise<void> {
 const EVERY_MS = 12 * 60 * 60_000;
 export function startConnectorPulls(): void {
   if (process.env.NODE_ENV === "test") return;
+  // Check existing connections after an upgrade, even when their analytics were just refreshed.
+  const owners = env.appSecret ? listUsers() : [LOCAL_USER];
+  for (const u of owners) void checkLinkedPages(u.username);
   setInterval(() => {
     for (const u of listUsers())
       for (const a of readConnectors(u.username).accounts)

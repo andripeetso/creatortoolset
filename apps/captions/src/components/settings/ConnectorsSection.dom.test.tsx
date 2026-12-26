@@ -58,6 +58,13 @@ it("uses the row's workspace for a copied link in All workspaces", async () => {
   expect(writes[0]?.url).toContain("projectId=old&platform=facebook");
 });
 
+it("distinguishes an old Page login from verified publishing access", async () => {
+  view.accounts = [{ ...page, key: "facebook:page", via: "login", connectedAt: 1, projectId: "new", loginStatus: "connected" }];
+  await render();
+  expect(document.body.textContent).toContain("Publishing permission unverified");
+  expect(document.body.textContent).toContain("Sign in again");
+});
+
 it.each(["facebook", "instagram"] as const)("offers a new sign-in for an already connected %s account in its own workspace", async (platform) => {
   const key = platform + ":page";
   view.accounts = [{ ...page, platform, key, via: "login", connectedAt: 1, projectId: "old", loginStatus: "connected", publishingPermission: "missing" }];
