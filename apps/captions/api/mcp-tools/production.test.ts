@@ -64,9 +64,18 @@ it("attaches to existing Review versions without an edit, checks stale updates a
       { version: 2, responses: [{ at: 3 }], layers: [{ match: "beat" }] },
     ] }],
   });
+  expect(await tool("production_attach", { link, version: 2, revision: 1, groups: [{ key: "later", start: 0, end: 3 }] })).toMatchObject({ revision: 2 });
+  expect((await request(url + "?map_revision=1&version=1", undefined, other)).status).toBe(404);
   expect((await request(root + "/order", { order: [2, 1] })).status).toBe(200);
   expect(await tool("production_history", { link, version: 1 })).toMatchObject({
     versions: [{ version_id: second.versionId }, { version_id: first.versionId }],
-    map: { groups: [{ key: "photograph", start: 1 }] },
+    map: { groups: [{ key: "later", start: 0 }] }, revisions: [2, 1],
   });
+  expect(await tool("production_history", { link, version: 1, map_revision: 1 })).toMatchObject({
+    map: { revision: 1, groups: [{ key: "photograph", start: 1 }] },
+  });
+  const { saved: [ref] } = await tool("reference_add", { title: "Tiny opening", source: "opening.mp4", review_id: link });
+  const linked = await tool("context_get", { id: ref.id, history: true });
+  expect(linked.history.review.notes.items[0].original.text).toBe("Stay on the photograph.");
+  expect(linked.history.review.versions[0].version_id).toBe(second.versionId);
 });

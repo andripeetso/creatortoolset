@@ -44,6 +44,10 @@ async function fixture(t) {
         const id = req.headers["idempotency-key"];
         assert.ok(id);
         const rows = JSON.parse(await text(req));
+        if (state.receipts.has(id) && JSON.stringify(state.receipts.get(id)) !== JSON.stringify(rows)) {
+          res.writeHead(409);
+          return res.end();
+        }
         const receipt = state.receipts.has(id) ? "existing" : "created";
         state.receipts.set(id, rows);
         return res.end(JSON.stringify({ saved: rows.map(() => ({ receipt })) }));
@@ -234,4 +238,24 @@ test("launch supplies scoped configuration without exposing credentials or requi
     for (const flag of ["X-CT-Workspace", "tiny", "SessionStart", "UserPromptSubmit", "CREATOR_TOOLSET_MCP_TOKEN"])
       assert.ok(result.args.some(a => a.includes(flag)), flag);
   }
+});
+
+test("offline edits to a host event stay recoverable and do not block unrelated prompts", async t => {
+  const { dir, run, key, state } = await fixture(t);
+  const root = join(dir, "project"), profile = join(dir, "profile"), keyfile = join(dir, "key");
+  await mkdir(root);
+  await writeFile(keyfile, key, { mode: 0o600 });
+  state.account = "tiny";
+  state.receipts = new Map();
+  await run(["connect", profile, "--client", "claude", "--root", root, "--key-file", keyfile, "--capture", "prompts"]);
+  state.offline = true;
+  for (const [turn_id, prompt] of [["one", "Keep"], ["one", "Keep"], ["one", "Trim"], ["two", "Listen"]]) {
+    await run(["hook", profile], 0, "tiny", { cwd: root, hook_event_name: "UserPromptSubmit", turn_id, prompt });
+  }
+  assert.equal((await run(["doctor", profile], 1)).pending, 3);
+  state.offline = false;
+  const report = await run(["flush", profile], 1);
+  assert.equal(report.pending, 1);
+  assert.match(report.error, /Conflicting/);
+  assert.equal(state.receipts.size, 2);
 });

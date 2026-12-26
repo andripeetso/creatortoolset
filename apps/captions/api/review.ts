@@ -2572,9 +2572,11 @@ reviewApp.on(["GET", "POST"], "/assets/:id/production", async (c) => {
     }
     const comments = (await readComments(id)).map(cm => publicComment(v, cm));
     const file = (n: number) => path.join(versionDir(id, n), "production.json");
-    const load = async (n: number): Promise<Production["map"]> => {
+    const archive = (n: number) => path.join(versionDir(id, n), "production-history");
+    const snapshot = (n: number, revision: number) => path.join(archive(n), revision + ".json");
+    const load = async (n: number, revision?: number): Promise<Production["map"]> => {
       try {
-        return JSON.parse(await readFile(file(n), "utf-8"));
+        return JSON.parse(await readFile(revision ? snapshot(n, revision) : file(n), "utf-8"));
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
       }
@@ -2588,6 +2590,11 @@ reviewApp.on(["GET", "POST"], "/assets/:id/production", async (c) => {
           (body.revision != null && body.revision !== (old?.revision ?? 0)))
           return c.json({ error: "The version or map changed. Refresh production_history." }, 409);
         const map = attachMap(old, body, version, comments, Date.now());
+        // Archive the previous state before replacement, including a legacy first known revision.
+        if (old) {
+          await mkdir(archive(version.n), { recursive: true });
+          await writeJson(snapshot(version.n, old.revision), old);
+        }
         await writeJson(file(version.n), map);
         return c.json({ version: version.n, version_id: version.versionId, revision: map.revision, updated: map.updated });
       }
@@ -2598,7 +2605,27 @@ reviewApp.on(["GET", "POST"], "/assets/:id/production", async (c) => {
           .get(version.versionId, v.meta.owner, workspace ?? "");
         cuts.push({ version, map: await load(version.n), filed: report ? JSON.parse(String(report.data)).usage : undefined });
       }
-      return c.json(productionHistory(cuts, c.req.query(), comments, id));
+      const query = c.req.query();
+      const selected = cuts.find(cut => cut.version.n === Number(query.version));
+      const revisions: number[] = [];
+      if (selected?.map) {
+        const n = selected.version.n;
+        const names = await readdir(archive(n)).catch(e => {
+          if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+          return [] as string[];
+        });
+        revisions.push(selected.map.revision, ...names.filter(name => /^[1-9]\d*\.json$/.test(name))
+          .map(name => Number(name.slice(0, -5))).filter(r => r < selected.map!.revision).sort((a, b) => b - a));
+      }
+      if (query.map_revision !== undefined) {
+        const rev = Number(query.map_revision);
+        if (!selected || !revisions.includes(rev)) return c.json({ error: "No such production revision" }, 404);
+        if (selected.map?.revision !== rev) selected.map = await load(selected.version.n, rev);
+        if (!selected.map) return c.json({ error: "No such production revision" }, 404);
+      }
+      const approved = approvedVersion(v.meta);
+      return c.json({ ...productionHistory(cuts, query, comments, id), ...(selected && { revisions }),
+        approval: { status: v.meta.approval?.status, at: v.meta.approval?.at, version: approved?.n, version_id: approved?.versionId } });
     } catch (e) {
       if (e instanceof MapError) return c.json({ error: e.message }, 400);
       throw e;

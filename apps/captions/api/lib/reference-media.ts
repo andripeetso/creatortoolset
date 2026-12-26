@@ -27,11 +27,11 @@ function intake(scope: Scope, source: string) {
 
 /** Look up an exact recorded version, never the asset's latest revision. No downloads or probes on a read. */
 export async function availableAttachment(scope: Scope, item: ContextItem): Promise<ReferenceAttachment | undefined> {
-  const source = item.source;
+  const source = item.source ?? (item.version_id && "media:" + item.version_id);
   if (!source) return;
   if (source === item.imageSource || (source.startsWith("paste:") && item.text)) return { state: "saved" };
   if (source.startsWith("image:")) return { state: "incomplete", reason: "The original picture could not be recovered." };
-  let version = item.attachment?.version_id ?? (source.startsWith("media:") ? source.slice(6) : undefined);
+  let version = item.attachment?.version_id ?? (source.startsWith("media:") ? source.slice(6) : item.version_id);
   const sha256 = item.attachment?.sha256 ?? item.sha256;
   if (!version && source.startsWith("intake:")) {
     const row = intake(scope, source);

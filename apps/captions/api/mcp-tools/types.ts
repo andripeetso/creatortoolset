@@ -176,7 +176,8 @@ export function normalizeToolArgs(raw: Args | null | undefined, toolName?: strin
   // 3. edit_id <-> edit <-> id (must run before show_video's draft guard so edit_id unlocks draft)
   if (hasAliasValue(out.edit_id)) {
     if (!hasAliasValue(out.edit)) out.edit = out.edit_id;
-    if (!hasAliasValue(out.id)) out.id = out.edit_id;
+    // A reference may point to an edit. Only its own id turns a new observation into an update.
+    if (toolName !== "reference_add" && !hasAliasValue(out.id)) out.id = out.edit_id;
   } else if (hasAliasValue(out.edit)) {
     if (!hasAliasValue(out.edit_id)) out.edit_id = out.edit;
   }

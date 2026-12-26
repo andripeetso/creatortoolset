@@ -28,14 +28,17 @@ async function tool(name: string, args: Record<string, unknown>) {
 
 it("keeps the original, compares revisions, finds backlinks, and deletes the entire record", async () => {
   expect(a).toBeTruthy();
-  const item = { title: "Landing", quote: "Keep the gesture", source: "media:take", start_s: 1, end_s: 3 };
+  const item = { title: "Landing", tags: ["départ"], quote: "Keep the gesture", source: "media:take", start_s: 1, end_s: 3 };
   const { saved: [first] } = await tool("reference_add", item);
   expect((await tool("reference_search", { q: "GESTURE" })).hits[0].id).toBe(first.id);
   expect((await tool("context_search", { source: "media:take", from_s: 2, to_s: 4 })).hits[0]).toMatchObject({ id: first.id, start_s: 1, end_s: 3 });
   expect((await tool("context_search", { source: "media:take", from_s: 3 })).total).toBe(0);
   await expect(tool("reference_search", { from_s: 2, to_s: 1 })).rejects.toThrow(/range/);
-  const second = await tool("reference_add", { ...first, reason: "The hand stays still" });
+  const second = await tool("reference_add", { ...first, tags: ["still"], reason: "The hand stays still" });
   expect(second.revision).toBe(2);
+  expect((await tool("context_search", { tag: "départ" })).total).toBe(0);
+  const earlier = await tool("context_search", { tag: "départ", all_revisions: true, q: "de\u0301part", mode: "literal" });
+  expect(earlier.hits).toMatchObject([{ id: first.id, revision: 1 }]);
   await expect(tool("reference_add", first)).rejects.toThrow(/changed/);
   const pair = await tool("reference_compare", { id: first.id, other: first.id, revision: 1 });
   expect(pair.left.reason).toBeUndefined();
@@ -113,4 +116,91 @@ it("prefers a specific example over an incidental mention in a production summar
     { ...common, id: "b", title: "Landing and hold", updated: 1 },
   ], "landing", 0, 2, a).hits;
   expect(hits.map(x => x.id)).toEqual(["b", "a"]);
+});
+
+it("uses a private skill snapshot, validates changes and serves all bodies on an ordinary MCP client", async () => {
+  const url = "/api/context/catalog?workspace=" + a;
+  const original = await request(url);
+  const catalog = await original.json() as { account: string; server: string; revision: string; skills: { id: string; digest: string }[] };
+  expect(catalog.account).toMatch(/^[a-f0-9]{64}$/);
+  expect(catalog.server).toBeTruthy();
+  expect(catalog.skills.every(x => !!x.digest)).toBe(true);
+  const conditional = () => app.request(url, { headers: { authorization: key, "if-none-match": original.headers.get("etag")! } });
+  expect((await conditional()).status).toBe(304);
+  const extra = await addSkill(u.username, { name: "Landing marks", when: "For landings", body: "Look at the floor.", projectIds: [a] });
+  expect((await conditional()).status).toBe(200);
+  expect(await (await request(url)).json()).toMatchObject({ skills: expect.arrayContaining([
+    expect.objectContaining({ owner: "personal", id: "skill:" + extra.id, text: "Look at the floor." }),
+  ]) });
+  expect((await tool("context_get", { id: "skill:" + extra.id })).text).toBe("Look at the floor.");
+});
+
+it("previews import without saving, survives retries, distinguishes new observations and preserves revision links", async () => {
+  const entries = [{ title: "Lift", production_id: "film-a", aliases: ["Tiny"], observed_at: 22, quote: "Stay with the face." }];
+  const before = await tool("reference_add", { dry_run: true, entries });
+  expect(before.saved[0].receipt).toBe("new");
+  expect((await tool("context_search", { production_id: "film-a" })).total).toBe(0);
+  const item = (await tool("reference_add", { entries })).saved[0];
+  expect((await tool("reference_add", { entries })).saved[0]).toMatchObject({ id: item.id, receipt: "existing" });
+  const reply = (await tool("reference_add", { title: "Alternate", source: "file.mov", production_id: "film-b",
+    relations: [{ type: "contradicts", id: item.id, revision: 1 }] })).saved[0];
+  expect((await tool("context_search", { related: item.id, relation: "contradicts" })).hits[0].id).toBe(reply.id);
+  expect((await tool("context_search", { production: "Tiny" })).hits[0].id).toBe(item.id);
+  expect((await tool("context_get", { id: item.id, history: true })).history.related.items).toMatchObject([{ id: reply.id }]);
+  await tool("reference_add", { ...item, title: "New interpretation" });
+  const pins = await tool("context_get", { id: reply.id, history: true });
+  expect(pins.history.related.items).toMatchObject([{ title: "Lift", revision: 1 }]);
+  await tool("reference_add", { entries, event_id: "later" });
+  expect((await tool("context_search", { production_id: "film-a" })).total).toBe(2);
+});
+
+it("ranks rare words, keeps literal substring fallback and orders by the original date", async () => {
+  const { searchContext } = await import("./creative-context");
+  const r = { kind: "reference" as const, revision: 1, origin: "saved" };
+  const rows = [
+    { ...r, id: "a", title: "What did we do about the ending?", updated: 90, observed_at: 8 },
+    { ...r, id: "b", title: "The ending", quote: "Two stray frames", updated: 20, observed_at: 19 },
+    ...Array.from({ length: 10 }, (_, i) => ({ ...r, id: "r" + i, title: "What did we do?", updated: 5 })),
+  ];
+  expect(searchContext(rows, "What did we do about stray frames?", 0, 1, a).hits[0].id).toBe("b");
+  expect(searchContext(rows, "traY fr", 0, 5, a, "literal").hits.map(x => x.id)).toEqual(["b"]);
+  expect(searchContext(rows, "ending", 0, 5, a, "ranked", "newest").hits.map(x => x.id)).toEqual(["b","a"]);
+});
+
+it("exports a portable selection, keeping the original source and internal cross-links", async () => {
+  const { saved } = await tool("reference_add", { entries: [
+    { title: "First", source: "take.mov", part_id: "s" },
+    { title: "Usage", quote: "Try this here", relations: [{ type: "illustrates", id: "@s", revision: 1 }] },
+  ] });
+  const query = saved.map((r: { id: string }) => "&id=" + r.id).join("");
+  const rows = await (await request("/api/context/export?workspace=" + a + query)).json() as { title: string }[];
+  expect(rows).toHaveLength(2);
+  expect((await request("/api/context/export?workspace=" + b + query)).status).toBe(404);
+  const copies = (await tool("reference_add", { entries: rows })).saved;
+  const first = copies[rows.findIndex(r => r.title === "First")];
+  expect(first.id).not.toBe(saved[0].id);
+  expect(first.source).toBe("take.mov");
+  expect(copies[rows.findIndex(r => r.title === "Usage")].relations[0]).toMatchObject({ id: first.id, revision: 1 });
+});
+
+it("reads linked briefs and feedback in the selected workspace without crossing into another one", async () => {
+  const create = async (path: string, body: unknown) => {
+    const res = await request(path, "POST", body);
+    expect(res.ok).toBe(true);
+    return await res.json() as { id: string };
+  };
+  const doc = await create("/api/workshop/sessions", { projectId: a, title: "First cut", query: "Who lands first?" });
+  const edit = await create("/api/editor/empty", { projectId: a, name: "Test cut" });
+  await create("/api/editor/" + edit.id + "/feedback", { text: "Hold on the mat.", rebuild: false });
+  const evidence = { title: "Landing timing", text: "Look at the feet", edit_id: edit.id, workshop_id: doc.id };
+  const linked = (await tool("reference_add", { ...evidence, version_id: "missing" })).saved[0];
+  expect((await tool("context_get", { id: linked.id })).attachment.state).toBe("incomplete");
+  const { history } = await tool("context_get", { id: linked.id, history: true });
+  expect(history).toMatchObject({ workshop: { brief: "Who lands first?" },
+    edit: { feedback: { items: [{ text: "Hold on the mat." }] } }, unavailable: [] });
+  const unrelated = (await tool("reference_add", { ...evidence, workspace: b })).saved[0];
+  const other = await tool("context_get", { workspace: b, id: unrelated.id, history: true });
+  expect(other.history.unavailable).toEqual([edit.id, doc.id]);
+  expect(other.history.edit).toBeUndefined();
+  expect(other.history.workshop).toBeUndefined();
 });

@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
 import { referenceKinds, type ContextPage, type ContextItem, type CreativeReference } from "@contracts/creative-context";
+import { downloadText } from "@/lib/download";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useMe } from "@/lib/auth";
 import { Card, EmptyRow, ErrorRow, FormDialog, ListRow, LoadingRow, RowMenu, Section, SettingsSelect, WorkspacePick, inWorkspace, useSettingsWorkspace } from "./ui";
 
-const labels = { reference: "Reference", truth: "Fact", decision: "Decision", production: "Production", example: "Example", preference: "Preference", hypothesis: "Hypothesis", result: "Result", skill: "Skill", rule: "Rule", knowledge: "Document", workspace: "Workspace" };
+const labels = { observation: "Observation", reference: "Reference", truth: "Fact", decision: "Decision", production: "Production", example: "Example", preference: "Preference", hypothesis: "Hypothesis", result: "Result", skill: "Skill", rule: "Rule", knowledge: "Document", workspace: "Workspace" };
 const types = referenceKinds.map(value => ({ value, label: labels[value] }));
 const message = (e: unknown) => e instanceof Error ? e.message : "Could not load references.";
 async function request<T>(workspace: string | null, path: string, method = "GET", body?: unknown, signal?: AbortSignal): Promise<T> {
@@ -31,7 +32,10 @@ function References({ workspace, name }: { workspace: string | null; name: strin
   const [refresh, setRefresh] = useState(0);
   const [page, setPage] = useState<ContextPage>();
   const [error, setError] = useState("");
+  const [importing, setImporting] = useState(false);
   const [importStatus, setImportStatus] = useState("");
+  const [selected, setSelected] = useState<string[]>([]);
+  const [exporting, setExporting] = useState(false);
   const [open, setOpen] = useState<string>();
   useEffect(() => {
     const controller = new AbortController();
@@ -43,8 +47,17 @@ function References({ workspace, name }: { workspace: string | null; name: strin
     }, 180);
     return () => { controller.abort(); clearTimeout(timer); };
   }, [q, kind, offset, workspace, refresh]);
-  const reload = () => { setOpen(undefined); setOffset(0); setRefresh(n => n + 1); };
+  const reload = () => { setSelected([]); setOpen(undefined); setOffset(0); setRefresh(n => n + 1); };
+  const exportSelected = async () => {
+    setExporting(true);
+    const query = new URLSearchParams(selected.map(id => ["id", id]));
+    try {
+      const records = await request<ContextItem[]>(workspace, "/export?" + query);
+      downloadText("references.json", JSON.stringify(records, null, 2), "application/json");
+    } catch (e) { setImportStatus(message(e)); } finally { setExporting(false); }
+  };
   const fromChats = async () => {
+    setImporting(true);
     setImportStatus("Reading older chats…");
     try {
       const { added, missing } = await request<{ added: number; missing: number }>(workspace, "/from-chats", "POST");
@@ -52,40 +65,52 @@ function References({ workspace, name }: { workspace: string | null; name: strin
       setKind("all");
       setQ("");
       reload();
-    } catch (e) { setImportStatus(message(e)); }
+    } catch (e) { setImportStatus(message(e)); } finally { setImporting(false); }
   };
   const importFile = async (file: File) => {
+    setImporting(true);
     setImportStatus("Reading references…");
     try {
       const rows: unknown = JSON.parse(await file.text());
       if (!Array.isArray(rows) || !rows.length) throw new Error("Choose a JSON array of references.");
-      await request(workspace, "", "POST", rows);
-      setImportStatus(`Added ${rows.length} ${rows.length === 1 ? "reference" : "references"}.`);
+      const { saved } = await request<{ saved: ContextItem[] }>(workspace, "", "POST", rows);
+      const existing = saved.filter(x => x.receipt === "existing").length;
+      const deleted = saved.filter(x => x.receipt === "deleted").length;
+      const added = saved.length - existing - deleted;
+      setImportStatus(`Added ${added} ${added === 1 ? "reference" : "references"}.` +
+        (existing ? ` ${existing} already saved.` : "") + (deleted ? ` Skipped ${deleted} previously deleted.` : ""));
       setKind("all");
       setQ("");
       reload();
-    } catch (e) { setImportStatus(e instanceof SyntaxError ? "Check the JSON file." : message(e)); }
+    } catch (e) { setImportStatus(e instanceof SyntaxError ? "Check the JSON file." : message(e)); } finally { setImporting(false); }
   };
   return <Section id="creative-references" title="Creative references" action={writable &&
     <div className="flex flex-wrap gap-2">
-      <Button size="sm" variant="outline" onClick={() => void fromChats()}>Import older chats</Button>
-      <Button asChild size="sm" variant="outline"><label>Import JSON<input className="sr-only" type="file" accept=".json,application/json"
+      <Button size="sm" variant="outline" disabled={importing} onClick={() => void fromChats()}>Import older chats</Button>
+      <Button asChild size="sm" variant="outline"><label>Import JSON<input className="sr-only" type="file" disabled={importing} accept=".json,application/json"
         onChange={e => { const file = e.target.files?.[0]; e.target.value = ""; if (file) void importFile(file); }} /></label></Button>
       <Button size="sm" variant="outline" onClick={() => setOpen("new")}>Add reference</Button>
     </div>}>
     <WorkspacePick mode="one" />
     {importStatus && <p className="mb-2 text-sm" role="status">{importStatus}</p>}
-    <p className="mb-3 text-sm text-muted-foreground">Find references, decisions, skills and documents{name && " in " + name}. New chat links, pictures and pasted text stay here even after you delete the chat.</p>
+    <p className="mb-3 text-sm text-muted-foreground">Find references, decisions, skills and documents{name && " in " + name}. Chat observations follow the original chat. Saved links, pictures and pasted text stay here after chat deletion. Links alone do not save the media.</p>
     <div className="mb-3 flex flex-wrap gap-2">
       <Input className="min-w-36 flex-1" aria-label="Search references" placeholder="Search references" value={q} onChange={e => { setQ(e.target.value); setOffset(0); }} />
       <SettingsSelect label="Type" value={kind} options={[{ value: "all", label: "All types" }, ...Object.entries(labels).map(([value, label]) => ({ value, label }))]}
         onValueChange={value => { setKind(value); setOffset(0); }} />
     </div>
+    {!!selected.length && <div className="mb-2 flex items-center gap-2">
+      <Button size="sm" variant="outline" disabled={exporting} onClick={exportSelected}>Export selected ({selected.length})</Button>
+      <Button size="sm" variant="ghost" disabled={exporting} onClick={() => setSelected([])}>Clear selection</Button>
+      <span className="text-sm text-muted-foreground">Includes source details and links. Media stays in your library.</span>
+    </div>}
     <Card>
       {error ? <ErrorRow title="Could not load references" detail={error} retry={reload} /> : !page ? <LoadingRow /> :
         !page.hits.length ? <EmptyRow title="No matches" /> : page.hits.map(h =>
           <ListRow key={h.id} title={h.title} subtitle={<span className="line-clamp-2">{h.snippet}</span>} status={labels[h.kind]}
             actions={<>
+              {!h.id.includes(":") && <input type="checkbox" aria-label={"Select " + h.title} checked={selected.includes(h.id)}
+                disabled={exporting} onChange={e => setSelected(e.target.checked ? [...selected, h.id] : selected.filter(id => id !== h.id))} />}
               <Button variant="outline" size="sm" onClick={() => setOpen(h.id)}>Open</Button>
               {writable && !h.id.includes(":") && <RowMenu label="Reference actions" items={[{ label: "Delete", destructive: true,
                 confirm: { title: "Delete this reference and its revisions?" },
@@ -128,7 +153,7 @@ function ReferenceDialog({ id, workspace, writable, close, saved }: {
       saved();
     } catch (e) { setError(message(e)); setBusy(false); }
   };
-  const field = (key: keyof Pick<CreativeReference, "title" | "source" | "text" | "reason" | "outcome" | "production" | "quote">, label: string, rows = 0) => {
+  const field = (key: keyof Pick<CreativeReference, "production_id" | "edit_id" | "review_id" | "workshop_id" | "version_id" | "actor" | "title" | "source" | "text" | "reason" | "outcome" | "production" | "quote">, label: string, rows = 0) => {
     if (!editable && !item[key]) return null;
     const props = { value: item[key] ?? "", readOnly: !editable, required: key === "title",
       onChange: (e: { target: { value: string } }) => setItem({ ...item, [key]: e.target.value }) };
@@ -144,13 +169,34 @@ function ReferenceDialog({ id, workspace, writable, close, saved }: {
     {field("title", "Title")}
     {field("source", "Link or location")}
     {item.source && /^https?:\/\//i.test(item.source) && <a href={item.source} target="_blank" rel="noreferrer" className="text-sm underline">Open original</a>}
-    {item.capture && <p className="text-sm text-muted-foreground">Saved from a chat. The first revision holds the original.</p>}
+    {item.capture && item.kind !== "observation" && <p className="text-sm text-muted-foreground">Saved from a chat. The first revision holds the original.</p>}
     {item.imageSource && item.imageSource === item.source && <img alt={item.title} className="max-h-64" src={"/api/context/" + encodeURIComponent(id) + "/image" + (workspace ? "?workspace=" + encodeURIComponent(workspace) : "")} />}
+    {item.attachment && <p className="text-sm text-muted-foreground" role="status">
+      {{ saved: "Saved", pointer: "Location only", incomplete: "Original unavailable", pending: "Saving", failed: "Could not save" }[item.attachment.state]}
+      {item.attachment.reason && " · " + item.attachment.reason}</p>}
+    {item.observed_at != null && <p className="text-sm text-muted-foreground">Observed {new Date(item.observed_at).toLocaleString()}</p>}
     {field("text", "Material", 5)}
     {field("quote", "Original words", 3)}
     {field("reason", "Why it matters", 2)}
     {field("outcome", "What happened", 2)}
     {field("production", "Production")}
+    {!fresh && item.revision != null && !id.includes(":") &&
+      <RelatedEvidence key={item.revision} workspace={workspace} id={id} revision={item.revision} />}
+    <details className="text-sm">
+      <summary className="cursor-pointer">Source and project details</summary>
+      <div className="mt-2 space-y-2">
+        {field("actor", "Recorded by")}
+        {field("production_id", "Production ID")}
+        {field("workshop_id", "Workshop project ID")}
+        {field("edit_id", "Edit ID")}
+        {field("review_id", "Review ID")}
+        {field("version_id", "Media version ID")}
+        {item.relations?.map((r, i) => <p key={i} className="break-all">{r.type.replaceAll("_", " ")} · {r.id}{r.revision && " · revision " + r.revision}</p>)}
+        {(item.attachment?.sha256 || item.sha256) && <p className="break-all">SHA-256 · {item.attachment?.sha256 ?? item.sha256}</p>}
+      </div>
+    </details>
+    {!fresh && item.id && <Button type="button" size="sm" variant="outline"
+      onClick={() => downloadText("reference.json", JSON.stringify([item], null, 2), "application/json")}>Export record</Button>}
     {(["tags", "related"] as const).map(key => (editable || item[key]?.length) ? <label key={key} className="block space-y-1 text-sm">
       {key === "tags" ? "Tags, one per line" : "Related item IDs, one per line"}
       <Textarea rows={2} readOnly={!editable} value={item[key]?.join("\n") ?? ""}
@@ -161,4 +207,64 @@ function ReferenceDialog({ id, workspace, writable, close, saved }: {
         <Input type="number" min={0} step="any" value={item[k] ?? ""} readOnly={!editable} onChange={e =>
           setItem({ ...item, [k]: e.target.value === "" ? undefined : e.target.valueAsNumber })} /></label>)}</div>}
   </FormDialog>;
+}
+
+type EvidencePage = {
+  items: (Pick<ContextItem, "id" | "revision" | "title" | "source" | "start_s"> & { direct: boolean })[];
+  next_offset?: number;
+};
+
+/** Inspect the saved evidence alongside an unsaved interpretation without replacing the form. */
+function RelatedEvidence({ workspace, id, revision }: { workspace: string | null; id: string; revision: number }) {
+  const [offset, setOffset] = useState<number>();
+  const [page, setPage] = useState<EvidencePage>();
+  const [target, setTarget] = useState<EvidencePage["items"][number]>();
+  const [record, setRecord] = useState<ContextItem>();
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (offset == null) return;
+    const controller = new AbortController();
+    const get = <T,>(path: string) => request<T>(workspace, path, "GET", undefined, controller.signal);
+    const load = async () => {
+      setError("");
+      if (target) {
+        const item = await get<ContextItem>("/" + encodeURIComponent(target.id) + "?revision=" + target.revision);
+        if (!controller.signal.aborted) setRecord(item);
+      } else {
+        const data = await get<{ history: { related: EvidencePage } }>(
+          "/" + encodeURIComponent(id) + "?length=1&revision=" + revision + "&history=true&history_limit=5&history_offset=" + offset);
+        if (!controller.signal.aborted) setPage(data.history.related);
+      }
+    };
+    void load().catch(e => { if (!controller.signal.aborted) setError(message(e)); });
+    return () => controller.abort();
+  }, [workspace, id, revision, offset, target]);
+  const showPage = (n?: number) => { setOffset(n); setPage(undefined); setRecord(undefined); setTarget(undefined); setError(""); };
+  return <div className="space-y-2 text-sm">
+    <Button type="button" size="sm" variant="outline" onClick={() => showPage(offset == null ? 0 : undefined)}>
+      {offset == null ? "Show related records" : "Hide related records"}
+    </Button>
+    {error && <p role="alert">{error}</p>}
+    {offset != null && !error && (target ? !record : !page) && <p role="status">Loading…</p>}
+    {target && <div className="space-y-2">
+      <Button type="button" size="sm" variant="ghost" onClick={() => showPage(offset)}>Back to related records</Button>
+      {record && <div className="max-h-60 space-y-2 overflow-auto whitespace-pre-wrap break-words">
+        <strong>{record.title} · revision {record.revision}</strong>
+        {record.source && <p className="break-all">{record.source}</p>}
+        {record.quote && <blockquote>{record.quote}</blockquote>}
+        {record.text && <p>{record.text}</p>}
+        {record.reason && <p>{record.reason}</p>}
+        {record.outcome && <p>{record.outcome}</p>}
+      </div>}
+    </div>}
+    {offset != null && page && !target && <>
+      {!page.items.length && <p>No related records found.</p>}
+      {page.items.map(row => <button key={row.id + ":" + row.revision} type="button"
+        className="block text-left underline" onClick={() => setTarget(row)}>
+        {row.title}{row.start_s != null && " · " + row.start_s + " s"} · {row.direct ? "Linked" : "Shared details"}
+      </button>)}
+      {offset > 0 && <Button type="button" size="sm" variant="ghost" onClick={() => showPage(offset - 5)}>Previous</Button>}
+      {page.next_offset != null && <Button type="button" size="sm" variant="ghost" onClick={() => showPage(page.next_offset)}>Next</Button>}
+    </>}
+  </div>;
 }

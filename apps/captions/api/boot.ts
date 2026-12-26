@@ -638,7 +638,7 @@ app.route("/api/mcp", mcpApp((path, init) => Promise.resolve(app.request(path, i
 app.route("/api/assistant", assistantApp);
 // what the assistant keeps from one chat to the next (memory.ts): only a reply being written can add to it
 app.route("/api/memory", memoryApp);
-app.route("/api/context", contextApp);
+app.route("/api/context", contextApp((path, init) => Promise.resolve(app.request(path, init))));
 // automations (automations.ts): scheduled prompts for the account's own assistant; REST here, and the MCP tools in mcp.ts
 app.route("/api/automations", automationsApp);
 startAutomations();

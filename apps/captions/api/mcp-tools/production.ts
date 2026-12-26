@@ -20,6 +20,7 @@ const read = (a: Args, ctx: ToolContext, trace = false) => {
     if (a.comment_id != null) q.set("comment_id", String(a.comment_id));
     if (Array.isArray(a.versions)) q.set("versions", a.versions.join(","));
   } else if (a.compare_to != null) q.set("compare_to", String(a.compare_to));
+  if (a.map_revision != null) q.set("map_revision", String(a.map_revision));
   if (a.handles_s != null) q.set("handles_s", String(a.handles_s));
   if (a.version != null) q.set("version", String(a.version));
   return ctx.json(route(ctx, a.link) + "?" + q);
@@ -49,7 +50,7 @@ export const productionTools: ToolModule = {
     {
       name: "production_history",
       description: "List Review versions and attached production records. Add version for raw maps and filed shots, compare_to for another version and per-layer changes, output impact and excerpt ranges.",
-      inputSchema: { type: "object", required: ["link"], properties: { link, version, compare_to: version,
+      inputSchema: { type: "object", required: ["link"], properties: { link, version, compare_to: version, map_revision: { ...version, description: "Read one archived production map revision for version. Approval is always current." },
         handles_s: { type: "number", minimum: 0, description: "Extra seconds before and after each changed range, for scene_inspect or editor_render." },
       } },
     },
