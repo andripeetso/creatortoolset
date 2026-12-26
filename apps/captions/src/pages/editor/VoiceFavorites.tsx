@@ -42,7 +42,7 @@ export function VoiceFavorites({ view, selected, busy, update, onVoice, directio
   function save(v: Voice, favorite: boolean, details = false) {
     const name = view.favorites?.find(f => f.id === v.id)?.name ?? v.name;
     void run(() => favoriteVoice({ id: v.id, name, favorite,
-      ...(details ? { notes, stability: direction.stability ?? null } : {}) }),
+      ...(details ? { notes, stability: direction.stability ?? null, clone_strength: direction.clone_strength ?? null } : {}) }),
       ({ favorites }) => update({ ...view, favorites,
         voices: view.voices.some(x => x.id === v.id) ? view.voices : [...view.voices, v] }));
   }
@@ -53,6 +53,10 @@ export function VoiceFavorites({ view, selected, busy, update, onVoice, directio
         {selected && <Button type="button" size="sm" variant="outline" onClick={() => save(selected, !saved, !saved)}>
           <Star aria-hidden="true" fill={saved ? "currentColor" : "none"} />{saved ? "Remove favorite" : "Add favorite"}
         </Button>}
+        {saved?.clone_strength != null && saved.clone_strength !== direction.clone_strength &&
+          <Button type="button" size="sm" variant="outline" onClick={() => setDirection({ ...direction, clone_strength: saved.clone_strength })}>
+            Use saved clone strength ({saved.clone_strength})
+          </Button>}
         {saved?.stability != null && saved.stability !== direction.stability &&
           <Button type="button" size="sm" variant="outline" onClick={() => setDirection({ ...direction, stability: saved.stability })}>
             Use saved stability ({saved.stability})
@@ -60,10 +64,10 @@ export function VoiceFavorites({ view, selected, busy, update, onVoice, directio
       </div>
       {saved && selected && (
         <details className="text-sm">
-          <summary>Voice notes and stability</summary>
+          <summary>Voice notes and settings</summary>
           <Textarea rows={2} aria-label="Voice notes" value={notes} onChange={e => setNotes(e.target.value)} className="my-2" />
           <Button type="button" size="sm" variant="outline" onClick={() => save(selected, true, true)}
-            disabled={notes.trim() === (saved.notes ?? "") && direction.stability === saved.stability}>Save notes and stability</Button>
+            disabled={notes.trim() === (saved.notes ?? "") && direction.stability === saved.stability && direction.clone_strength === saved.clone_strength}>Save notes and settings</Button>
         </details>
       )}
       <details className="text-sm">

@@ -15,7 +15,7 @@ export function noteGuidance(actor: string, turn: string, kind: "skill_read" | "
 export function guidance(ctx: ToolContext) {
   return ctx.turn ? libraryDb().prepare("SELECT name,kind,digest FROM film_guidance WHERE actor=? AND turn=?").all(ctx.user.username, ctx.turn) : [];
 }
-type Take = { key: string; version?: string; voice?: string; stability?: number; tts_text?: string };
+type Take = { key: string; version?: string; voice?: string; stability?: number; clone_strength?: number; tts_text?: string };
 // The voice service reserves each paid request in voice_receipts, including across restarts.
 // Here we only need to serialize competing takes for the same passage while a call is in flight.
 const recording = new Set<string>();
@@ -106,9 +106,10 @@ export async function scriptTool(d: DatabaseSync, lib: string, project: string, 
   const pronunciation = typeof a.tts_text === "string" ? a.tts_text.trim() : "";
   if (pronunciation.length > MAX_VOICE_CHARS) throw new ToolError("Shorten the pronunciation copy for this passage.");
   const stability = a.stability as number | undefined;
-  const invalid = directionError({ stability });
+  const clone_strength = a.clone_strength as number | undefined;
+  const invalid = directionError({ stability, clone_strength });
   if (invalid) throw new ToolError(invalid);
-  const settings = { voice: a.voice, stability, ...(pronunciation && pronunciation !== part.text ? { tts_text: pronunciation } : {}) };
+  const settings = { voice: a.voice, stability, ...(clone_strength === undefined ? {} : { clone_strength }), ...(pronunciation && pronunciation !== part.text ? { tts_text: pronunciation } : {}) };
   const request = {
     ...part,
     projectId: libraryWorkspace(lib) ?? undefined,

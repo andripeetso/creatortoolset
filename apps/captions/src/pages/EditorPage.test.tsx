@@ -352,7 +352,7 @@ describe("New edit: a script, nothing filmed", () => {
     await scriptMode();
     await choose("edit-voice", "v_stock");
     await choose("voice-stability", "0.35");
-    act(() => button("Save notes and stability").click());
+    act(() => button("Save notes and settings").click());
     await flush();
     expect(voices?.favorites).toEqual([expect.objectContaining({ name: "Series narrator", stability: 0.35 })]);
   });
@@ -361,10 +361,14 @@ describe("New edit: a script, nothing filmed", () => {
     await scriptMode();
     await choose("edit-voice", "v_stock");
     await choose("voice-stability", "0.35");
+    await choose("voice-clone-strength", "0.5");
     act(() => button("Add favorite").click());
     await flush();
     expect(field<HTMLSelectElement>("edit-voice")!.querySelector('optgroup[label="Favorites"] option')?.textContent).toBe("Sam");
-    expect(voices?.favorites?.[0]).toMatchObject({ id: "v_stock", stability: 0.35 });
+    expect(voices?.favorites?.[0]).toMatchObject({ id: "v_stock", stability: 0.35, clone_strength: 0.5 });
+    await choose("voice-clone-strength", "0");
+    act(() => button("Use saved clone strength (0.5)").click());
+    expect(field<HTMLSelectElement>("voice-clone-strength")!.value).toBe("0.5");
     await choose("voice-stability", "0.7");
     act(() => button("Use saved stability (0.35)").click());
     expect(field<HTMLSelectElement>("voice-stability")!.value).toBe("0.35");

@@ -241,8 +241,8 @@ export async function makeVoice(
   const spokenText = ttsText || text;
   const invalid = directionError(input);
   if (invalid) throw new VoiceError(invalid);
-  const { stability, previous_text, next_text, timestamps = false } = input;
-  const voice_settings = stability === undefined ? undefined : { stability };
+  const { stability, clone_strength, previous_text, next_text, timestamps = false } = input;
+  const voice_settings = stability === undefined && clone_strength === undefined ? undefined : { stability, clone_strength };
   const library = await ensureLibrary(user.username, input.projectId);
   if (!library || !(await mayAdd(user, library))) throw new VoiceError("Needs a Media Library this account can add to");
   const lib = library;
@@ -250,6 +250,8 @@ export async function makeVoice(
   const digestFor = (id: string) => createHash("sha256").update(JSON.stringify([
     VOICE_MODEL, user.username, lib, input.projectId, id, text, stability, previous_text, next_text, timestamps,
     ...(ttsText && ttsText !== text ? [ttsText] : []),
+    // Preserve receipts made before clone strength was exposed, including takes with alternate spelling.
+    ...(clone_strength === undefined ? [] : [{ clone_strength }]),
   ])).digest("hex");
   const find = (digest: string) => db.prepare("SELECT version_id, save_ref, voice_name FROM voice_receipts WHERE digest = ?")
     .get(digest) as Receipt | undefined;
@@ -380,14 +382,16 @@ voiceApp.post("/favorite", (c) =>
     if (!id || typeof b.favorite !== "boolean") throw new VoiceError("Choose a voice and whether to keep it in Favorites.");
     const name = typeof b.name === "string" ? b.name.trim() : "";
     if (b.favorite && !name) throw new VoiceError("Give the voice a name.");
-    if (b.stability !== undefined && b.stability !== null && directionError({ stability: b.stability }))
-      throw new VoiceError("Give stability between 0 and 1.");
+    const invalid = directionError({ stability: b.stability ?? undefined, clone_strength: b.clone_strength ?? undefined });
+    if (invalid) throw new VoiceError(invalid);
     return change(user.username, (f) => {
       const saved = f.favoriteVoices ?? [];
       const old = saved.find(v => v.id === id);
       const notes = typeof b.notes === "string" ? b.notes.trim() : old?.notes;
       const stability = b.stability === undefined ? old?.stability : b.stability;
-      const next: FavoriteVoice = { id, name, ...(notes ? { notes } : {}), ...(stability != null ? { stability } : {}) };
+      const clone_strength = b.clone_strength === undefined ? old?.clone_strength : b.clone_strength;
+      const next: FavoriteVoice = { id, name, ...(notes ? { notes } : {}), ...(stability != null ? { stability } : {}),
+        ...(clone_strength != null ? { clone_strength } : {}) };
       f.favoriteVoices = !b.favorite ? saved.filter(v => v.id !== id) :
         old ? saved.map(v => v.id === id ? next : v) : [...saved, next];
       return { favorites: f.favoriteVoices };
@@ -491,11 +495,11 @@ voiceApp.post("/", (c) => {
     const s = (v: unknown) => (typeof v === "string" ? v : "");
     const edit = b.edit && typeof b.edit === "object" && !Array.isArray(b.edit) ? (b.edit as Record<string, unknown>) : undefined;
     const projectId = await resolveProjectId(c.get("user"), typeof b.projectId === "string" ? b.projectId : typeof edit?.projectId === "string" ? edit.projectId : null);
-    const { stability, previous_text, next_text } = b as VoiceDirection;
+    const { stability, clone_strength, previous_text, next_text } = b as VoiceDirection;
     return makeVoice(c.get("user"), {
       reuse: b.reuse === true, retake: b.retake === true, timestamps: b.timestamps === true,
       text: s(b.text), ...(typeof b.tts_text === "string" && b.tts_text.trim() ? { tts_text: b.tts_text } : {}),
-      voice: s(b.voice), name: s(b.name), stability, previous_text, next_text,
+      voice: s(b.voice), name: s(b.name), stability, clone_strength, previous_text, next_text,
       ...(edit ? { edit } : {}), ...(projectId ? { projectId } : {}),
     });
   });

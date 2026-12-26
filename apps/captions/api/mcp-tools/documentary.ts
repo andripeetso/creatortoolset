@@ -136,6 +136,7 @@ export const documentaryTools: ToolModule = {
           tts_text: { type: "string", description: "Optional pronunciation copy for take_plan or record. Keep the approved display spelling in the script. Pass the same copy to reuse the take." },
           retake: flag,
           stability: num,
+          clone_strength: { type: "number", minimum: 0, maximum: 1, description: "For v4 Professional Voice Clones. Higher follows the training samples more closely." },
         },
         required: ["action"],
       },

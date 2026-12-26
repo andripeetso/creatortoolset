@@ -36,7 +36,7 @@ export const createEdit = (e: NewEdit) => send<{ id: string }>("/api/editor", "P
 /** The voices of the person's ElevenLabs account, and a voice made from text: saved in the Media Library as a take. */
 export const listVoices = (search?: string, page = 0) => send<VoicesView>("/api/editor/voice" +
   (search ? "?" + new URLSearchParams({ search, page: String(page) }) : ""));
-export const favoriteVoice = (choice: { id: string; name: string; favorite: boolean; notes?: string; stability?: number | null }) =>
+export const favoriteVoice = (choice: { id: string; name: string; favorite: boolean; notes?: string; stability?: number | null; clone_strength?: number | null }) =>
   send<Required<Pick<VoicesView, "favorites">>>("/api/editor/voice/favorite", "POST", choice);
 export type VoiceReceipt = Pick<MadeVoice, "versionId" | "libraryId"> | { waiting: string; save: string };
 export const makeVoice = (v: NewVoice) => send<MadeVoice | { waiting: string; save: string }>("/api/editor/voice", "POST", v);

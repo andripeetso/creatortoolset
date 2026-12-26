@@ -196,7 +196,7 @@ it("previews the cost risk of pronunciation changes and reuses the exact directe
   } as unknown as Parameters<typeof scriptTool>[4];
   const text = "Meet us at the quay.";
   const ref = scriptRevision(text, "Understated");
-  const args = { revision: ref.revision, digest: ref.digest, voice: "narrator", stability: 0.5, part: 1, tts_text: "Meet us at the key." };
+  const args = { revision: ref.revision, digest: ref.digest, voice: "narrator", stability: 0.5, clone_strength: 0.7, part: 1, tts_text: "Meet us at the key." };
   const tool = (action: string, patch = {}) => scriptTool(d, "l", "dev", { ...args, action, ...patch }, ctx);
   await tool("script", { text, performance: ref.performance });
   expect(await tool("take_plan")).toMatchObject({ text, status: "may_charge", tts_text: args.tts_text });
@@ -204,7 +204,8 @@ it("previews the cost risk of pronunciation changes and reuses the exact directe
   await tool("approve_script");
   await tool("record");
   await tool("record");
-  expect(await tool("take_plan")).toMatchObject({ status: "saved", existing: { version: "voice1", stability: 0.5 } });
+  expect(await tool("take_plan")).toMatchObject({ status: "saved", existing: { version: "voice1", stability: 0.5, clone_strength: 0.7 } });
+  expect(await tool("take_plan", { clone_strength: 0.3 })).toMatchObject({ status: "may_charge" });
   expect(await tool("take_plan", { tts_text: text })).toMatchObject({ status: "may_charge" });
   expect(await tool("read_script")).toMatchObject({ text });
   expect(orders).toMatchObject([{ text, tts_text: args.tts_text, voice: "narrator" }]);

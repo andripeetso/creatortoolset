@@ -182,7 +182,7 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
   });
 
   it("rejects invalid directions before a provider call and empty audio before import", async () => {
-    for (const bad of [{ stability: 1.3 }, { stability: -0.1 }, { stability: "high" }, { next_text: 7 }, { previous_text: "a".repeat(5001) }]) {
+    for (const bad of [{ clone_strength: -0.1 }, { clone_strength: 1.3 }, { clone_strength: "1" }, { stability: 1.3 }, { stability: -0.1 }, { stability: "high" }, { next_text: 7 }, { previous_text: "a".repeat(5001) }]) {
       expect((await read(call("jordan", "POST", "/api/editor/voice", { text: "Hello", voice: "Sam", ...bad }))).status).toBe(400);
     }
     expect(calls).toHaveLength(0);
@@ -202,11 +202,16 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     expect(wordsOf(libraryDb(), first.versionId)).toEqual([{ w: "Go", s: 0, e: 0.2 }, { w: "on", s: 0.6, e: 0.9 }]);
     expect((await make({ name: "Another name" })).body).toMatchObject({ versionId: first.versionId, reused: true });
     expect((await make({ stability: 0.35 })).body.versionId).not.toBe(first.versionId);
+    const custom = (await make({ clone_strength: 0 })).body;
+    expect(custom.versionId).not.toBe(first.versionId);
+    expect(calls.at(-1)?.body).toMatchObject({ voice_settings: { clone_strength: 0 } });
+    expect((await make({ clone_strength: 0 })).body).toMatchObject({ versionId: custom.versionId, reused: true });
+    expect((await make({ clone_strength: 0.5 })).body.versionId).not.toBe(custom.versionId);
     expect((await make({}, "wren")).body.versionId).not.toBe(first.versionId);
     const pickup = (await make({ retake: true })).body;
     expect(pickup.versionId).not.toBe(first.versionId);
     expect((await make()).body.versionId).toBe(pickup.versionId);
-    expect(calls.filter(c => c.url.includes("text-to-speech"))).toHaveLength(4);
+    expect(calls.filter(c => c.url.includes("text-to-speech"))).toHaveLength(6);
   });
 
   it("keeps the recording if provider timings are incomplete and retries a definite refusal", async () => {
@@ -335,7 +340,7 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     };
     const toolNames = (await rpc("tools/list")).result.tools!.map((t) => t.name);
     expect(toolNames).toContain("voice_favorite");
-    const bookmark = { id: "v_stock", name: "Sam", notes: "Let the last word fall", stability: 0.35 };
+    const bookmark = { id: "v_stock", name: "Sam", notes: "Let the last word fall", stability: 0.35, clone_strength: 0.7 };
     expect((await tool("voice_favorite", { ...bookmark, favorite: true })).value).toMatchObject({ favorites: [bookmark] });
     expect((await tool("voice_favorite", { ...bookmark, favorite: true, stability: 1.2 })).error).toBe(true);
     expect((await tool("voice_list", { favorites: true })).value).toMatchObject({ favorites: [bookmark] });
@@ -370,13 +375,14 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     expect(await tool("voice_make", { text: "Roll the mat out." })).toMatchObject({ error: true, text: "Which voice? Give voice: Jordan (your own), Sam." });
     expect(calls.some((c) => c.url.includes("text-to-speech"))).toBe(false);
 
+    expect((await tool("voice_plan", { text: "Ready.", clone_strength: 0.7, part: 1 })).value).toMatchObject({ take: { clone_strength: 0.7 } });
     const planned = await tool("voice_plan", { text: "Chapter 1: Warm up\nRoll the mat out.", part: 1 });
     expect(planned.value).toMatchObject({ take: { text: "Chapter 1: Warm up\nRoll the mat out." }, warnings: [expect.stringContaining("headings")] });
     expect(calls.some((c) => c.url.includes("text-to-speech"))).toBe(false);
     const context = { previous_text: "Ready?", next_text: "Then step forward." };
-    const made = await tool("voice_make", { text: "Roll the mat out.", voice: "Sam", name: "Tiny Acrobatics mat", stability: 0, ...context });
+    const made = await tool("voice_make", { text: "Roll the mat out.", voice: "Sam", name: "Tiny Acrobatics mat", stability: 0, clone_strength: 0.5, ...context });
     expect(calls.find(c => c.url.includes("text-to-speech"))?.body).toEqual({
-      model_id: "eleven_v4", text: "Roll the mat out.", voice_settings: { stability: 0 }, ...context,
+      model_id: "eleven_v4", text: "Roll the mat out.", voice_settings: { stability: 0, clone_strength: 0.5 }, ...context,
     });
     expect(made.value?.voice_id).toBe("v_stock");
     expect(made.error).toBe(false);

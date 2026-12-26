@@ -609,6 +609,46 @@ describe("media_share", () => {
 });
 
 describe("narration timing", () => {
+  it("auditions selected source audio in order with pagination and no access to another library", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { ffmpegCommand } = await import("../ffmpeg-runtime");
+    const { blobs } = await import("../library/db");
+    const db = libraryDb();
+    const file = path.join(process.env.DATA_DIR!, "audition.wav");
+    const src = `libraries/${LIB}/assets/audition/v1/source.wav`;
+    execFileSync(ffmpegCommand(), ["-v", "error", "-f", "lavfi", "-i", "sine=duration=32", file]);
+    await blobs.put(src, file);
+    const old = process.env.CT_LOCAL;
+    const settings = db.prepare("SELECT settings FROM libraries WHERE id=?").get(LIB) as { settings: string | null };
+    try {
+      process.env.CT_LOCAL = "1";
+      db.prepare("UPDATE libraries SET settings=json_set(COALESCE(settings,'{}'), '$.upload', 'all') WHERE id=?").run(LIB);
+      db.prepare("INSERT INTO assets (id,library_id,kind,title,current_version_id,created_by,created_at) VALUES ('audition',?,'audio','Take','audition-v1','ana',100)").run(LIB);
+      db.prepare("INSERT INTO asset_versions (id,asset_id,n,source_key,bytes,sha256,mime,probe,state,created_by,created_at) VALUES ('audition-v1','audition',1,?,1000,'audition-h','audio/wav',?,'ready','ana',100)").run(src, JSON.stringify({ duration: 32, hasAudio: true }));
+      const args = { version_ids: ["audition-v1", "audition-v1"], audition: true, ranges: [{in_s: 1, out_s: 2}, {in_s: 0, out_s: 31}] };
+      const first = await tool(key, "voice_check", args);
+      expect(first.value.clips).toMatchObject([{take: 1, in_s: 1, out_s: 2}, {take: 2, in_s: 0, out_s: 29}]);
+      const audio = first.content.filter(b => b.type === "audio");
+      expect(audio).toHaveLength(2);
+      expect(audio[0]?.mimeType).toBe("audio/mpeg");
+      expect(Buffer.from(audio[0]!.data!, "base64").length).toBeGreaterThan(10000);
+      expect(first.value.next_audition_offset_s).toBe(30);
+      const second = await tool(key, "voice_check", { ...args, audition_offset_s: 30 });
+      expect(second.value.clips).toMatchObject([{take: 2, in_s: 29, out_s: 31}]);
+      expect(second.value.next_audition_offset_s).toBeUndefined();
+      const other = await tool(nicoKey, "voice_check", args);
+      expect(other.content.some(c => c.type === "audio")).toBe(false);
+      expect(other.value.clips[0]).toMatchObject({ unavailable: true });
+      expect((await tool(key, "voice_check", { ...args, ranges: undefined })).error).toBe(true);
+    } finally {
+      if (old === undefined) delete process.env.CT_LOCAL;
+      else process.env.CT_LOCAL = old;
+      db.prepare("UPDATE libraries SET settings=? WHERE id=?").run(settings.settings, LIB);
+      db.prepare("DELETE FROM asset_versions WHERE id='audition-v1'").run();
+      db.prepare("DELETE FROM assets WHERE id='audition'").run();
+    }
+  });
+
   it("prepares a missing waveform only on request, in the current library, without queuing a transcript", async () => {
     const id = "clip-broll-v1";
     const jobs = () => libraryDb().prepare("SELECT kind, state FROM jobs WHERE version_id = ?").all(id);

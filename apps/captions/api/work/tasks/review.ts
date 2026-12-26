@@ -6,7 +6,7 @@ import { ffmpegCommand } from "../../ffmpeg-runtime";
 import { isThisMachine } from "../../lib/devices";
 import { serverKind } from "../../lib/env";
 import { ffmpegSlot } from "../../library/media/run";
-import { authorizedLocalPath, keep, taskKind } from "../tasks";
+import { authorizedLocalPath, keep, taskKind, type TaskKind } from "../tasks";
 
 /**
  * Review frames (local-first P3c): the frame a comment is on, its drawing painted in, and the JPEG an AI reads of a
@@ -230,7 +230,7 @@ async function refLook(file: string, kind: "image" | "video", signal?: AbortSign
   return ffmpegPipe(["-i", file, "-vf", vf, "-frames:v", "1", "-q:v", "3", "-c:v", "mjpeg", "-f", "image2", "pipe:1"], undefined, signal);
 }
 
-taskKind<FrameInput, null | { at: number }>(REVIEW_FRAME, {
+const sourceAccess: Pick<TaskKind<FrameInput>, "serve" | "canRunOnServer" | "can"> = {
   serve: (t, name) => {
     if (name !== "src") return undefined;
     const inp = t.input as FrameInput;
@@ -247,6 +247,30 @@ taskKind<FrameInput, null | { at: number }>(REVIEW_FRAME, {
         ? isThisMachine(t.input.device)
         : !t.input.paths?.src || Boolean(authorizedLocalPath(t.input.paths.src, t.actor, { requireExists: true })))),
   can: (d, t) => !!t.input.src || (t.input.device ? d.id === t.input.device : !!(t.input.paths?.src || t.input.versionId || t.input.clipId)),
+};
+
+// Use a distinct kind so a computer running an older worker never substitutes a still for an audition.
+export const REVIEW_AUDIO = "review-audio";
+export type AuditionInput = FrameInput & { at: number; duration: number };
+taskKind<AuditionInput, null>(REVIEW_AUDIO, {
+  ...sourceAccess,
+  async run(input, ctx) {
+    const src = await ctx.file("src");
+    const bytes = await ffmpegPipe([
+      "-ss", String(input.at), "-i", src, "-t", String(input.duration), "-map", "0:a:0",
+      "-ac", "2", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "160k", "-id3v2_version", "0", "-f", "mp3", "pipe:1",
+    ], undefined, ctx.signal);
+    if (!bytes.length) throw new Error("No audio in this range.");
+    await writeFile(path.join(ctx.dir, "out.mp3"), bytes);
+    return { result: null, files: ["out.mp3"] };
+  },
+  async apply(t, _result, files) {
+    if (files["out.mp3"]) await keep(files["out.mp3"], t.input.out);
+  },
+});
+
+taskKind<FrameInput, null | { at: number }>(REVIEW_FRAME, {
+  ...sourceAccess,
   async run(input, ctx) {
     const src = await ctx.file("src");
     if (input.inspect) {

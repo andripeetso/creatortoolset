@@ -747,6 +747,7 @@ export interface FavoriteVoice {
   name: string;
   notes?: string;
   stability?: number;
+  clone_strength?: number;
 }
 
 export interface VoicesView {

@@ -6,7 +6,7 @@ import path from "node:path";
 import { env } from "../lib/env";
 import { libraryWorkspace } from "../work/server-work";
 import { startTask, awaitTask, canTakeTask, dropTask } from "../work/tasks";
-import type { FrameInput } from "../work/tasks/review";
+import type { AuditionInput, FrameInput } from "../work/tasks/review";
 import { existsSync } from "node:fs";
 import type { AssetDetail, AssetKind, Collection, ShareCreated } from "../../contracts/library";
 import { SFX_TYPES } from "../../contracts/sfx";
@@ -253,6 +253,68 @@ async function inspectableVersions(ctx: ToolContext, versionIds: string[]) {
   return { visible, missing, db };
 }
 
+type AudibleVersion = Awaited<ReturnType<typeof inspectableVersions>>["visible"][number];
+
+/** Existing audio only. Use the same visibility, serving, work placement and local path checks as a picture. */
+async function auditionClip(ctx: ToolContext, row: AudibleVersion, at: number, duration: number, until: number) {
+  const { REVIEW_AUDIO } = await import("../work/tasks/review");
+  const id = row.version_id;
+  const play = mediaFile(id, "play");
+  const gate = play && await serveGate(id, "play", play);
+  const copy = play?.key && gate?.ok ? await blobs.localCopy(play.key).catch(() => null) : null;
+  const sources: Array<{ src: string; device?: string; paths?: { src: string }; basis: string }> = [];
+  if (copy && existsSync(copy)) sources.push({ src: copy, basis: play?.what ?? "playback" });
+  if (serverKind() === "mac" && gate?.ok !== false && row.source_path)
+    sources.push({ src: "", paths: { src: row.source_path }, basis: "local" });
+  for (const local of await frameSources(id, ctx.user.username, REVIEW_AUDIO))
+    sources.push({ src: "", device: local.device, paths: { src: local.path }, basis: "local" });
+  for (const [i, { basis, ...source }] of sources.entries()) {
+    const wait = (until - Date.now()) / (sources.length - i);
+    if (wait <= 0) break;
+    const ref = randomUUID();
+    const dir = path.join(env.dataDir, "editor", "looks", ref);
+    const out = path.join(dir, "audition.mp3");
+    try {
+      const input: AuditionInput = { ...source, out, at, duration, versionId: id, clipId: row.asset_id,
+        ...(source.paths && row.bytes ? { sizes: { src: row.bytes } } : {}) };
+      const job = await startTask(REVIEW_AUDIO, ref, ctx.user.username, libraryWorkspace(row.library_id), input);
+      if (job.state === "queued" && (job.line || await awaitTask(job.id, wait, { returnOnRetry: true }) !== "done")) continue;
+      const audio = await readFile(out);
+      if (audio.length) return { basis, data: audio.toString("base64") };
+    } catch {
+      // An unavailable proxy or disconnected original needn't hide another playable copy.
+    } finally {
+      dropTask(REVIEW_AUDIO, ref);
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+}
+
+/** A page holds about 600 KB of sound before base64. The next page resumes inside a long take. */
+async function auditionPage(ctx: ToolContext, ids: string[], ranges: VoiceRange[], visible: AudibleVersion[], offset: number) {
+  const clips: Args[] = [];
+  const blocks: Args[] = [];
+  const until = Date.now() + LOOK_BUDGET_MS;
+  let position = 0;
+  for (const [i, range] of ranges.entries()) {
+    const start = position;
+    position += range.out_s - range.in_s;
+    if (position <= offset) continue;
+    const at = range.in_s + Math.max(0, offset - start);
+    const remaining = offset + 30 - Math.max(start, offset);
+    if (remaining <= 0 || Date.now() >= until) return { clips, blocks, next_audition_offset_s: Math.max(offset, start) };
+    const end = Math.min(range.out_s, at + remaining);
+    const id = ids[i]!;
+    const row = visible.find(r => r.version_id === id);
+    const clip = row && (row.kind === "audio" || row.kind === "video") ? await auditionClip(ctx, row, at, end - at, until) : undefined;
+    clips.push({ take: i + 1, version_id: id, in_s: at, out_s: end, ...(clip ? { basis: clip.basis } : { unavailable: true }) });
+    if (clip) blocks.push({ type: "text", text: `Take ${i + 1} · ${at}–${end}s · ${clip.basis}` },
+      { type: "audio", mimeType: "audio/mpeg", data: clip.data });
+    if (end < range.out_s) return { clips, blocks, next_audition_offset_s: offset + 30 };
+  }
+  return { clips, blocks };
+}
+
 export const libraryTools: ToolModule = {
   defs: [
     {
@@ -274,12 +336,14 @@ export const libraryTools: ToolModule = {
     },
     {
       name: "voice_check",
-      description: "Check dry narration, including trimmed takes, in playback order. Find long pauses, total gaps at joins and ranges that cut into a sound, using existing waveforms or transcript estimates. No generation, edits or charges.",
+      description: "Check dry narration, including trimmed takes, in playback order. For audible comparisons of dry takes or finished mixes use audition with ranges. Find long pauses, total gaps at joins and ranges that cut into a sound, using existing waveforms or transcript estimates. No generation, edits or charges.",
       inputSchema: {
         type: "object",
         properties: {
           version_ids: { type: "array", items: str, minItems: 1, maxItems: INSPECT_MAX_IDS },
           ranges: { type: "array", items: { type: "object", properties: { in_s: { type: "number", minimum: 0 }, out_s: { type: "number", exclusiveMinimum: 0 } }, required: ["in_s", "out_s"] }, description: "One source range per take in order. Omit for whole recordings. Assumes normal playback speed." },
+          audition: { type: "boolean", description: "Return MP3s from the specified source ranges as separate audio blocks, in order. Include context in the ranges. No gain or padding applied. 30 seconds per page." },
+          audition_offset_s: { type: "number", minimum: 0, description: "Resume the same ranges at next_audition_offset_s." },
           padding_s: { type: "array", items: { type: "number" }, description: "Extra seconds between takes. Negative for overlap. Default zero." },
           target_s: { type: "number", minimum: 0, description: "Optional intended pause. Return how much longer or shorter each gap is. No audio is changed." },
           minimum_s: { type: "number", exclusiveMinimum: 0, description: "Flag gaps at least this long. Default 0.85 seconds." },
@@ -461,6 +525,9 @@ export const libraryTools: ToolModule = {
       if (ranges !== undefined && (!Array.isArray(ranges) || ranges.length !== ids.length ||
         ranges.some(r => !r || !Number.isFinite(r.in_s) || !Number.isFinite(r.out_s) || r.in_s < 0 || r.out_s <= r.in_s)))
         throw new ToolError("Give one range per take, with 0 ≤ in_s < out_s.");
+      if (a.audition === true && !ranges) throw new ToolError("Give ranges for the audio to listen to.");
+      const offset = a.audition_offset_s ?? 0;
+      if (typeof offset !== "number" || !Number.isFinite(offset) || offset < 0) throw new ToolError("Give a non-negative audition_offset_s.");
       const target = a.target_s;
       if (target !== undefined && (typeof target !== "number" || !Number.isFinite(target) || target < 0))
         throw new ToolError("Give a non-negative target_s.");
@@ -476,7 +543,7 @@ export const libraryTools: ToolModule = {
           if (id === requested) takes[i] = voiceTiming(wave, words, segments, duration, minimum, ranges?.[i]);
         }
       }
-      return {
+      const report = {
         minimum_s: minimum,
         ...(target === undefined ? {} : { target_s: target }),
         takes: takes.map((timing, i) => ({
@@ -486,6 +553,9 @@ export const libraryTools: ToolModule = {
         joins: joinTimings(takes, padding, minimum).map(j => ({ ...j, ...difference(j.total_s) })),
         note: "Listen at these points before changing the cut. Waveform estimates use quiet peaks near -41 dBFS. Words and segments only estimate gaps in speech. Unavailable means missing access, timing or audible signal. For missing waveforms, run voice_prepare with those version_ids and check again after processing. Pause times are in the source file. Handles reflect the selected range. cuts_into_sound marks a range that starts or ends while the voice is sounding, within resolution_s. Move that edge into the nearest quiet unless the two takes run on. A negative join means speech may overlap. Check intentional holds against the actual edit.",
       };
+      if (!ranges || a.audition !== true) return report;
+      const { blocks, ...audition } = await auditionPage(ctx, ids, ranges, visible, offset);
+      return [{ type: "text", text: JSON.stringify({ ...report, ...audition }, null, 1) }, ...blocks];
     },
     media_inspect: async (a, ctx) => {
       if (!Array.isArray(a.version_ids)) throw new ToolError("Give version_ids: 1 to 100 clip version ids (from media_search or media_import_folder).");

@@ -154,7 +154,17 @@ export function FromScript({
                 <option value="0.7">Steadier</option>
               </select>
             </label>
+            <label className="flex items-center gap-2 text-sm">
+              Clone strength
+              <select id="voice-clone-strength" className={SELECT} value={direction.clone_strength ?? ""} onChange={e => setDirection({ ...direction, clone_strength: e.target.value ? Number(e.target.value) : undefined })}>
+                <option value="">Voice default</option>
+                {direction.clone_strength != null && ![0, 0.25, 0.5, 0.75, 1].includes(direction.clone_strength) &&
+                  <option value={direction.clone_strength}>{direction.clone_strength * 100}%</option>}
+                {[0, 0.25, 0.5, 0.75, 1].map(n => <option key={n} value={n}>{n * 100}%</option>)}
+              </select>
+            </label>
           </div>
+          <p className="text-sm text-muted-foreground">For a professional voice clone, higher strength follows the original recordings more closely.</p>
           <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" checked={narration.documentary} onChange={e => narration.setDocumentary(e.target.checked)} />
             Documentary pacing

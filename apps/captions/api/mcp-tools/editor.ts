@@ -1,4 +1,4 @@
-import { VOICE_LIMITS, voicePlan, voiceWarnings } from "../../contracts/voice-direction";
+import { directionError, VOICE_LIMITS, voicePlan, voiceWarnings } from "../../contracts/voice-direction";
 import { cleanEdits, type ItemEdit, type TimelineItem, type TimelineView } from "../../contracts/edit-timeline";
 import type { Draft } from "../../contracts/editor";
 import { editorStyleTools, resolveAnimation } from "./editor-styles";
@@ -19,6 +19,7 @@ const jobsOf = (e: Args) => (e.jobs as Args[] | undefined) ?? [];
 const going = (j: Args) => j.state === "queued" || j.state === "running";
 const failed = (j: Args) => j.state === "failed" || j.state === "needs_key";
 const linkOf = (ctx: ToolContext, e: Args) => `${ctx.origin}/editor/${String(e.id)}`;
+const cloneStrength = { type: "number", minimum: 0, maximum: 1, description: "For v4 Professional Voice Clones. Higher follows the training samples more closely, independently of stability." };
 const edit = { type: "string", description: "the edit's id" };
 
 /** What an edit on the timeline may hold, as the tool names it (copy_of is the route's copyOf). */
@@ -184,7 +185,7 @@ export const editorTools: ToolModule = {
     {
       name: "voice_plan",
       description: "Free rehearsal for a spoken script. Check for production notes and plan ordered takes with neighbouring text. Nothing is spoken or saved. Supply part to retrieve one take for voice_make.",
-      inputSchema: { type: "object", properties: { text: str, audition: { type: "boolean", description: "Plan a short opening of up to 350 characters as take one. Keep this on for subsequent parts." }, part: { type: "integer", minimum: 1 } }, required: ["text"] },
+      inputSchema: { type: "object", properties: { text: str, clone_strength: cloneStrength, stability: { type: "number", minimum: 0, maximum: 1 }, audition: { type: "boolean", description: "Plan a short opening of up to 350 characters as take one. Keep this on for subsequent parts." }, part: { type: "integer", minimum: 1 } }, required: ["text"] },
     },
     {
       name: "voice_list",
@@ -192,7 +193,7 @@ export const editorTools: ToolModule = {
       inputSchema: {
         type: "object",
         properties: {
-          favorites: { type: "boolean", description: "Only personal favorites, including saved notes and stability. No provider lookup." },
+          favorites: { type: "boolean", description: "Only personal favorites, including saved notes, stability and clone strength. No provider lookup." },
           search: { type: "string", description: "Keyword for the shared Voice Library. Call with no arguments to list saved voices." },
           language: { type: "string", description: "Language code for the shared library, e.g. es or en. Omit for all languages." },
           page: { type: "integer", minimum: 0, description: "Shared library page, starting at 0. Page 0 alone browses all voices." },
@@ -206,7 +207,7 @@ export const editorTools: ToolModule = {
       description: "Save or remove a personal narrator bookmark by exact ElevenLabs id. Use name from voice_list or a personal label. Optional notes can include pronunciation, an audition reference and delivery direction. No speech or provider change. Use saved settings explicitly when requested.",
       inputSchema: {
         type: "object",
-        properties: { id: str, name: str, favorite: { type: "boolean" }, notes: str, stability: { type: "number", minimum: 0, maximum: 1 } },
+        properties: { id: str, name: str, favorite: { type: "boolean" }, notes: str, clone_strength: cloneStrength, stability: { type: "number", minimum: 0, maximum: 1 } },
         required: ["id", "favorite"],
       },
     },
@@ -224,6 +225,7 @@ export const editorTools: ToolModule = {
           reuse: { type: "boolean", description: "Resume an identical saved take in this workspace, including its direction and neighbouring words. Set on the first request and each retry." },
           previous_text: { type: "string", description: "Spoken words immediately before this take, for continuity." },
           next_text: { type: "string", description: "Spoken words immediately after this take, for continuity." },
+          clone_strength: cloneStrength,
           stability: { type: "number", minimum: VOICE_LIMITS.stability[0], maximum: VOICE_LIMITS.stability[1], description: "Lower for more variation, higher for steadier delivery." },
         },
         required: ["text"],
@@ -490,7 +492,7 @@ export const editorTools: ToolModule = {
         link: `${ctx.origin}/editor/${id}/${draft}`,
       };
     },
-    voice_favorite: async (a, ctx) => ctx.json("/api/editor/voice/favorite", "POST", pick(a, ["id", "name", "favorite", "notes", "stability"])),
+    voice_favorite: async (a, ctx) => ctx.json("/api/editor/voice/favorite", "POST", pick(a, ["id", "name", "favorite", "notes", "stability", "clone_strength"])),
     voice_list: async (a, ctx) => {
       const q = new URLSearchParams();
       if (a.favorites === true) q.set("favorites", "1");
@@ -515,20 +517,24 @@ export const editorTools: ToolModule = {
     voice_prepare: async (a, ctx) => ctx.json("/api/editor/voice/prepare", "POST", pick(a, ["version_ids"])),
     voice_plan: async (a) => {
       if (typeof a.text !== "string" || !a.text.trim()) throw new ToolError("Give the spoken script as text.");
+      const settings = pick(a, ["stability", "clone_strength"]);
+      const invalid = directionError(settings);
+      if (invalid) throw new ToolError(invalid);
       const takes = voicePlan(a.text, a.audition === true);
       if (a.part !== undefined) {
         if (typeof a.part !== "number" || !Number.isInteger(a.part) || !takes[a.part - 1]) throw new ToolError(`Choose a part from 1 to ${takes.length}.`);
-        return { part: a.part, take: takes[a.part - 1], warnings: voiceWarnings(a.text) };
+        return { part: a.part, take: { ...takes[a.part - 1], ...settings }, warnings: voiceWarnings(a.text) };
       }
       return {
         warnings: voiceWarnings(a.text),
+        ...settings,
         parts: takes.map(({ text }, i) => ({ part: i + 1, characters: text.length, opening: text.slice(0, 65), ending: text.slice(-65) })),
         next: "Review the words, pronunciation, pace and emphasis. Use voice_list to show voice options and ElevenLabs links if no voice is chosen yet. With permission, test a short passage using voice_make. Pass part and the same audition setting and text to voice_plan for the exact take and its context.",
       };
     },
     voice_make: async (a, ctx) => {
       if (!a.text) throw new ToolError("Give text: what the voice says.");
-      const v = await ctx.json("/api/editor/voice", "POST", pick(a, ["text", "tts_text", "voice", "name", "reuse", "retake", "timestamps", "stability", "previous_text", "next_text"]));
+      const v = await ctx.json("/api/editor/voice", "POST", pick(a, ["text", "tts_text", "voice", "name", "reuse", "retake", "timestamps", "stability", "clone_strength", "previous_text", "next_text"]));
       // Upload none and their computer offline: it goes into the Media Library once that computer is back, as use_file's
       // save does; its card runs until then (library-save.ts ends it)
       if (v.waiting) return { said: v.waiting, save: v.save, note: "Not saved yet: say the line. There is no version_id to make a video from until it is in the library." };
@@ -538,6 +544,7 @@ export const editorTools: ToolModule = {
         name: v.name,
         voice: (v.voice as Args).name,
         voice_id: (v.voice as Args).id,
+        ...pick(a, ["stability", "clone_strength"]),
         link: `${ctx.origin}/library?library=${String(v.libraryId)}&asset=${String(v.assetId)}`,
         next: "Use voice_check on the ordered version_ids. For automatic B-roll pass them in order to editor_create with the full spoken script. For a directed cut, place them on A1 with timeline_compose.",
       };
