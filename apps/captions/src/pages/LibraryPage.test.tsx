@@ -724,6 +724,17 @@ describe("Media Library picks, menu, keys, link and drop", () => {
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Tiny Acrobatics three");
   });
 
+  it("labels the available copy in the clip menu and in a mixed selection", async () => {
+    server.items = [{ ...clip("one"), versionId: "one-v", proxyOnly: true }, clip("two")];
+    const host = await mount();
+    await click(cards(host)[0], { metaKey: true });
+    expect(bar()?.textContent).toContain("Download proxy");
+    await click(cards(host)[1], { metaKey: true });
+    expect(bar()?.textContent).toContain("Download with proxies");
+    await act(async () => void cards(host)[0].dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })));
+    expect(document.querySelector('[role="menu"]')?.textContent).toContain("Download with proxies");
+  });
+
   it("right-click offers the clip's moves", async () => {
     const host = await mount();
     await act(async () => void cards(host)[0].dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })));

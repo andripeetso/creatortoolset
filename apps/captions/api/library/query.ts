@@ -445,7 +445,8 @@ export async function markHere(db: DatabaseSync, cards: AssetCard[], device?: st
     const local = device && c.kind === "image" ? w?.computers.find((x) => x.device === device)?.original : undefined;
     const photoPath = local?.state === "verified" || local?.state === "found" ? local.path : undefined;
     const proxy = proxies.get(c.versionId);
-    return { ...c, ...placed, ...(photoPath ? { photoPath } : {}), ...(here.has(c.versionId) ? { here: true as const } : {}), ...(proxy ? { proxy } : {}) };
+    const proxyOnly = w?.server.proxy && (!w.server.original || c.onMac);
+    return { ...c, ...placed, ...(proxyOnly ? { proxyOnly: true as const } : {}), ...(photoPath ? { photoPath } : {}), ...(here.has(c.versionId) ? { here: true as const } : {}), ...(proxy ? { proxy } : {}) };
   });
 }
 

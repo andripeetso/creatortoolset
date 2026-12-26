@@ -111,6 +111,29 @@ describe("Available offline", () => {
     expect(await off.json()).toEqual({ versions: ["va"], collections: ["col_t"] });
   });
 
+  it("offers the proxy again on the indexing computer once its original is gone", async () => {
+    const set = libraryDb().prepare("UPDATE version_places SET state = ? WHERE version_id = 'vm' AND kind = 'original'");
+    set.run("gone");
+    try {
+      expect((await claim(mac.token)).offline?.map((f) => f.id)).toContain("vm");
+      const response = await app.request("/api/devices/relay/work/offline/vm", { headers: { authorization: `Bearer ${mac.token}` } });
+      expect(await response.text()).toBe("proxy vm");
+    } finally {
+      set.run("verified");
+    }
+  });
+
+  it("keeps the request queued and reports a disconnected download disk only to its owner", async () => {
+    await claim(mac.token, { bytes: 0, away: true });
+    const keep = async (user: string, version: string) =>
+      (await as(user, "/api/library/offline", { version, on: true, device: mac.device.id })).json();
+    expect(await keep("tiny", "va")).toMatchObject({ versions: ["va"], diskAway: true });
+    expect(await keep("bo", "vx")).not.toHaveProperty("diskAway");
+    await as("bo", "/api/library/offline", { version: "vx", on: false });
+    await claim(mac.token, { bytes: 0, versions: [] });
+    expect(await keep("tiny", "va")).not.toHaveProperty("diskAway");
+  });
+
   it("a computer downloads only a proxy it was told to keep", async () => {
     const get = (token: string, v: string) => app.request(`/api/devices/relay/work/offline/${v}`, { headers: { authorization: `Bearer ${token}` } });
     expect(await (await get(laptop.token, "va")).text()).toBe("proxy va");

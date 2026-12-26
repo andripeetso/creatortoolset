@@ -84,7 +84,7 @@ import { repairPictures, repairStrips } from "@/lib/onMac";
 import { SourceMediaItems } from "./library/SourceMediaItems";
 import { useOrganize } from "./library/Organize";
 import { anyFilter, withSaved } from "./library/Filters";
-import { canReveal } from "./library/clip";
+import { canReveal, clipDownload, needsProxyDownload } from "./library/clip";
 import type { LibraryFilters } from "@/lib/library";
 import { restoreFolder, setFolderRule, tabCounts, type TabCounts } from "./library/api";
 import { GalleryFrame, GalleryGrid, GalleryTile } from "./library/Gallery";
@@ -1094,9 +1094,14 @@ export default function LibraryPage() {
     picks.clear();
     replaceCards(done);
   };
-  // one clip downloads as its original, several as one zip of theirs; a refusal is said here, never saved as a file
-  const download = (cards: AssetCard[]) =>
-    libId && void saveChecked(cards.length === 1 ? `/api/library/media/${cards[0]!.versionId}/source` : libraryZipUrl(libId, cards.map((a) => a.id))).then((said) => said && setError(said));
+  const downloadLabel = (cards: AssetCard[]) => cards.length === 1 ? clipDownload(cards[0]!).label
+    : cards.some(needsProxyDownload) ? "Download with proxies" : "Download";
+  const download = (cards: AssetCard[]) => {
+    if (!libId || !cards.length) return;
+    const href = cards.length === 1 ? clipDownload(cards[0]!).href
+      : libraryZipUrl(libId, cards.map((a) => a.id)) + (cards.some(needsProxyDownload) ? "&includeProxies=1" : "");
+    void saveChecked(href).then((said) => said && setError(said));
+  };
   const redo = (cards: AssetCard[], kind: string) => {
     if (!libId || !library) return;
     const label = redoKinds(library.settings).find((r) => r.kind === kind)?.label ?? kind;
@@ -1164,6 +1169,7 @@ export default function LibraryPage() {
           open: () => openClip(a),
           reprocess: carried(a).some(isBroken) ? () => reprocessMany(carried(a)) : undefined,
           share: () => setSharing(a),
+          downloadLabel: downloadLabel(carried(a)),
           download: () => download(carried(a)),
           copyLink: () => void copyLink(a),
           move: (to) => void move(carried(a).map((x) => x.id), to),
@@ -1696,6 +1702,7 @@ export default function LibraryPage() {
           tags={tags}
           redo={redoKinds(library.settings)}
           on={{
+            downloadLabel: downloadLabel(pickedCards),
             download: () => download(pickedCards),
             move: (to) => void move(pickedCards.map((a) => a.id), to),
             tag: (t) => void tagMany(pickedCards, t),

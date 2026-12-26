@@ -1,6 +1,6 @@
 import { createPortal } from "react-dom";
-import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties, type MouseEvent, type RefObject } from "react";
-import { ChevronLeft, ChevronRight, Download, Loader2, Volume2 } from "lucide-react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent, type RefObject } from "react";
+import { ChevronLeft, ChevronRight, Download, Loader2, Maximize, Minimize, Volume2 } from "lucide-react";
 import { hostsOriginals, hostsProxies, type AssetCard, type AssetDetail, type LibraryUpload } from "@contracts/library";
 import type { PlaceCheck } from "@contracts/places";
 import { Button } from "@/components/ui/button";
@@ -102,10 +102,25 @@ export function ClipPlayer({
   const to = (p: Phase) => setSeen({ src, phase: p });
   // the element playing now: the skin's arrives a moment later (its chunk), and it starts playing once it is there
   const [el, setEl] = useState<HTMLVideoElement | HTMLAudioElement | null>(null);
-  const bind = (v: HTMLVideoElement | HTMLAudioElement | null) => {
+  const bind = useCallback((v: HTMLVideoElement | HTMLAudioElement | null) => {
     (media as { current: unknown }).current = v;
     setEl(v);
-  };
+  }, [media]);
+
+  // Older Mac windows have no element fullscreen API. Fill the window without moving or restarting the video.
+  const canExpand = places && a.kind === "video" && !document.fullscreenEnabled;
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    if (!expanded) return;
+    const exit = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      setExpanded(false);
+    };
+    window.addEventListener("keydown", exit, true);
+    return () => window.removeEventListener("keydown", exit, true);
+  }, [expanded]);
 
   // another source takes over at the second playing now
   const take = (s: Source) => void (s.src !== pin?.src && setPin({ ...s, at: media.current?.currentTime }));
@@ -301,7 +316,9 @@ export function ClipPlayer({
       <div
         // the page's ← → and Space stay out of the player: there they are the player's own keys (ClipPanel)
         data-player
+        data-expanded={expanded || undefined}
         className={cn(
+          canExpand && "group/player [&_.media-fullscreen-button]:hidden",
           "relative w-full overflow-hidden bg-black bg-contain bg-center bg-no-repeat",
           turn && "[container-type:size]",
           a.kind === "audio" ? "h-40 md:h-auto" : "aspect-[var(--ar)]",
@@ -372,6 +389,17 @@ export function ClipPlayer({
             </Button>
           )}
         </div>
+        {canExpand && (expanded || (src && phase !== "failed" && !awayNote)) && (
+          <button
+            type="button"
+            aria-label={expanded ? "Exit full window" : "Fill window"}
+            title={expanded ? "Exit full window (Esc)" : "Fill window"}
+            onClick={() => setExpanded(!expanded)}
+            className="absolute right-3 top-3 z-10 rounded-md bg-black/70 p-2 text-white opacity-0 hover:bg-black/90 focus:opacity-100 group-hover/player:opacity-100"
+          >
+            {expanded ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}
+          </button>
+        )}
         {onPrev && (
           <button type="button" aria-label="Previous clip" onClick={(e) => (e.stopPropagation(), onPrev())} className="absolute left-3 top-1/2 z-10 -translate-y-1/2 rounded-full bg-black/50 p-2 text-white hover:bg-black/70">
             <ChevronLeft className="h-5 w-5" />

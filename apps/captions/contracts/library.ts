@@ -93,6 +93,8 @@ export interface AssetCard {
   held?: true;
   /** the file is on a Mac and only its index is on this server (api/library/on-mac.ts): the drive's name, else the Mac's */
   onMac?: string;
+  /** The server holds a proxy but no downloadable original, even if its size isn't known yet. */
+  proxyOnly?: true;
   /** on the computer that asked (`?device=`): its proxy in that computer's cache, or its original verified or found there (place rows) */
   here?: true;
   /** The current photo's file on the asking computer. Check access there before displaying it. */

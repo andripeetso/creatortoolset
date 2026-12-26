@@ -257,6 +257,21 @@ describe("under Proxies hosted, with no proxy for the clip", () => {
 describe("the player", () => {
   const strip = { ...card, spriteUrl: "/api/library/media/v1/sprite?s=144x256", width: 1080, height: 1920 };
 
+  it("can fill an older Mac window and leave with Escape without restarting the proxy", async () => {
+    answer = { state: "gone" };
+    await open(strip);
+    const playing = video();
+    playing.currentTime = 83;
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Fill window"]')!.click());
+    expect(host.querySelector("[data-player][data-expanded]")).not.toBeNull();
+    const escape = new KeyboardEvent("keydown", { key: "Escape", cancelable: true });
+    await act(async () => void window.dispatchEvent(escape));
+    expect(escape.defaultPrevented).toBe(true);
+    expect(host.querySelector("[data-expanded]")).toBeNull();
+    expect(video()).toBe(playing);
+    expect(video().currentTime).toBe(83);
+  });
+
   it("a turned clip is a plain video with no bar: a click plays and pauses", async () => {
     await open({ ...strip, turn: 90 });
     expect(host.querySelector(".video-skin")).toBeNull();

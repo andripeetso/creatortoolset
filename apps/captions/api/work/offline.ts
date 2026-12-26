@@ -100,17 +100,18 @@ export async function offlineFor(d: Pick<Device, "id" | "owner">): Promise<WorkO
   // Originals (UNIFIED-PRD §4.1): only in a library that hosts them; a computer gets none of a proxies-only library
   const originals = all.filter((id) => !!downloadsOf(list, id).originals && hostsOriginals(libraryUpload(id)));
   if (!list.versions.length && !list.collections.length && !libraries.length && !originals.length) return [];
+  // mac_device records who indexed it. Only a current place can say that computer still has the original.
   const rows = db()
     .prepare(
       `SELECT v.id, a.id AS asset_id, a.title, a.library_id, p.bytes FROM asset_versions v JOIN assets a ON a.id = v.asset_id
        JOIN derivatives p ON p.version_id = v.id AND p.kind = 'proxy'
-       WHERE a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND v.mac_device IS NOT ?
+       WHERE a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND p.storage_key IS NOT NULL
          AND NOT EXISTS (SELECT 1 FROM version_places vp WHERE vp.version_id = v.id AND vp.device = ? AND vp.kind = 'original' AND vp.state IN ('verified', 'found'))
          AND (v.id IN (SELECT value FROM json_each(?))
            OR (v.id = a.current_version_id AND (a.library_id IN (SELECT value FROM json_each(?))
              OR a.id IN (SELECT asset_id FROM collection_items WHERE collection_id IN (SELECT value FROM json_each(?))))))`,
     )
-    .all(d.id, d.id, JSON.stringify(list.versions), JSON.stringify(libraries), JSON.stringify(list.collections)) as { id: string; asset_id: string; title: string; library_id: string; bytes: number }[];
+    .all(d.id, JSON.stringify(list.versions), JSON.stringify(libraries), JSON.stringify(list.collections)) as { id: string; asset_id: string; title: string; library_id: string; bytes: number }[];
   const out: WorkOffline[] = [];
   for (const r of rows) if (await mayRead(d.owner, r.library_id, r.asset_id, r.id)) out.push({ id: r.id, title: r.title, bytes: r.bytes });
   if (originals.length) {
@@ -217,7 +218,7 @@ offlineApp.put("/downloads", async (c) => {
 
 offlineApp.post("/", async (c) => {
   const user = c.get("user").username;
-  const b = (await c.req.json().catch(() => null)) as { version?: unknown; collection?: unknown; library?: unknown; on?: unknown } | null;
+  const b = (await c.req.json().catch(() => null)) as { version?: unknown; collection?: unknown; library?: unknown; device?: unknown; on?: unknown } | null;
   const id = typeof b?.version === "string" ? b.version : typeof b?.collection === "string" ? b.collection : typeof b?.library === "string" ? b.library : null;
   if (!id || typeof b?.on !== "boolean") return c.json({ error: "version, collection or library: an id, on: true or false" }, 400);
   const key = typeof b.version === "string" ? "versions" : typeof b.collection === "string" ? "collections" : "libraries";
@@ -232,5 +233,6 @@ offlineApp.post("/", async (c) => {
   const saved = { ...list, [key]: next };
   if (!saved.libraries?.length) delete saved.libraries;
   saveOffline(user, saved);
-  return c.json(saved);
+  const computer = b.on && typeof b.device === "string" ? deviceOf(b.device) : undefined;
+  return c.json(computer?.owner === user && computer.work?.cache?.away ? { ...saved, diskAway: true } : saved);
 });

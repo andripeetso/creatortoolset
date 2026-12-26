@@ -63,7 +63,7 @@ import { quickPrint } from "../work/files";
 import { libraryWorkspace } from "../work/server-work";
 import { serverKind } from "../lib/env";
 import { WORK_MIN } from "../../contracts/work";
-import { downloadName, foldersFor, mimeOf } from "./helpers";
+import { downloadName, foldersFor, mimeOf, proxyDownloadName } from "./helpers";
 
 /**
  * Media Library routes (tasks/media-library-plan.md, sections 4 and 7). Mounted at /api/library.
@@ -1819,7 +1819,9 @@ export async function libraryMedia(c: Context, username: string, versionId: stri
   // a picture or strip asked for by its version (query.ts toCard `v`): a new one gets a new address, so this copy is kept for good
   const kept = (kind === "thumb" || kind === "sprite") && c.req.query("v") ? "private, max-age=31536000, immutable" : kind === "wave" ? "private, max-age=300" : undefined;
   // ?name: the name a Finals version has there (src/lib/library.ts pieceSaveUrl), so its file saves under it
-  return serveBlob(c, file.key, file.type, kind === "source" ? downloadName(versionId, c.req.query("name")) : undefined, kept);
+  const download = kind === "source" ? downloadName(versionId, c.req.query("name"))
+    : kind === "proxy" && c.req.query("download") === "1" ? proxyDownloadName(versionId) : undefined;
+  return serveBlob(c, file.key, file.type, download, kept);
 }
 
 // GET /api/library/versions/:versionId/similar → the videos in the caller's libraries of this workspace that share its pictures

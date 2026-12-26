@@ -1,3 +1,6 @@
+import { toast } from "sonner";
+import { thisMacDevice } from "@/lib/providers";
+import { chooseDownloadLocation } from "@/lib/thisMac";
 import { useEffect, useSyncExternalStore } from "react";
 
 /**
@@ -52,10 +55,25 @@ export async function setOffline(target: { version: string } | { collection: str
   const r = await fetch("/api/library/offline", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ ...target, on }),
+    body: JSON.stringify({ ...target, on, device: thisMacDevice() }),
   });
   if (!r.ok) throw new Error(await message(r));
-  put(norm((await r.json()) as Partial<OfflineState>));
+  const result = (await r.json()) as Partial<OfflineState> & { diskAway?: boolean };
+  put(norm(result));
+  if (on && result.diskAway) {
+    toast("The drive for offline downloads isn’t connected", {
+      description: "Downloads will resume when you reconnect it. You can also choose a new download location for this Mac.",
+      duration: 15000,
+      action: {
+        label: "Choose folder…",
+        onClick: async () => {
+          const picked = await chooseDownloadLocation();
+          if (picked?.path) toast("Download location changed");
+          else if (picked?.error) toast.error(picked.error);
+        },
+      },
+    });
+  }
 }
 
 /** A library's Downloads (M13): Automatic off = none; Automatic on = needed; offline on = all with the kinds picked. */

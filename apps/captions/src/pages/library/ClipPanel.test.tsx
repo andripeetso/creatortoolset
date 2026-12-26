@@ -8,6 +8,7 @@ import type { PlaceCheck } from "@contracts/places";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { useAuth } from "@/lib/auth";
 import { localMediaUrl } from "@/lib/local-files";
+import { downloadText } from "@/lib/download";
 import { ClipPanel } from "./ClipPanel";
 import { GalleryTile } from "./Gallery";
 import { noBrowserMenu } from "./SpaceMenu";
@@ -16,6 +17,7 @@ import { noBrowserMenu } from "./SpaceMenu";
 // server elsewhere, opened in the Mac app on the computer that blurred it. One chain: Original → Blurred → Proxy.
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+vi.mock("@/lib/download", () => ({ downloadText: vi.fn() }));
 vi.mock("@/plugins.gen", () => ({ webPlugins: [{ id: "blur-faces" }] }));
 
 const ORIGINAL = "/Volumes/footage/2025/beach.mov";
@@ -634,3 +636,19 @@ describe("failed server upload", () => {
   });
 });
 
+
+it("saves the proxy and the whole timestamped transcript when the original is missing", async () => {
+  mac = { v2: { state: "gone" } };
+  const missing = { ...card, proxyOnly: true as const, state: "missing" as const, onMac: "Studio", placeWord: { word: "missing" as const, computer: "Studio" }, proxy: { w: 1280, h: 720, server: true as const } };
+  server.detail = {
+    ...detail, ...missing, sourcePath: undefined,
+    transcript: { provider: "local", segments: [{ start: 83, end: 85, text: "First line" }, { start: 4262, end: 4263, text: "Last line" }] },
+  };
+  await open(false, true, missing);
+  const download = document.querySelector<HTMLAnchorElement>('a[download][href*="/proxy"]');
+  expect(download?.textContent).toContain("Download proxy");
+  expect(download?.getAttribute("href")).toBe("/api/library/media/v2/proxy?download=1");
+  const save = [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Save transcript");
+  await act(async () => save!.click());
+  expect(downloadText).toHaveBeenCalledWith("Beach run transcript.txt", "[1:23] First line\n[71:02] Last line", "text/plain;charset=utf-8");
+});

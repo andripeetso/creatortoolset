@@ -14,6 +14,7 @@ const dir = mkdtempSync(path.join(scratch, "library-bulk-"));
 process.env.DATA_DIR = dir;
 const { libraryDb } = await import("./db");
 const { libraryApp } = await import("./routes");
+const { searchApp } = await import("./search");
 const { bulkApp, uniqueName } = await import("./bulk");
 const { registerLibrarySlot, resetLibrarySlots } = await import("./sources");
 
@@ -25,6 +26,7 @@ app.use(async (c, next) => {
   return next();
 });
 app.route("/api/library", libraryApp);
+app.route("/api/library", searchApp);
 app.route("/api/library", bulkApp);
 
 const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
@@ -207,4 +209,27 @@ describe("Reprocess selected broken clips (POST /:id/retry)", () => {
       }
     }
   });
+});
+
+it("saves an explicitly requested proxy as a named MP4, alone or alongside originals", async () => {
+  seed("indexed", "Take", "light copy");
+  const db = libraryDb();
+  db.exec(`
+    INSERT INTO derivatives (version_id, kind, storage_key, bytes)
+      SELECT id, 'proxy', source_key, bytes FROM asset_versions WHERE id='indexed-v1';
+    UPDATE asset_versions SET mac_path='/Footage/Take.mov', source_key='mac:indexed-v1' WHERE id='indexed-v1';
+  `);
+  const detail = await call("owner-z", "GET", "/api/library/lib_z/assets/indexed");
+  expect(await detail.json()).toMatchObject({ proxyOnly: true });
+  const url = "/api/library/media/indexed-v1/proxy?download=1";
+  expect((await call("someone-else", "GET", url)).status).toBe(404);
+  expect((await call("owner-z", "GET", "/api/library/media/indexed-v1/source")).status).toBe(409);
+  const r = await call("owner-z", "GET", url);
+  expect(r.headers.get("content-disposition")).toContain("attachment");
+  expect(decodeURIComponent(r.headers.get("content-disposition")!)).toContain("Take (proxy).mp4");
+  expect(await r.text()).toBe("light copy");
+  const zip = "/api/library/lib_z/zip?ids=c1,indexed";
+  expect(names(Buffer.from(await (await call("owner-z", "GET", zip)).arrayBuffer()))).toEqual(["Clip.mp4"]);
+  const both = await call("owner-z", "GET", zip + "&includeProxies=1");
+  expect(names(Buffer.from(await both.arrayBuffer()))).toEqual(["Clip.mp4", "Take (proxy).mp4"]);
 });

@@ -266,6 +266,15 @@ html[data-corner-taken]:has(button[data-assistant-dock]) .chat-messages::after {
 @container workshop-chat (height < 320px) {
   [contenteditable] { min-height: 2.25rem; }
 }
+/* Older Mac windows: let the player fill the window without a translated dialog containing it. */
+[data-clip-view]:has([data-player][data-expanded]) {
+  inset: 0; translate: none; transform: none; width: 100vw; max-width: none; height: 100dvh;
+  overflow: hidden; border: 0; border-radius: 0;
+}
+[data-player][data-expanded] {
+  position: fixed; inset: 0; z-index: 40; width: 100vw; height: 100dvh; max-height: none; border-radius: 0;
+}
+
 /* A short message (a toast) stands in the bottom right corner, which is where the assistant's button is by default, and
    it used to lie on top of the button for as long as it showed. While the button is in that corner the message stands
    above it, and above a box that lifted the button (--corner-taken). In the other corners the two are apart already.

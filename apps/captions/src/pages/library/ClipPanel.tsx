@@ -13,6 +13,7 @@ import { useWorkspace } from "@/lib/workspace";
 import { BLUR_WORDS, blurState, faceBlurOn, useFaceBlurAuto } from "./face-blur";
 import { FixFaceBlur } from "./FixFaceBlur";
 import { clipHref, folderAction } from "./folders";
+import { downloadText } from "@/lib/download";
 import { fmtBytes } from "@/lib/exports";
 import { afterBlur, alikeShots, getAsset, getWhere, listTags, relatedAssets, rerunJobs, retryUpload, setAssetBlur, updateAsset, updateShot, useLibraryChanges } from "@/lib/library";
 import { undoable } from "@/lib/undo";
@@ -22,7 +23,7 @@ import type { PlaceCheck, PlaceWord } from "@contracts/places";
 import { localMediaFiles, localMediaUrl, placesState } from "@/lib/local-files";
 import { matchesPhotoSize } from "@/lib/photo-cache";
 import { thisMacDevice } from "@/lib/providers";
-import { canReveal, clock, day, factsOf, original, photoVersion, revealClip, revealsAnywhere, revealsHere, revealsVersion, shotsByMoment, tagSuggestions, useClipView } from "./clip";
+import { canReveal, clock, day, factsOf, clipDownload, needsProxyDownload, photoVersion, revealClip, revealsAnywhere, revealsHere, revealsVersion, shotsByMoment, tagSuggestions, useClipView } from "./clip";
 import { ClipImage, ClipPlayer, FileAccess } from "./ClipPlayer";
 import { awayLine, editorProxy, useHere } from "@/lib/here";
 import { macPlaces, revealProxy } from "@/lib/thisMac";
@@ -290,8 +291,8 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
     edits.current++;
     // the PATCH answers with the whole detail, but for its proxy, which only the read says: kept, so the File row and a
     // playing proxy stay as they are
-    setDetail((d) => ({ ...(x as AssetDetail), ...(d?.proxy ? { proxy: d.proxy } : {}) }));
-    onSaved(x);
+    setDetail((d) => ({ ...(x as AssetDetail), ...(d?.proxy ? { proxy: d.proxy } : {}), ...(d?.proxyOnly ? { proxyOnly: true } : {}) }));
+    onSaved(detail?.proxyOnly ? { ...x, proxyOnly: true } : x);
   };
   const seek = (s: number) => {
     const v = media.current;
@@ -334,7 +335,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   // the description, shot lines and tags are edited where they are (owner, 2026-11-17: no separate edit mode); not in the trash
   const fixed = inTrash || !!readOnly;
   // the clip's rarer tools in one menu: sharing, a new edit, editing, turning, the trash. It stays open on a turn, so upside down is two presses
-  const file = original(a, detail);
+  const file = clipDownload(a, detail);
   // the blurred copy is the clip's current version; its original is the version it was made from (`of`), when it has a path here
   const current = detail?.versions?.find((v) => v.id === a.versionId);
   const madeFrom = current?.of;
@@ -394,7 +395,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
           <DropdownMenuItem asChild>
             <a href={file.href} download={file.name}>
               <Download className="h-4 w-4" />
-              Download
+              {file.label}
             </a>
           </DropdownMenuItem>
         )}
@@ -652,11 +653,11 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
               Show in Finder
             </Button>
           ) : (
-            a.state !== "missing" && (
+            (a.state !== "missing" || needsProxyDownload(a)) && (
               <Button size="sm" variant="outline" asChild>
                 <a href={file.href} download={file.name}>
                   <Download className="h-4 w-4" />
-                  Download
+                  {file.label}
                 </a>
               </Button>
             )
@@ -1200,12 +1201,25 @@ function Transcript({
 }) {
   const job = detail?.jobs.find((j) => j.kind === "transcribe");
   const waiting = job?.state === "queued" || job?.state === "running";
-  if (detail?.transcript)
+  const transcript = detail?.transcript;
+  if (detail && transcript)
     return (
       <section aria-label="Transcript" className="flex flex-col gap-1">
-        <span className="text-xs text-zinc-500">Transcript</span>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs text-zinc-500">Transcript</span>
+          <Button
+            size="sm" variant="ghost" className="h-7 px-2 text-xs"
+            onClick={() => downloadText(
+              `${detail.title.replace(/[\/:]/g, "_")} transcript.txt`,
+              transcript.segments.map((seg) => `[${clock(seg.start)}] ${seg.text}`).join("\n"),
+              "text/plain;charset=utf-8",
+            )}
+          >
+            <Download className="h-3.5 w-3.5" /> Save transcript
+          </Button>
+        </div>
         <div className="-mx-1 flex flex-col gap-0.5">
-          {detail.transcript.segments.map((seg, i) => {
+          {transcript.segments.map((seg, i) => {
             const on = now >= seg.start && now < seg.end;
             return (
               <button

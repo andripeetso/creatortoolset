@@ -129,6 +129,15 @@ export function original(a: AssetCard, detail: AssetDetail | null) {
   return { href: `/api/library/media/${a.versionId}/source`, name: `${a.title}${ext}` };
 }
 
+/** The server can still have a proxy after the original on a computer goes missing. */
+export const needsProxyDownload = (a: AssetCard) => !!a.proxyOnly;
+
+export function clipDownload(a: AssetCard, detail: AssetDetail | null = null) {
+  return needsProxyDownload(a)
+    ? { href: `/api/library/media/${a.versionId}/proxy?download=1`, name: `${a.title} (proxy).mp4`, label: "Download proxy" }
+    : { ...original(a, detail), label: "Download" };
+}
+
 /** The library's live links that open this clip (the list is the whole library's). */
 export const linksOf = (shares: ShareRow[], assetId: string, versionId: string) =>
   shares.filter((s) => (s.target.kind === "asset" && s.target.id === assetId) || (s.target.kind === "version" && s.target.id === versionId));

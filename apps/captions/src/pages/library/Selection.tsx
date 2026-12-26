@@ -142,6 +142,7 @@ export interface ClipMoves {
   open: () => void;
   share: () => void;
   download: () => void;
+  downloadLabel?: string;
   copyLink: () => void;
   move: (to: string | null) => void;
   /** a new folder, here, with the clips in it (a clip's menu only) */
@@ -185,7 +186,7 @@ export function ClipMenu({
     return (
       <>
         <ContextMenuItem onSelect={on.open}>Open</ContextMenuItem>
-        <ContextMenuItem onSelect={on.download}>Download</ContextMenuItem>
+        <ContextMenuItem onSelect={on.download}>{on.downloadLabel ?? "Download"}</ContextMenuItem>
         {keep}
         <ContextMenuItem onSelect={on.copyLink}>Copy link</ContextMenuItem>
         {extra}
@@ -195,7 +196,7 @@ export function ClipMenu({
     return (
       <>
         <ContextMenuItem onSelect={on.open}>Open</ContextMenuItem>
-        <ContextMenuItem onSelect={on.download}>Download</ContextMenuItem>
+        <ContextMenuItem onSelect={on.download}>{on.downloadLabel ?? "Download"}</ContextMenuItem>
         <ContextMenuItem onSelect={on.restore}>Restore</ContextMenuItem>
       </>
     );
@@ -208,7 +209,7 @@ export function ClipMenu({
         </ContextMenuItem>
       )}
       <ContextMenuItem onSelect={on.share}>Share…</ContextMenuItem>
-      <ContextMenuItem onSelect={on.download}>Download</ContextMenuItem>
+      <ContextMenuItem onSelect={on.download}>{on.downloadLabel ?? "Download"}</ContextMenuItem>
       {keep}
       <ContextMenuItem onSelect={on.copyLink}>Copy link</ContextMenuItem>
       {extra}
@@ -308,8 +309,8 @@ export function PickBar({
             </DropdownMenu>
           </>
         )}
-        <Button size="sm" variant="ghost" className={barButton} title="Download" onClick={on.download}>
-          <Download /> <span className="hidden sm:inline">Download</span>
+        <Button size="sm" variant="ghost" className={barButton} title={on.downloadLabel ?? "Download"} onClick={on.download}>
+          <Download /> <span className="hidden sm:inline">{on.downloadLabel ?? "Download"}</span>
         </Button>
         {!inTrash && !readOnly && (
           <>

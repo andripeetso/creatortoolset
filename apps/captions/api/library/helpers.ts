@@ -80,6 +80,11 @@ export function downloadName(versionId: string, as?: string): string {
   return name.replace(/[\\/:\x00-\x1f]/g, "_") || "download";
 }
 
+/** A recovery copy must be distinguishable from the camera file, including inside a zip. */
+export function proxyDownloadName(versionId: string): string {
+  return `${path.parse(downloadName(versionId)).name} (proxy).mp4`;
+}
+
 /**
  * Where a save into `lib` lands on each of `username`'s computers that has a folder for it (the import rule): the
  * Imports/<importName, or the day>/ of its selected Source media folder there, or for a finished file its Final exports folder.

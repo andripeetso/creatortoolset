@@ -10,8 +10,8 @@ import { notifyLibraryChanges } from "../lib/events";
 import { libraryRole, mayWrite } from "./access";
 import { blobs, libraryDb, librarySetting } from "./db";
 import { enqueueJob } from "./jobs";
-import { downloadName, NOT_HERE } from "./helpers";
-import { readerOf } from "./routes";
+import { downloadName, NOT_HERE, proxyDownloadName } from "./helpers";
+import { mediaFile, readerOf } from "./routes";
 import { mayServe } from "./upload-gate";
 import { assetRef, canSee } from "./sources";
 import { learnAll } from "./learn";
@@ -50,20 +50,22 @@ bulkApp.get("/:id/zip", async (c) => {
   if (!viewer) return notFound(c);
   const asked = [...new Set((c.req.query("ids") ?? "").split(",").filter(Boolean))];
   const ids = asked.slice(0, MAX_IDS);
+  const includeProxies = c.req.query("includeProxies") === "1";
   const files: { path: string; name: string }[] = [];
   const taken = new Set<string>();
   for (const id of ids) {
     const a = db()
-      .prepare("SELECT a.current_version_id AS v, s.source_key AS key FROM assets a JOIN asset_versions s ON s.id = a.current_version_id WHERE a.id = ? AND a.library_id = ? AND a.left_hidden_at IS NULL")
-      .get(id, libraryId) as { v: string; key: string } | undefined;
-    // an original kept on a Mac is not here (its source may be its proxy): the zip holds originals only
-    if (!a || !storedOriginal(a.v) || !(await canSee(viewer, assetRef(libraryId, id, a.v)))) continue;
-    // under Upload none the server gives no original (decision 6): the zip skips it
-    if (!(await mayServe({ id: libraryId, versionId: a.v }, "original")).ok) continue;
+      .prepare("SELECT a.current_version_id AS v, s.source_key AS key, s.mac_path FROM assets a JOIN asset_versions s ON s.id = a.current_version_id WHERE a.id = ? AND a.library_id = ? AND a.left_hidden_at IS NULL")
+      .get(id, libraryId) as { v: string; key: string; mac_path: string | null } | undefined;
+    if (!a || !(await canSee(viewer, assetRef(libraryId, id, a.v)))) continue;
+    // Only a selection that asks for recovery copies may include a proxy in place of a missing original.
+    const original = !a.mac_path && storedOriginal(a.v);
+    const key = original ? a.key : includeProxies ? mediaFile(a.v, "proxy")?.key : undefined;
+    if (!key || !(await mayServe({ id: libraryId, versionId: a.v }, original ? "original" : "proxy")).ok) continue;
     // a file read where it is may be on a drive that is away: stat first, so one gone file never breaks the zip midway
-    const file = await blobs.localCopy(a.key).catch(() => null);
+    const file = await blobs.localCopy(key).catch(() => null);
     if (!file || !(await stat(file).catch(() => null))?.isFile()) continue;
-    files.push({ path: file, name: uniqueName(downloadName(a.v), taken) });
+    files.push({ path: file, name: uniqueName(original ? downloadName(a.v) : proxyDownloadName(a.v), taken) });
   }
   if (!files.length) return c.json({ error: NOT_HERE, code: "not_found" }, 404);
   // asked first by the page (saveChecked): what the zip would hold, with nothing zipped
