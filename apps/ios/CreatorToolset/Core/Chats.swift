@@ -436,7 +436,7 @@ final class ChatsModel: ObservableObject {
                 if event.name == "hello" {
                     // after every reconnect: a change may have been missed meanwhile
                     self.changed.send()
-                    if Date().timeIntervalSince(self.loadedAt) > 3 { await self.load() }
+                    if self.offline || Date().timeIntervalSince(self.loadedAt) > 3 { await self.load() }
                 } else if event.name == "change", event.field("topic") != "assistant" {
                     self.changed.send()
                     self.loadSoon()
@@ -792,6 +792,7 @@ private struct SavedRow: Codable {
 
 /// Chats: the assistant's chats of every workspace, one row each saying its workspace, the ones that ask on top.
 struct ChatsView: View {
+    @ObservedObject private var connections = Connections.shared
     @EnvironmentObject private var servers: Servers
     @ObservedObject private var model = ChatsModel.shared
     @ObservedObject private var workspaces = Workspaces.shared
@@ -875,7 +876,11 @@ struct ChatsView: View {
         .listStyle(.insetGrouped)
         .toolsetPage()
         .overlay {
-            if model.loaded, model.link == .ok, shown.isEmpty {
+            if model.link == .ok, model.rows.isEmpty, let entry = connections.current,
+               connections.state(entry.serverId).phase != .connected,
+               model.offline || connections.offline || connections.state(entry.serverId).lastFailure != nil {
+                ConnectionNotice(entry: entry, thing: "chats")
+            } else if model.loaded, model.link == .ok, shown.isEmpty {
                 if query.trimmingCharacters(in: .whitespaces).isEmpty {
                     ToolIntro(symbol: "square.and.pencil", title: "Start a chat",
                               detail: "Tap the pencil to ask a question or start a new edit.")

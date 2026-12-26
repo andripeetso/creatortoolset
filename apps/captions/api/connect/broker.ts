@@ -16,7 +16,7 @@ export class BrokerError extends Error {
   }
 }
 
-async function call(brokerUrl: string, path: string, init: { method?: string; token?: string; body?: unknown } = {}) {
+async function call(brokerUrl: string, path: string, init: { method?: string; token?: string; body?: unknown; signal?: AbortSignal } = {}) {
   const headers: Record<string, string> = {};
   if (init.token) headers.authorization = `Bearer ${init.token}`;
   if (init.body !== undefined) headers["content-type"] = "application/json";
@@ -25,6 +25,7 @@ async function call(brokerUrl: string, path: string, init: { method?: string; to
     headers,
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
     redirect: "error",
+    signal: init.signal,
   });
   const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
   if (!res.ok) throw new BrokerError(res.status, typeof json?.error === "string" ? json.error : "broker_error");
@@ -97,18 +98,21 @@ export async function linkThisComputer(o: {
  * tunnel stands; a new token when the broker had released it, which it does after the tunnel has been down a while (the
  * hostname stays the same). BrokerError("unknown_computer") when the account no longer has this computer.
  */
-export async function renewTunnel(s: ConnectState): Promise<string | null> {
+export async function renewTunnel(s: ConnectState, signal?: AbortSignal): Promise<string | null> {
   const key = computerKey();
   // jti: the broker takes each ask once
   const payload = JSON.stringify({ purpose: "tunnel", computer_id: s.computerId, at: Math.floor(Date.now() / 1000), jti: randomUUID() });
   const r = await call(s.brokerUrl, `/v1/computers/${s.computerId}/tunnel`, {
+    signal,
     body: {
       public_key: key.publicKey.export({ type: "spki", format: "der" }).toString("base64"),
       payload,
       signature: sign(null, Buffer.from(payload), key.privateKey).toString("base64"),
     },
   });
-  return typeof r.tunnel_token === "string" ? r.tunnel_token : null;
+  if (r.unchanged === true) return null;
+  if (typeof r.tunnel_token !== "string" || !r.tunnel_token) throw new BrokerError(502, "invalid_response");
+  return r.tunnel_token;
 }
 
 /** The account id in a broker token. Read, not verified: the token came from the broker over TLS a moment ago. */

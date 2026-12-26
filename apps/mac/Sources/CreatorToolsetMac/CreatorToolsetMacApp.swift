@@ -7,6 +7,7 @@ import WebKit
 @main
 enum CreatorToolsetMacEntry {
     static func main() {
+        MacIncidents.onLaunch()
         if #available(macOS 15.0, *) {
             CreatorToolsetMacApp15.main()
         } else {
@@ -32,6 +33,7 @@ private final class LaunchBootstrap {
         defaults.removeObject(forKey: UpdateWhenIdle.quietRelaunchKey)
         AppDelegate.quietLaunch = isQuietRelaunch(at: quietAt, now: Date())
         let shell = Shell()
+        if !shell.runsHere { MacIncidents.finishLaunch() }
         self.shell = shell
         AppDelegate.shell = shell   // links arrive at the delegate, also while the window is closed
         watchForUpdates(updater)
@@ -456,11 +458,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor func applicationWillTerminate(_ notification: Notification) {
+        MacIncidents.finishLaunch()
         ScreenPermission.spawnRelaunchIfRequested()
     }
 
     @MainActor func applicationDidFinishLaunching(_ notification: Notification) {
-        MacIncidents.onLaunch()
         QuitGuard.shared.install()
         let stayQuiet = Self.quietLaunch || launchedAsLoginItem()
         if stayQuiet {

@@ -46,16 +46,39 @@ enum MacIncidents {
         return header["bundleID"] as? String == bundle && header["bug_type"] as? String == "309"
     }
 
+    // A force quit or early exit may leave no .ips. Track only the unfinished step, never label it a crash.
+    enum LaunchStage: Int { case shell = 1, server, signIn }
+    private static let stageKey = "unfinishedLaunchStage"
+
+    static func launchStage(_ stage: LaunchStage, defaults: UserDefaults = .standard) {
+        guard defaults.integer(forKey: stageKey) != 0 else { return } // later server restarts
+        defaults.set(stage.rawValue, forKey: stageKey)
+    }
+
+    static func finishLaunch(defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: stageKey)
+    }
+
+    static func beginLaunch(defaults: UserDefaults) -> LaunchStage? {
+        let previous = LaunchStage(rawValue: defaults.integer(forKey: stageKey))
+        defaults.set(LaunchStage.shell.rawValue, forKey: stageKey)
+        return previous
+    }
+
     static func onLaunch() {
         guard !AppLog.underTests else { return }
+        let defaults = UserDefaults.standard
+        let now = Date()
+        let since = defaults.object(forKey: "lastCrashScan") as? Date
+        let previousLaunchAllowed = defaults.bool(forKey: "lastCrashScanEnabled")
+        let interrupted = beginLaunch(defaults: defaults)
+        defaults.set(enabled, forKey: "lastCrashScanEnabled")
+        defaults.set(now, forKey: "lastCrashScan")
+        guard let since else { return }
+        if let interrupted {
+            record("mac-launch-interrupted", status: Int32(interrupted.rawValue), at: since, eligible: previousLaunchAllowed)
+        }
         queue.async {
-            let key = "lastCrashScan"
-            let now = Date()
-            let since = UserDefaults.standard.object(forKey: key) as? Date
-            let previousLaunchAllowed = UserDefaults.standard.bool(forKey: "lastCrashScanEnabled")
-            UserDefaults.standard.set(enabled, forKey: "lastCrashScanEnabled")
-            UserDefaults.standard.set(now, forKey: key)
-            guard let since else { return }
             let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/DiagnosticReports")
             let names = [Bundle.main.executableURL?.lastPathComponent, Bundle.main.infoDictionary?["CFBundleName"] as? String].compactMap { $0 }
             let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []

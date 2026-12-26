@@ -335,7 +335,9 @@ export function readMacIncidents() {
     if (!telemetryOn()) return;
     track("mac incident", { kind, status, count }, at);
     if (kind !== "server-restart") {
-      const message = kind.startsWith("server-") ? `${kind} (status ${status}, ${count} in five minutes)` : kind;
+      const stage = ["unknown", "shell", "server", "sign-in"][status] ?? "unknown";
+      const message = kind === "mac-launch-interrupted" ? `mac-launch-interrupted (${stage})`
+        : kind.startsWith("server-") ? `${kind} (status ${status}, ${count} in five minutes)` : kind;
       reportCrash(kind === "web-terminated" ? "web" : "server", Object.assign(new Error(message), { stack: "" }), Date.now(), true);
     }
   });

@@ -109,28 +109,51 @@ function stopWithServer(): void {
  * too. Anything else (the broker unreachable, an older broker) keeps the saved tunnel and asks again next time.
  */
 export const RENEW_EVERY = 5 * 60_000;
-let renewTimer: ReturnType<typeof setInterval> | null = null;
-let asking = false;
+let renewTimer: ReturnType<typeof setTimeout> | undefined;
+let asking: AbortController | undefined;
+let retryDelay = 1_000;
 
 export async function renewNow(): Promise<void> {
   const s = connectState();
   if (!s || asking) return;
-  asking = true;
-  try {
-    const token = await renewTunnel(s);
+  const request = new AbortController();
+  asking = request;
+  const currentLink = () => {
     const now = connectState();
-    if (token && now && token !== now.tunnelToken) {
+    return asking === request && now?.computerId === s.computerId && now.owner === s.owner &&
+      now.brokerUrl === s.brokerUrl && now.tunnelToken === s.tunnelToken ? now : null;
+  };
+  let delay = RENEW_EVERY;
+  try {
+    const token = await renewTunnel(s, AbortSignal.any([request.signal, AbortSignal.timeout(90_000)]));
+    const now = currentLink();
+    if (!now) return;
+    if (token && token !== now.tunnelToken) {
       saveConnectState({ ...now, tunnelToken: token });
       console.log("connector: the broker gave this computer a new tunnel; restarting it");
       child?.kill("SIGTERM");
+      wake?.();
     }
+    retryDelay = 1_000;
   } catch (e) {
+    if (!currentLink()) return;
     if (e instanceof BrokerError && e.code === "unknown_computer") {
       console.warn("connector: this computer was removed from the account; unlinking");
       await unlinkConnector();
+    } else if (!(e instanceof BrokerError) || e.status >= 500) {
+      // A lost renewal response can leave the saved token unusable. Retry with a fresh proof.
+      delay = retryDelay;
+      retryDelay = Math.min(30_000, retryDelay * 2);
     }
   } finally {
-    asking = false;
+    if (asking === request) {
+      asking = undefined;
+      if (!stopping && run) {
+        clearTimeout(renewTimer);
+        renewTimer = setTimeout(() => void renewNow(), delay);
+        renewTimer.unref?.();
+      }
+    }
   }
 }
 
@@ -140,8 +163,7 @@ export function startConnector(): void {
   if (!s?.tunnelToken || run) return;
   stopWithServer();
   stopping = false;
-  renewTimer ??= setInterval(() => void renewNow(), RENEW_EVERY);
-  renewTimer.unref?.();
+  retryDelay = 1_000;
   void renewNow();
   const current: Promise<void> = supervise()
     .catch((e: unknown) => console.error("connector:", e instanceof Error ? e.message : e))
@@ -193,8 +215,10 @@ const pause = (ms: number) =>
 /** Stops the tunnel: SIGTERM, SIGKILL after 10 s, and no restart. Resolves once the process is gone. */
 export async function stopConnector(): Promise<void> {
   stopping = true;
-  if (renewTimer) clearInterval(renewTimer);
-  renewTimer = null;
+  asking?.abort();
+  asking = undefined;
+  clearTimeout(renewTimer);
+  renewTimer = undefined;
   wake?.();
   const p = child;
   if (p && p.exitCode === null && p.signalCode === null) {

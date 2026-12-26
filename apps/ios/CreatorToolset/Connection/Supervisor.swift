@@ -98,6 +98,9 @@ struct ConnectionFailure: Error, Equatable, LocalizedError {
                                      via: via, cause: code, httpStatus: status)
         case 401: return ConnectionFailure(reason: .authentication, detail: "The server credential is invalid.", hop: .server, via: via, httpStatus: status)
         case 403: return ConnectionFailure(reason: .permission, detail: "The server rejected the authentication request.", hop: .server, via: via, httpStatus: status)
+        case 530 where via == .account:
+            return ConnectionFailure(reason: .remoteUnavailable, detail: "The computer is unreachable.", hop: .tunnel,
+                                     via: via, cause: "tunnel_down", httpStatus: status)
         default: return ConnectionFailure(reason: .remoteUnavailable, detail: "The server answered \(status).", hop: .server, via: via,
                                           cause: status >= 500 ? "invalid_response" : nil, httpStatus: status)
         }

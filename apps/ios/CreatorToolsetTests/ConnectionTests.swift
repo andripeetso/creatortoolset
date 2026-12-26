@@ -169,6 +169,22 @@ final class ConnectionTests: XCTestCase {
 
     // MARK: diagnosis
 
+    func testUnreachableComputerExplainsWhereChatsLoadAndRecovers() throws {
+        let route = Route.account(url("https://studio.connect.example/"))
+        for failure in [ConnectionFailure.status(530, route: route),
+                        AccountServers.connectFailure(status: 502, code: "computer_unreachable")] {
+            XCTAssertFalse(failure.blocked)
+            let state = ConnectionState(phase: .backoff, attempt: 2, lastFailure: failure)
+            let notice = try XCTUnwrap(ConnectionWords.notice("Studio", state, offline: false, thing: "chats"))
+            XCTAssertTrue(notice.title.contains("Studio"))
+            XCTAssertTrue(notice.detail.contains("open Creator Toolset"))
+            XCTAssertTrue(notice.detail.contains("chats"))
+            XCTAssertEqual(ConnectionWords.notice("Studio", state, offline: true, thing: "chats")?.title, "You are offline")
+            XCTAssertNil(ConnectionWords.notice("Studio", .init(phase: .connected, lastFailure: failure), offline: false, thing: "chats"))
+        }
+        XCTAssertEqual(ConnectionFailure.status(530, route: paired("https://studio.example/")).hop, .server)
+    }
+
     func testDiagnosisNamesTheHopThatFailed() throws {
         let tunnel = ConnectionState(phase: .backoff, attempt: 3,
                                      lastFailure: ConnectionFailure(reason: .remoteUnavailable, detail: "down", hop: .tunnel, via: .account, cause: "tunnel_down", traceId: "t1"))

@@ -451,6 +451,7 @@ final class Shell: NSObject, ObservableObject {
         UserDefaults.standard.removeObject(forKey: pageBeforeUpdateKey)
         if runsHere {
             pluginWatch.returnTo = back
+            MacIncidents.launchStage(.server)
             startServer()   // the page and the AI runner wait for it
         } else if current != nil {
             if let back { webView.load(URLRequest(url: back)) } else { open("/") }
@@ -639,7 +640,9 @@ final class Shell: NSObject, ObservableObject {
     /// The server answers: the window signs in as the owner by itself and leaves the starting (or stopped) page. The AI
     /// comes on here only when it was on before; a first run leaves it off until the person presses Connect (startThisMac).
     private func serverReady() {
+        MacIncidents.launchStage(.signIn)
         Task {
+            defer { MacIncidents.finishLaunch() }
             guard runsHere else { return }
             await signIn()
             guard runsHere else { return }

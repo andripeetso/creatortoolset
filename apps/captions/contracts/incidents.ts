@@ -1,5 +1,5 @@
 export type Incident = { at: number; kind: string; status?: number; count?: number; program?: string; durationMs?: number; outcome?: string };
-const nativeKinds = ["mac-crash", "web-terminated", "server-exit", "server-signal", "server-timeout", "server-restart"];
+const nativeKinds = ["mac-crash", "mac-launch-interrupted", "web-terminated", "server-exit", "server-signal", "server-timeout", "server-restart"];
 
 /** Never forward a native report body, path, local event ID or consent flag. */
 export function nativeIncident(value: unknown) {

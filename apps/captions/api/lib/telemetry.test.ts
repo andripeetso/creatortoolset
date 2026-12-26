@@ -39,17 +39,17 @@ describe("usage and crash reports", () => {
     vi.stubEnv("CT_APP_FOLDER", process.env.DATA_DIR!);
     const { incidentsFor } = await import("./incidents");
     const record = (kind: string, at: number, enabled = true) => ({ kind, at, enabled, status: 9, count: 2, raw: "private" });
-    const rows = [record("web-terminated", 1), record("mac-crash", 2, false), record("unknown", 3)];
+    const rows = [record("web-terminated", 1), record("mac-crash", 2, false), record("unknown", 3), { ...record("mac-launch-interrupted", 4), status: 2 }];
     const file = path.join(process.env.DATA_DIR!, "mac-incidents.json");
     try {
       writeFileSync(file, JSON.stringify(rows));
       t.readMacIncidents();
       t.readMacIncidents();
       await t.sendEvents();
-      expect(sent.filter((r) => r.url.endsWith("/crash")).map((r) => r.body.message)).toEqual(["web-terminated"]);
+      expect(sent.filter((r) => r.url.endsWith("/crash")).map((r) => r.body.message)).toEqual(["web-terminated", "mac-launch-interrupted (server)"]);
       expect(JSON.stringify(sent)).not.toMatch(/private|unknown|mac-crash/);
       expect(incidentsFor("ana", false)).toHaveLength(0);
-      expect(incidentsFor("ana", true).map((e) => e.kind)).toEqual(["web-terminated", "mac-crash"]);
+      expect(incidentsFor("ana", true).map((e) => e.kind)).toEqual(["web-terminated", "mac-crash", "mac-launch-interrupted"]);
       sent.length = 0;
       await req("PUT", "/api/telemetry", { on: false });
       writeFileSync(file, JSON.stringify([...rows, record("server-signal", 4)]));

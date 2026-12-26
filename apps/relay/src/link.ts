@@ -169,7 +169,7 @@ export const PROOF_WINDOW = 300; // seconds a tunnel request's timestamp may be 
 
 /**
  * A linked computer asks for its tunnel: when its server starts, then every few minutes. It signs { purpose: "tunnel",
- * computer_id, at } with its own key, so no account token is needed. While its tunnel stands the answer is
+ * computer_id, at } with its own key, so no account token is needed. Once its tunnel has connected the answer is
  * { unchanged: true } and Cloudflare is not called. When the reaper released it (the computer was down long enough),
  * a new tunnel is made, the computer's DNS record is pointed at it, and its token comes back: the hostname never changes.
  * A computer the broker does not have (unlinked from the account) is 404 unknown_computer.
@@ -195,18 +195,18 @@ export async function renewTunnel(d: LinkDeps, computerId: string, body: Record<
   d.db.prepare('UPDATE computers SET recovers = 1 WHERE id = ? AND recovers = 0').run(computerId);
   // a computer linked before keys were kept: its signed ask proves the key (its id is the key's id)
   d.db.prepare('UPDATE computers SET public_key = ? WHERE id = ? AND public_key IS NULL').run(publicKeyB64(key), computerId);
-  if (row.released_at === null) return { unchanged: true };
+  if (row.released_at === null) return existingTunnel(d, computerId);
 
   let tunnel = '';
   try {
     tunnel = await d.cf.createTunnel(`ct-${computerId}-${now}`);
     // Claim the row in the same statement that fills it: of two requests that race, only one keeps its tunnel.
     const claimed = d.db
-      .prepare('UPDATE computers SET tunnel_id = ?, released_at = NULL, idle_since = NULL WHERE id = ? AND released_at IS NOT NULL')
+      .prepare('UPDATE computers SET tunnel_id = ?, released_at = NULL, idle_since = NULL, token_pending = 1 WHERE id = ? AND released_at IS NOT NULL')
       .run(tunnel, computerId);
     if (claimed.changes !== 1) {
       await d.cf.deleteTunnel(tunnel);
-      return { unchanged: true };
+      return existingTunnel(d, computerId);
     }
     await d.cf.configureIngress(tunnel, row.hostname, row.origin);
     await d.cf.pointDns(row.dns_id, tunnel);
@@ -217,10 +217,29 @@ export async function renewTunnel(d: LinkDeps, computerId: string, body: Record<
     } catch {
       // a tunnel left behind is one more Cloudflare object, not a broken computer; the next request makes a new one
     }
-    d.db.prepare("UPDATE computers SET tunnel_id = '', released_at = ? WHERE id = ? AND (tunnel_id = ? OR tunnel_id = '')").run(now, computerId, tunnel);
+    d.db.prepare("UPDATE computers SET tunnel_id = '', token_pending = 0, released_at = ? WHERE id = ? AND (tunnel_id = ? OR tunnel_id = '')").run(now, computerId, tunnel);
     console.error('renew failed', computerId, (e as Error).message);
     throw new HttpError(502, 'cloudflare');
   }
+}
+
+async function existingTunnel(d: LinkDeps, computerId: string) {
+  const row = d.db.prepare('SELECT tunnel_id, token_pending FROM computers WHERE id = ?').get(computerId) as
+    | { tunnel_id: string; token_pending: number }
+    | undefined;
+  if (!row) throw new HttpError(404, 'unknown_computer');
+  if (!row.token_pending || !row.tunnel_id) return { unchanged: true };
+  // The first reply may never have reached disk. Fetch the same token without storing it here or rotating DNS.
+  let token: string;
+  try {
+    token = await d.cf.tunnelToken(row.tunnel_id);
+  } catch {
+    throw new HttpError(502, 'cloudflare');
+  }
+  if (!d.db.prepare('SELECT 1 FROM computers WHERE id = ? AND tunnel_id = ?').get(computerId, row.tunnel_id)) {
+    throw new HttpError(409, 'tunnel_changed');
+  }
+  return { tunnel_token: token };
 }
 
 /** The reaper's release: the tunnel goes, the computer and its DNS record stay (the record points nowhere until renew). */
@@ -231,7 +250,7 @@ export async function releaseTunnel(
 ) {
   if (exists) await d.cf.deleteTunnel(row.tunnel_id);
   d.db
-    .prepare("UPDATE computers SET tunnel_id = '', released_at = ?, idle_since = NULL WHERE id = ? AND tunnel_id = ?")
+    .prepare("UPDATE computers SET tunnel_id = '', token_pending = 0, released_at = ?, idle_since = NULL WHERE id = ? AND tunnel_id = ?")
     .run(d.now(), row.id, row.tunnel_id);
 }
 

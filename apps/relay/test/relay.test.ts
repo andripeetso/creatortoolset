@@ -419,8 +419,44 @@ test('reaper: a computer down past the window loses only its tunnel, and gets a 
   assert.equal(r.json.tunnel_token, `connector-token-${newTunnel}`);
   assert.deepEqual(fake.tunnels.get(newTunnel)!.ingress, [{ hostname, service: 'http://127.0.0.1:43128' }, { service: 'http_status:404' }]);
   assert.ok([...fake.records.values()].some((rec) => rec.name === hostname && rec.content === `${newTunnel}.cfargotunnel.com`));
-  assert.deepEqual((await renew(c, id)).json, { unchanged: true }, 'asked again: nothing new');
+  assert.deepEqual((await renew(c, id)).json, r.json, 'can recover a lost response');
+  fake.setStatus(newTunnel, 'healthy');
+  await reap(deps, { afterSeconds: 1800, dryRun: false });
+  assert.deepEqual((await renew(c, id)).json, { unchanged: true });
+  fake.setStatus(newTunnel, 'inactive');
   assert.equal((await api('GET', '/v1/computers', { token: acct() })).json.computers[0].status, 'inactive');
+});
+
+test('renew: quitting before the reply arrives does not strand the next launch on a deleted tunnel', async () => {
+  const { c, id } = await linkOne();
+  await renew(c, id);
+  const sweep = () => reap(deps, { afterSeconds: 1800, dryRun: false });
+  await sweep();
+  clock += 1800;
+  assert.equal((await sweep())[0].action, 'released');
+
+  const getToken = deps.cf.tunnelToken;
+  const controller = new AbortController();
+  deps.cf.tunnelToken = async (tunnel) => {
+    const token = await getToken(tunnel);
+    controller.abort();
+    return token;
+  };
+  const body = tunnelProof(c, id);
+  await assert.rejects(fetch(base + '/v1/computers/' + id + '/tunnel', {
+    method: 'POST', signal: controller.signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  }), { name: 'AbortError' });
+  deps.cf.tunnelToken = getToken;
+  assert.equal((await api('POST', '/v1/computers/' + id + '/tunnel', { body })).status, 409);
+  const [tunnel] = fake.tunnels.keys();
+  for (let i = 0; i < 3; i++) {
+    clock += 3;
+    assert.equal((await renew(c, id)).json.tunnel_token, 'connector-token-' + tunnel);
+  }
+  assert.equal(fake.tunnels.size, 1);
+  fake.setStatus(tunnel, 'degraded');
+  await sweep();
+  assert.deepEqual((await renew(c, id)).json, { unchanged: true });
 });
 
 test('reaper: a tunnel Cloudflare no longer has is released at once; unlink of a released computer still clears DNS', async () => {
@@ -492,7 +528,7 @@ test('db: a file from before the release columns gets them, and its computers st
             INSERT INTO computers VALUES ('x', 'a', 'Old', 'http://127.0.0.1:1', 'x.h', 't', 'd', NULL, 1);`);
   old.close();
   const db = openDb(file);
-  assert.deepEqual({ ...(db.prepare('SELECT released_at, recovers FROM computers').get() as object) }, { released_at: null, recovers: 0 });
+  assert.deepEqual({ ...(db.prepare('SELECT released_at, recovers, token_pending FROM computers').get() as object) }, { released_at: null, recovers: 0, token_pending: 0 });
   db.close();
   openDb(file).close(); // a second open adds nothing twice
 });

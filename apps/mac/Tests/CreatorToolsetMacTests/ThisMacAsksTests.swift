@@ -11,6 +11,21 @@ final class ThisMacAsksTests: XCTestCase {
         XCTAssertFalse(MacIncidents.mayReport(release: true, telemetry: nil, optedOut: true))
     }
 
+    func testInterruptedLaunchRemembersOnlyTheUnfinishedStep() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertNil(MacIncidents.beginLaunch(defaults: defaults))
+        XCTAssertEqual(MacIncidents.beginLaunch(defaults: defaults), .shell)
+        MacIncidents.launchStage(.server, defaults: defaults)
+        XCTAssertEqual(MacIncidents.beginLaunch(defaults: defaults), .server)
+        MacIncidents.launchStage(.signIn, defaults: defaults)
+        XCTAssertEqual(MacIncidents.beginLaunch(defaults: defaults), .signIn)
+        MacIncidents.finishLaunch(defaults: defaults)
+        MacIncidents.launchStage(.signIn, defaults: defaults)
+        XCTAssertNil(MacIncidents.beginLaunch(defaults: defaults))
+    }
+
     func testOnlyThisAppsCrashHeaderCounts() {
         let data = Data("{\"bundleID\":\"tiny\",\"bug_type\":\"309\"}\nnot JSON".utf8)
         XCTAssertTrue(MacIncidents.isCrash(data, bundle: "tiny"))

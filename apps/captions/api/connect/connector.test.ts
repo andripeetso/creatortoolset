@@ -27,7 +27,7 @@ const { connectState, saveConnectState } = await import("./state");
 const linked = connectState()!;
 
 // The broker's answer to the tunnel ask (POST /v1/computers/<id>/tunnel); the asks it got are kept.
-let brokerReply = () => Response.json({ unchanged: true });
+let brokerReply: () => Response | Promise<Response> = () => Response.json({ unchanged: true });
 const asks: { url: string; body: { payload: string } }[] = [];
 vi.stubGlobal("fetch", async (input: string | URL, init?: RequestInit) => {
   asks.push({ url: String(input), body: JSON.parse(String(init?.body ?? "{}")) });
@@ -105,6 +105,22 @@ describe("the tunnel process", () => {
     brokerReply = () => Response.json({ unchanged: true });
   });
 
+  it("recovers a lost reply promptly and leaves a running tunnel alone on redelivery", async () => {
+    const before = asks.length;
+    brokerReply = () => {
+      brokerReply = () => Response.json({ tunnel_token: "recovered-token" });
+      throw new TypeError("connection closed");
+    };
+    await renewNow();
+    await until(() => starts().at(-1)?.startsWith("recovered-token ") ?? false);
+    expect(asks.length).toBe(before + 2);
+    expect(asks.at(-1)?.body.payload).not.toBe(asks.at(-2)?.body.payload);
+    const pid = connectorStatus().pid;
+    await renewNow();
+    expect(connectorStatus().pid).toBe(pid);
+    brokerReply = () => Response.json({ unchanged: true });
+  });
+
   it("stops cloudflared when the server itself is told to stop (SIGTERM), then lets the signal end the server", async () => {
     const pid = connectorStatus().pid!;
     // the listener the connector added (the last one), called as the signal would; its re-raise is not carried out here
@@ -129,6 +145,22 @@ describe("the tunnel process", () => {
     await sleep(1_500);
     expect(starts().length).toBe(count);
     expect(connectorStatus()).toMatchObject({ running: false, pid: null });
+  });
+
+  it("ignores a late token or unlink response after the link changes", async () => {
+    const previous = connectState()!;
+    for (const reply of [Response.json({ tunnel_token: "late" }), Response.json({ error: "unknown_computer" }, { status: 404 })]) {
+      let finish!: (response: Response) => void;
+      brokerReply = () => new Promise<Response>((resolve) => { finish = resolve; });
+      const pending = renewNow();
+      const next = { ...previous, owner: "other", tunnelToken: "other-token" };
+      saveConnectState(next);
+      finish(reply);
+      await pending;
+      expect(connectState()).toEqual(next);
+      saveConnectState(previous);
+    }
+    brokerReply = () => Response.json({ unchanged: true });
   });
 
   it("unlink stops the tunnel and removes the token from disk", async () => {

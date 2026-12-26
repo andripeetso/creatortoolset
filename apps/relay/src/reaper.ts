@@ -20,6 +20,7 @@ interface ComputerReapRow {
   idle_since: number | null;
   released_at: number | null;
   recovers: number;
+  token_pending: number;
   created_at: number;
 }
 
@@ -37,10 +38,10 @@ export async function reap(
       ? Math.floor(opts.batchSize)
       : REAP_BATCH_SIZE;
   const firstPage = d.db.prepare(
-    'SELECT id, tunnel_id, dns_id, idle_since, released_at, recovers, created_at FROM computers ORDER BY id ASC LIMIT ?',
+    'SELECT id, tunnel_id, dns_id, idle_since, released_at, recovers, token_pending, created_at FROM computers ORDER BY id ASC LIMIT ?',
   );
   const nextPage = d.db.prepare(
-    'SELECT id, tunnel_id, dns_id, idle_since, released_at, recovers, created_at FROM computers WHERE id > ? ORDER BY id ASC LIMIT ?',
+    'SELECT id, tunnel_id, dns_id, idle_since, released_at, recovers, token_pending, created_at FROM computers WHERE id > ? ORDER BY id ASC LIMIT ?',
   );
   const out: { id: string; action: Action }[] = [];
   let lastId: string | null = null;
@@ -90,7 +91,9 @@ export async function reap(
     }
     // degraded still serves (a connection or two lost): only down, inactive or gone run the clock
     if (status === 'healthy' || status === 'degraded') {
-      if (row.idle_since !== null) d.db.prepare('UPDATE computers SET idle_since = NULL WHERE id = ?').run(row.id);
+      if (row.idle_since !== null || row.token_pending) {
+        d.db.prepare('UPDATE computers SET idle_since = NULL, token_pending = 0 WHERE id = ? AND tunnel_id = ?').run(row.id, row.tunnel_id);
+      }
       out.push({ id: row.id, action: 'kept' });
       continue;
     }

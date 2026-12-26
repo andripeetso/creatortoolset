@@ -79,6 +79,8 @@ enum ConnectionWords {
         switch tone(state) {
         case .connected: return nil
         case .connecting: return ("Connecting to \(label)…", "The \(thing) will load as soon as the computer is ready.")
+        case .reconnecting where state.lastFailure?.hop == .tunnel && state.lastFailure?.reason == .remoteUnavailable:
+            return ("Can’t reach \(label)", "Wake the computer and open Creator Toolset there to load your \(thing). Your phone will reconnect automatically.")
         case .reconnecting: return ("Reconnecting to \(label)…", "The app will keep retrying automatically." + (state.lastFailure.map { " \($0.detail)" } ?? ""))
         case .unsupported: return ("Client not supported", "Use compatible versions of the app and server to connect.")
         case .failed: return ("\(label) is unavailable", state.lastFailure?.detail ?? "Reconnect the computer to load the \(thing).")
@@ -146,6 +148,7 @@ struct ConnectionDiagnosis: Equatable {
         case "not_linked": return "\(host) is not linked to your account"
         case "relay_error": return "The connect service returned an error"
         case "tunnel_pending": return "\(host)'s tunnel is still being set up"
+        case "computer_unreachable": return "Can’t reach \(host)"
         case "released", "tunnel_down": return "\(host)'s tunnel is offline"
         case "origin_unreachable": return "Tunnel works, but Creator Toolset on \(host) did not answer"
         case "invalid_response": return "Creator Toolset on \(host) sent an unexpected answer"
@@ -175,7 +178,7 @@ struct ConnectionDiagnosis: Equatable {
         case "not_linked": return ["Check that this phone is signed in to the same account as \(host).", checkHost]
         case "tunnel_pending": return ["Wait a minute. Creator Toolset retries on its own.", checkHost]
         case "relay_error": return ["Wait a few minutes. Creator Toolset retries on its own.", "If it keeps failing, copy the details and report it."]
-        case "released", "tunnel_down":
+        case "released", "tunnel_down", "computer_unreachable":
             return ["Make sure \(host) is awake and Creator Toolset is running on it.", checkHost,
                     "A VPN exit node on \(host) can block the tunnel (port 7844). Turn it off or allow the tunnel."]
         case "origin_unreachable", "invalid_response": return ["Open or restart Creator Toolset on \(host).", checkHost]
