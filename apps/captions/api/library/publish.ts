@@ -118,8 +118,8 @@ export async function originalAvailable(key: string): Promise<boolean> {
   return !!at && !!(at.kind === "url" ? await blobs.stat(key).catch(() => null) : (await stat(at.path).catch(() => null))?.isFile());
 }
 
-export async function deliveryProblem(key: string, trial: boolean) {
-  if (!await originalAvailable(key)) return NOT_HERE;
+export async function deliveryProblem(key: string, trial: boolean, available = originalAvailable(key)) {
+  if (!await available) return NOT_HERE;
   if (trial && !publicOrigin()) {
     const location = await blobs.locate(key, 60).catch(() => null);
     if (location?.kind !== "url" || !location.url.startsWith("https://"))
@@ -130,7 +130,7 @@ export async function deliveryProblem(key: string, trial: boolean) {
 type Target = { title: string; label: string; retry?: string; user: string; libraryId: string; pieceId: string; itemId: string; versionId: string; key: string; type: string; caption: string; trial?: Trial };
 
 /** Recheck the exact file and connection after every wait that precedes a public post. */
-function current(o: Target, account: StoredAccount): boolean {
+export function currentPublication(o: Target, account: StoredAccount): boolean {
   if (!libraryRole(o.user, o.libraryId)) return false;
   const now = publishingAccounts(o.user).find((a) => a.key === account.key);
   if (!now || !publishable(now) || now.token !== account.token || now.instagramPublishing?.token !== account.instagramPublishing?.token ||
@@ -165,14 +165,14 @@ async function run(id: string, o: Target, account: StoredAccount): Promise<void>
   let at: Awaited<ReturnType<typeof addressOf>> | undefined;
   try {
     if (account.platform === "instagram") at = await addressOf(o.key, o.type);
-    if (!current(o, account)) throw new Error(CHANGED);
+    if (!currentPublication(o, account)) throw new Error(CHANGED);
     const { url, warning, mediaId } = await withPinnedCache(o.key, () =>
       publishReel({
         account: { ...account, token: account.instagramPublishing?.token ?? account.token },
         caption: o.caption, trial: o.trial, url: at?.url,
         file: () => blobs.localCopy(o.key),
         posting: () => {
-          const active = writeBatch(() => current(o, account) && db().prepare(
+          const active = writeBatch(() => currentPublication(o, account) && db().prepare(
             "UPDATE publications SET posting = 1 WHERE id = ? AND state = 'running' AND posting = 0",
           ).run(id).changes);
           if (!active) throw new Error(CHANGED);
@@ -277,11 +277,20 @@ export function retryProblem(version: string, account: string, retry?: string, p
   if (retry && (last?.id !== retry || last.state !== "unconfirmed")) return "The post status changed. Check the account again.";
 }
 
+/** Reserve inside writeBatch. The caller only starts the upload after the transaction commits. */
+export function reservePublication(id: string, target: Target, account: StoredAccount) {
+  db().prepare(`INSERT INTO publications (id, piece_item_id, account, platform, handle, trial, state, created_by, created_at, version_id, title, label, caption)
+    VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)`).run(id, target.itemId, account.key, account.platform, account.handle,
+    target.trial ?? null, target.user, Date.now(), target.versionId, target.title, target.label, target.caption);
+  return () => run(id, target, account);
+}
+
 // Check the whole batch before cancelling anything. A changed schedule invalidates a previous decision.
 export function startPosts(target: Target, jobs: PostJob[], claim?: () => boolean) {
   const accounts = jobs.map((j) => j.account);
+  const posts: Array<() => Promise<void>> = [];
   const conflict = writeBatch(() => {
-    if (!accounts.every((a) => current(target, a))) return CHANGED;
+    if (!accounts.every((a) => currentPublication(target, a))) return CHANGED;
     const cancel: string[] = [];
     for (const { account, options } of jobs) {
       if (db().prepare("SELECT 1 FROM publications WHERE (piece_item_id=? OR version_id=?) AND account=? AND state='running'").get(target.itemId, target.versionId, account.key))
@@ -300,12 +309,13 @@ export function startPosts(target: Target, jobs: PostJob[], claim?: () => boolea
     }
     for (const id of cancel) db().prepare("UPDATE social_schedule SET cancelled=? WHERE id=?").run(Date.now(), id);
     if (claim && !claim()) return "Schedule changed";
-    const add = db().prepare("INSERT INTO publications (id, piece_item_id, account, platform, handle, trial, state, created_by, created_at, version_id, title, label, caption) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)");
-    for (const { id, account, options } of jobs) add.run(id, target.itemId, account.key, account.platform, account.handle, options?.trial ?? target.trial ?? null, target.user, Date.now(), target.versionId, target.title, target.label, options?.caption ?? target.caption);
+    for (const { id, account, options } of jobs) {
+      posts.push(reservePublication(id, { ...target, trial: options?.trial ?? target.trial, caption: options?.caption ?? target.caption }, account));
+    }
   });
   if (!conflict) {
     libraryChanged(target.libraryId);
-    for (const { id, account, options } of jobs) void run(id, { ...target, ...options }, account);
+    for (const post of posts) void post();
   }
   return conflict;
 }

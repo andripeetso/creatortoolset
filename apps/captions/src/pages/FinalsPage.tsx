@@ -14,6 +14,7 @@ import { PointMenu } from "@/components/ui/point-menu";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { ClipShare } from "./library/ClipShare";
 import { PostHints, PostingForm } from "./FinalsPosts";
+import { ReviewLauncher } from "./finals/ReviewLauncher";
 import { FinalsUploadDialog } from "./FinalsUploadDialog";
 import { PLATFORMS } from "@contracts/connectors";
 import { canChange, useMe } from "@/lib/auth";
@@ -139,6 +140,7 @@ export function finalsTiles(pieces: Piece[], cards: AssetCard[], faceted: boolea
  */
 export function FinalsView({
   hasFinals,
+  reviewLibrary,
   pieces,
   cards,
   picked,
@@ -149,6 +151,7 @@ export function FinalsView({
   actions,
 }: {
   hasFinals: boolean;
+  reviewLibrary?: string;
   pieces: Piece[];
   /** Finals' folders (one level) */
   folders?: PieceFolder[];
@@ -218,7 +221,8 @@ export function FinalsView({
     [pieces, merge],
   );
 
-  if (!hasFinals) return <p className="py-16 text-center text-sm text-zinc-500">No pieces</p>;
+  const review = reviewLibrary && <ReviewLauncher library={reviewLibrary} shown={shown} cards={cards} />;
+  if (!hasFinals) return <>{review}<p className="py-16 text-center text-sm text-zinc-500">No pieces</p></>;
 
   const kinds: (FinalsKind | null)[] = [null, "reel", "carousel", "ad", "other"];
   const onMenu = actions ? openMenu : undefined;
@@ -274,7 +278,7 @@ export function FinalsView({
         <LibraryFacetBar facets={libraryFacets("finals")} value={picked} onChange={onFacets} />
       </div>
 
-      {all.length > 0 && (
+      {all.length > 0 ? (
         <BrowseBar
           search={{ value: find, onChange: setFind, placeholder: "Search Finals (⌘K)" }}
           view={{ value: view, onChange: setView }}
@@ -291,8 +295,10 @@ export function FinalsView({
               }}
             />
           }
-        />
-      )}
+        >
+          {review}
+        </BrowseBar>
+      ) : review}
 
       {shown.length === 0 && folderCards.length === 0 ? (
         <p className="py-16 text-center text-sm text-zinc-500">{faceted || kind || find.trim() ? "No matches" : "No pieces"}</p>
@@ -838,6 +844,7 @@ export default function FinalsPage() {
             ) : (
               <FinalsView
                 hasFinals={!!finals}
+                reviewLibrary={editable ? library.id : undefined}
                 pieces={lists?.pieces ?? []}
                 cards={lists?.cards ?? []}
                 picked={picked}

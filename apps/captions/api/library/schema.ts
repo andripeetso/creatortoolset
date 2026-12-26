@@ -1054,4 +1054,8 @@ export const MIGRATIONS: string[] = [
    CREATE INDEX publication_version ON publications(version_id,account,state);
    ALTER TABLE social_schedule ADD COLUMN late_minutes INTEGER;
    ALTER TABLE social_schedule ADD COLUMN retry TEXT;`,
+  // Private proposals for Finals review. Only a separate publishing action can enqueue a post.
+  `CREATE TABLE finals_reviews (
+     id TEXT PRIMARY KEY, owner TEXT NOT NULL, workspace TEXT NOT NULL, videos TEXT NOT NULL
+   );`,
 ];

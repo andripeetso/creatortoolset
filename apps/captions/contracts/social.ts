@@ -25,6 +25,15 @@ export interface Plan {
   lateMinutes?: number;
   retry?: string;
 }
+/** An accepted cut and destination. A zero time publishes now, all other times are Unix milliseconds. */
+export interface BatchPlan extends Plan {
+  pieceId: string;
+  handle: string;
+}
+/** Results correspond to submitted plans in order. IDs appear only after the whole batch was accepted. */
+export interface BatchResult {
+  results: Array<{ error?: string; id?: string }>;
+}
 export interface CalendarPost extends Omit<Publication, "state"> {
   state: Publication["state"] | "scheduled" | "cancelled";
   title: string;

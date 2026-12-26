@@ -94,6 +94,14 @@ Four groups on Home: Plan, Make, Distribute and Extras. The tools share one libr
 Finals holds the finished videos you will post, each one a reel, carousel or other piece with one winning version
 ([help](https://creatortoolset.com/docs/finals)).
 
+In the desktop app, filter Finals or open a folder and choose **Review videos**. Use ↑ and ↓ to move between videos,
+← and → to compare cuts, Space to play or pause, H to replay the first three seconds and C to leave a timed note.
+Press R for Ready, F to flag a change, L for Later or Z to undo. **Resume review** restores your place and notes on this computer.
+
+Choose Instagram or Facebook, set the audience and time, then apply those settings to other unchecked videos.
+**Check plan** shows the ready cuts and checks each destination. Confirm there to publish or schedule.
+You can also ask an assistant to prepare a batch with `finals_prepare_review`. Its link opens a draft for you to check.
+
 ### Extras
 
 <table>

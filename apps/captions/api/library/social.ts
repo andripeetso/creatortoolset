@@ -1,19 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
-import type { CalendarPost, Plan, ReplyRule, RuleInput, SocialHome, SocialVideo } from "../../contracts/social";
+import type { BatchPlan, BatchResult, CalendarPost, Plan, ReplyRule, RuleInput, SocialHome, SocialVideo } from "../../contracts/social";
 import { matchesComment } from "../../contracts/social";
 import { postCaption, POST_LIMIT, TRIALS } from "../../contracts/publish";
 import { sessionOf, type AuthVars } from "../auth";
 import { adReport, audience, comments, problem, recent, replySender, trialStats } from "../lib/connectors/social";
-import { publishingPermission, readConnectors } from "../lib/connectors/store";
+import { publishingPermission, readConnectors, type StoredAccount } from "../lib/connectors/store";
 import { readyToPublish } from "../lib/connectors/linked-page";
 import { env } from "../lib/env";
+import { announce } from "../lib/sync";
 import { currentWorkspaceId, explicitWorkspaceId, workspaceScope } from "../lib/workspace-scope";
 import { workspacePermissionsOf } from "../lib/workspaces";
 import { findUser, LOCAL_USER, mayChange, type SessionUser } from "../users";
 import { librariesHere, libraryChanged, libraryRole, mayWrite } from "./access";
 import { libraryDb as db } from "./db";
-import { deliveryProblem, destinations, publishable, retryProblem, startPosts, writeBatch } from "./publish";
+import { reviewRoutes } from "./finals-review";
+import { currentPublication, deliveryProblem, destinations, originalAvailable, publishable, reservePublication, retryProblem, startPosts, writeBatch } from "./publish";
 import { mayServe } from "./upload-gate";
 
 interface Scope {
@@ -48,9 +50,11 @@ async function permitted(s: Scope) {
 }
 
 // Fetch all siblings together. A hidden slide makes its entire piece unavailable for posting.
-async function videos(s: Scope, item?: string, captions = false) {
+async function videos(s: Scope, item?: string | string[], captions = false) {
   const result: SocialVideo[] = [];
   const linked = new Set<string>();
+  const selected = item === undefined ? null : new Set(typeof item === "string" ? [item] : item);
+  const ids = selected && JSON.stringify([...selected]);
   for (const lib of await librariesHere(s.owner)) {
     if (!libraryRole(s.owner, lib.id)) continue;
     const rows = db()
@@ -61,16 +65,17 @@ async function videos(s: Scope, item?: string, captions = false) {
       FROM pieces p JOIN piece_items i ON i.piece_id=p.id
       LEFT JOIN delivery_versions v ON v.id=i.version_id
       LEFT JOIN delivery_items a ON a.id=v.asset_id AND a.library_id=p.library_id AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL
-      WHERE p.library_id=? AND p.trashed_at IS NULL AND (? IS NULL OR p.id=(SELECT piece_id FROM piece_items WHERE id=?))
+      WHERE p.library_id=? AND p.trashed_at IS NULL AND (? IS NULL OR p.id IN
+        (SELECT piece_id FROM piece_items WHERE id IN (SELECT value FROM json_each(?))))
       ORDER BY p.created_at DESC,i.position`,
       )
-      .all(lib.id, item ?? null, item ?? null) as unknown as (SocialVideo & { asset: string | null; kind: string | null; linked: string | null })[];
+      .all(lib.id, ids, ids) as unknown as (SocialVideo & { asset: string | null; kind: string | null; linked: string | null })[];
     const hidden = new Set<string>();
     for (const row of rows) {
       if (!row.asset || !row.versionId || !(await mayWrite(s.owner, lib.id, row.asset, row.versionId))) hidden.add(row.pieceId);
     }
-    for (const { asset: _asset, kind, linked: session, ...video } of rows) {
-      if (kind !== "video" || hidden.has(video.pieceId) || (item && video.itemId !== item)) continue;
+    for (const { asset, kind, linked: session, ...video } of rows) {
+      if (!asset || kind !== "video" || hidden.has(video.pieceId) || (selected && !selected.has(video.itemId))) continue;
       if (session && !video.caption.trim()) linked.add(video.pieceId);
       result.push(video);
     }
@@ -139,12 +144,14 @@ async function home(s: Scope, tab?: string, from?: number, until?: number): Prom
   };
 }
 
-async function target(s: Scope, plan: Plan) {
+type BatchChecks = { videos: Map<string, SocialVideo>; accounts: StoredAccount[]; files: Map<string, Promise<boolean>> };
+
+async function target(s: Scope, plan: Plan, checks?: BatchChecks) {
   if (typeof plan?.itemId !== "string" || !plan.itemId || typeof plan.caption !== "string" || plan.caption.length > POST_LIMIT)
     throw new Invalid("Choose a Finals video and a caption of up to " + POST_LIMIT + " characters.");
-  const video = (await videos(s, plan.itemId))[0];
+  const video = checks ? checks.videos.get(plan.itemId) : (await videos(s, plan.itemId))[0];
   if (!video || video.versionId !== plan.versionId) throw new Invalid("The video changed or is no longer available. Check it in Finals.");
-  const account = accountFor(s, plan.account, await readyToPublish(s.owner, [plan.account]));
+  const account = accountFor(s, plan.account, checks?.accounts ?? await readyToPublish(s.owner, [plan.account]));
   if (["missing", "expired"].includes(publishingPermission(account) ?? "")) throw new Invalid("Allow publishing in Settings → Social accounts.");
   if (plan.trial !== undefined && (!TRIALS.includes(plan.trial) || account.platform !== "instagram"))
     throw new Invalid("Choose an Instagram account to publish a trial reel.");
@@ -152,9 +159,28 @@ async function target(s: Scope, plan: Plan) {
   if (!gate.ok) throw new Invalid(gate.body.error);
   const file = db().prepare("SELECT source_key, mime FROM delivery_versions WHERE id=?").get(plan.versionId);
   if (!file?.source_key) throw new Invalid("The original video is unavailable.");
-  const problem = await deliveryProblem(String(file.source_key), !!plan.trial);
+  const key = String(file.source_key);
+  const available = checks?.files.get(key) ?? originalAvailable(key);
+  checks?.files.set(key, available);
+  const problem = await deliveryProblem(key, !!plan.trial, available);
   if (problem) throw new Invalid(problem);
   return { video, account, file };
+}
+
+function timeProblem(p: Plan) {
+  if (!Number.isSafeInteger(p.at) || p.at <= Date.now() || !Number.isFinite(new Date(p.at).getTime())) return "Choose a future time.";
+  if (p.lateMinutes != null && (!Number.isSafeInteger(p.lateMinutes) || p.lateMinutes <= 0))
+    return "Choose how long to allow late posting.";
+}
+
+function insertSchedule(key: string, s: Scope, p: Plan, video: SocialVideo, account: StoredAccount) {
+  db().prepare(
+    `INSERT INTO social_schedule(id,owner,workspace,account,handle,platform,item,version,caption,trial,title,label,at,late_minutes,retry,revision)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  ).run(
+    key, s.owner, s.workspace, account.key, account.handle, account.platform, video.itemId, video.versionId, p.caption.trim(), p.trial ?? null,
+    video.title, video.label, p.at, p.lateMinutes ?? null, p.retry ?? null, randomUUID(),
+  );
 }
 
 async function schedule(s: Scope, plans: Plan[], id?: string, revision?: string) {
@@ -162,10 +188,7 @@ async function schedule(s: Scope, plans: Plan[], id?: string, revision?: string)
   const jobs = await together(plans, async (p) => ({ p, ...(await target(s, p)) }));
   const ids = writeBatch(() =>
     jobs.map(({ p, video, account }) => {
-      if (!Number.isSafeInteger(p.at) || p.at <= Date.now() || !Number.isFinite(new Date(p.at).getTime())) throw new Invalid("Choose a future time.");
-      if (p.lateMinutes != null && (!Number.isSafeInteger(p.lateMinutes) || p.lateMinutes <= 0))
-        throw new Invalid("Choose how long to allow late posting.");
-      const problem = retryProblem(video.versionId, account.key, p.retry);
+      const problem = timeProblem(p) ?? retryProblem(video.versionId, account.key, p.retry);
       if (problem) throw new Invalid(problem);
       const key = id || randomUUID();
       if (
@@ -197,29 +220,7 @@ async function schedule(s: Scope, plans: Plan[], id?: string, revision?: string)
           );
         if (!result.changes) throw new Invalid("This schedule changed. Refresh the calendar.");
       } else {
-        db()
-          .prepare(
-            `INSERT INTO social_schedule(id,owner,workspace,account,handle,platform,item,version,caption,trial,title,label,at,late_minutes,retry,revision)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-          )
-          .run(
-            key,
-            s.owner,
-            s.workspace,
-            account.key,
-            account.handle,
-            account.platform,
-            video.itemId,
-            video.versionId,
-            p.caption.trim(),
-            p.trial ?? null,
-            video.title,
-            video.label,
-            p.at,
-            p.lateMinutes ?? null,
-            p.retry ?? null,
-            randomUUID(),
-          );
+        insertSchedule(key, s, p, video, account);
       }
       return key;
     }),
@@ -228,15 +229,106 @@ async function schedule(s: Scope, plans: Plan[], id?: string, revision?: string)
   return ids;
 }
 
+/** Repeats require a decision about a particular prior post in the individual composer. */
+function batchConflict(p: BatchPlan) {
+  if (p.at !== 0) {
+    const problem = timeProblem(p);
+    if (problem) return problem;
+  }
+  const posted = db().prepare(
+    `SELECT state FROM publications WHERE account=? AND state IN ('running','unconfirmed','done')
+      AND (version_id=? OR (piece_item_id=? AND (version_id IS NULL OR state='running'))) LIMIT 1`,
+  ).get(p.account, p.versionId, p.itemId);
+  if (posted?.state === "done") return "This video was already published on this account.";
+  if (posted?.state === "running") return "This video is already being published on this account.";
+  if (posted) return "A post may already be live. Check this account before trying again.";
+
+  const pending = db().prepare(
+    `SELECT version FROM social_schedule WHERE account=? AND started IS NULL AND cancelled IS NULL AND (version=? OR at=?) LIMIT 1`,
+  ).get(p.account, p.versionId, p.at);
+  if (pending?.version === p.versionId) return "This video is already scheduled on this account.";
+  if (pending) return "Another post is scheduled on this account at this time.";
+}
+
+/** Check every destination for one review. A confirmation repeats the checks with fresh data, then reserves
+ * immediate and future posts in one transaction. No uploads or schedule changes before all rows pass. */
+async function batch(s: Scope, plans: BatchPlan[], confirm: boolean): Promise<BatchResult> {
+  if (!Array.isArray(plans) || !plans.length) throw new Invalid("Choose at least one post.");
+  const asked = workspaceScope.getStore()?.id;
+  if (asked && asked !== s.workspace) throw new Invalid("Check the workspace before posting.");
+  const ids = plans.flatMap((p) => typeof p?.itemId === "string" ? [p.itemId] : []);
+  const [items, connected] = await Promise.all([
+    videos(s, ids),
+    readyToPublish(s.owner, [...new Set(plans.map((p) => p?.account))]),
+  ]);
+  const checks: BatchChecks = { videos: new Map(items.map((v) => [v.itemId, v])), accounts: connected, files: new Map() };
+  const results: BatchResult["results"] = plans.map(() => ({}));
+  const jobs = await together(plans, async (p, index) => {
+    const result = results[index]!;
+    try {
+      const { video, account, file } = await target(s, p, checks);
+      if (p.pieceId !== video.pieceId) throw new Invalid("This cut moved. Check the video in Finals.");
+      if (p.handle !== account.handle) throw new Invalid("The account changed. Check the handle before posting.");
+      if (p.retry !== undefined) throw new Invalid("Check the previous post in Finals before trying again.");
+      const post = {
+        ...video, user: s.owner, key: String(file.source_key), type: String(file.mime ?? "video/mp4"),
+        caption: p.caption.trim(), trial: p.trial,
+      };
+      return { p, result, post, account };
+    } catch (e) {
+      result.error = e instanceof Invalid ? e.message : "Could not check this post. Try again.";
+    }
+  });
+  const ready = jobs.filter((j) => j !== undefined);
+  const uploads: Array<() => Promise<void>> = [];
+  if (!(await permitted(s))) throw new Invalid("Access to this workspace changed.");
+  // A drive or remote storage check can take time. Recheck workspace membership and sibling visibility before committing.
+  const active = confirm && new Set((await videos(s, ids)).map((v) => v.itemId));
+  const finish = () => {
+    const seen = new Map<string, BatchResult["results"][number]>();
+    for (const { p, post, account, result } of ready) {
+      if ((active && !active.has(post.itemId)) || !currentPublication(post, account)) {
+        result.error = "The video or account changed. Check this post again.";
+        continue;
+      }
+      const problem = batchConflict(p);
+      if (problem) {
+        result.error = problem;
+        continue;
+      }
+      const repeat = (key: string, error: string) => {
+        const first = seen.get(key);
+        if (first) first.error = result.error = error;
+        else seen.set(key, result);
+      };
+      repeat(JSON.stringify([p.account, p.versionId]), "This video appears twice for the same account.");
+      if (p.at) repeat(JSON.stringify([p.account, p.at]), "Two posts use the same time on this account.");
+    }
+    if (!confirm || results.some((r) => r.error)) return false;
+    for (const { p, post, account, result } of ready) {
+      result.id = randomUUID();
+      if (p.at) insertSchedule(result.id, s, p, post, account);
+      else uploads.push(reservePublication(result.id, post, account));
+    }
+    return true;
+  };
+  const accepted = confirm ? writeBatch(finish) : finish();
+  if (accepted) {
+    announce(s.owner, "library", null, undefined, s.workspace);
+    void together(uploads, (send) => send());
+  }
+  return { results };
+}
+
 // Bound independent lookups without making every post wait for the slowest file.
-async function together<T, R>(items: T[], work: (item: T) => Promise<R>) {
+async function together<T, R>(items: T[], work: (item: T, index: number) => Promise<R>) {
   let next = 0;
   const result: R[] = [];
   await Promise.all(
     Array.from({ length: Math.min(4, items.length) }, async () => {
       while (next < items.length) {
         const index = next++;
-        result[index] = await work(items[index]!);
+        result[index] = await work(items[index]!, index);
       }
     }),
   );
@@ -417,9 +509,15 @@ socialApp.onError((e, c) =>
     ? c.json({ error: e.message, code: "invalid" }, 400)
     : c.json({ error: "Could not load the social calendar.", code: "internal" }, 500),
 );
+socialApp.route("/review", reviewRoutes(scope, videos));
 socialApp.get("/", async (c) =>
   c.json(await home(await scope(c.get("user")), c.req.query("tab"), Number(c.req.query("from")), Number(c.req.query("until")))),
 );
+socialApp.post("/batch", async (c) => {
+  const b = await c.req.json<{ plans: BatchPlan[]; confirm?: boolean }>().catch(() => null);
+  if (!b || (b.confirm !== undefined && typeof b.confirm !== "boolean")) throw new Invalid("Check the plan and confirm it before posting.");
+  return c.json(await batch(await scope(c.get("user")), b.plans, b.confirm === true));
+});
 socialApp.post("/schedule", async (c) => {
   const b = await c.req.json<{ plans: Plan[]; id?: string; revision?: string }>();
   return c.json({ ids: await schedule(await scope(c.get("user")), b.plans, b.id, b.revision) });

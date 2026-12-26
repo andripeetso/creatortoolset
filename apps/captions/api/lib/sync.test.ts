@@ -72,11 +72,13 @@ describe("sync", () => {
     app.post("/api/review/1", (c) => c.json({ ok: true }));
     app.post("/api/editor/worker/claim", (c) => c.body(null, 204));
     app.post("/api/workshop/sessions/1/seen", (c) => c.json({ ok: true }));
+    app.post("/api/library/social/batch", (c) => c.json({ results: [{}] }));
     app.post("/api/clips/1", (c) => c.json({ error: "no" }, 400));
     const events = await listen("writer", 2, async () => {
       await app.request("/api/review");
       await app.request("/api/editor/worker/claim", { method: "POST" });
       await app.request("/api/workshop/sessions/1/seen", { method: "POST" });
+      await app.request("/api/library/social/batch", { method: "POST" });
       await app.request("/api/clips/1", { method: "POST" });
       await app.request("/api/review/1", { method: "POST", headers: { "X-CT-Client": "tab-2" } });
     });

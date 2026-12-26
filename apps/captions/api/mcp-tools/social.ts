@@ -1,6 +1,6 @@
 import { POST_LIMIT, TRIALS } from "../../contracts/publish";
 import { destinationName, type Plan, type RuleInput, type SocialHome } from "../../contracts/social";
-import { ToolError, type ToolModule } from "./types";
+import { ToolError, type Args, type ToolModule } from "./types";
 
 const path = "/api/library/social";
 const str = { type: "string" };
@@ -15,10 +15,18 @@ const plan = {
     caption: str,
     lateMinutes: { type: "integer", minimum: 1, description: "Skip if later than this many minutes. Omit to allow late delivery." },
     retry: { ...str, description: "Unconfirmed attempt ID after checking the account." },
-    trial: { type: "string", enum: ["manual", "auto"] },
+    trial: { type: "string", enum: [...TRIALS] },
   },
   required: ["itemId", "versionId", "account", "at", "caption"],
 };
+
+function futureTime(value: unknown) {
+  if (typeof value === "string" && /T.+(?:Z|[+-]\d\d:\d\d)$/i.test(value)) {
+    const at = Date.parse(value);
+    if (at > Date.now()) return at;
+  }
+  throw new ToolError("Give a future date and time with a time zone offset.");
+}
 
 export const socialTools: ToolModule = {
   defs: [
@@ -33,6 +41,44 @@ export const socialTools: ToolModule = {
           offset: { type: "integer", minimum: 0 },
           limit: { type: "integer", minimum: 1, description: "Page through video choices. Posts and rules are returned independently." },
         },
+      },
+    },
+    {
+      name: "finals_prepare_review",
+      description:
+        "Prepare a private batch to review in Finals and return its link. Use one cut per piece in review order and exact IDs and account keys from finals_calendar. No posts are approved, published or scheduled.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          videos: {
+            type: "array",
+            minItems: 1,
+            items: {
+              type: "object",
+              properties: {
+                pieceId: str,
+                itemId: str,
+                versionId: str,
+                note: str,
+                destinations: {
+                  type: "array",
+                  items: {
+                    type: "object",
+                    properties: {
+                      account: str,
+                      caption: str,
+                      trial: { ...plan.properties.trial, description: "Instagram only. Omit for a regular Reel." },
+                      at: { ...plan.properties.at, description: "Future ISO 8601 time with UTC offset. Omit to suggest posting on confirmation." },
+                    },
+                    required: ["account"],
+                  },
+                },
+              },
+              required: ["pieceId", "itemId", "versionId"],
+            },
+          },
+        },
+        required: ["videos"],
       },
     },
     {
@@ -80,6 +126,21 @@ export const socialTools: ToolModule = {
         link: ctx.origin + "/finals/social/calendar",
       };
     },
+    finals_prepare_review: async (a, ctx) => {
+      if (!Array.isArray(a.videos) || !a.videos.length) throw new ToolError("Choose videos from finals_calendar.");
+      const videos = a.videos.map((v: Args) => ({
+        ...v,
+        destinations: Array.isArray(v?.destinations)
+          ? v.destinations.map((d: Args) => ({ ...d, at: d?.at === undefined ? undefined : futureTime(d.at) }))
+          : v?.destinations,
+      }));
+      const { id, workspace, count } = await ctx.json<{ id: string; workspace: string; count: number }>(path + "/review", "POST", { videos });
+      const query = new URLSearchParams({ review: id });
+      if (workspace) query.set("ws", workspace);
+      const href = "/finals?" + query;
+      const link = ctx.origin + href;
+      return { count, href, link, appLink: "creatortoolset://open?link=" + encodeURIComponent(link) };
+    },
     finals_schedule: async (a, ctx) => {
       const { id, revision } = a;
       if ((id || revision || a.cancel) && (!id || !revision)) throw new ToolError("Use the schedule id and revision from finals_calendar.");
@@ -88,8 +149,7 @@ export const socialTools: ToolModule = {
       const home = await ctx.json<SocialHome>(path);
       const lines: string[] = [];
       const plans = a.plans.map((p: Omit<Plan, "at"> & { at: string }) => {
-        const at = Date.parse(p.at);
-        if (!/T.+(?:Z|[+-]\d\d:\d\d)$/i.test(p.at) || !(at > Date.now())) throw new ToolError("Give a future date and time with a time zone offset.");
+        const at = futureTime(p.at);
         const account = home.accounts.find((x) => x.key === p.account);
         const video = home.videos.find((x) => x.itemId === p.itemId && x.versionId === p.versionId);
         if (!account || !video) throw new ToolError("Check the version and account in finals_calendar.");
@@ -147,8 +207,23 @@ export const socialTools: ToolModule = {
       return ctx.json(path + "/" + a.report + "?account=" + encodeURIComponent(String(a.account)));
     },
   },
+  work: (name, _a, result) => {
+    if (name !== "finals_prepare_review" || typeof result.href !== "string") return null;
+    const count = Number(result.count);
+    return {
+      card: {
+        id: "finals-review:" + result.href,
+        kind: "link",
+        title: "Review in Finals",
+        href: result.href,
+        status: "done",
+        detail: count === 1 ? "1 video to check" : count + " videos to check",
+      },
+    };
+  },
   steps: {
     finals_calendar: "Reading your social calendar",
+    finals_prepare_review: "Preparing a batch to review",
     finals_schedule: "Updating your social calendar",
     finals_reply_rule: "Setting up comment replies",
     finals_social_report: "Reading social results",

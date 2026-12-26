@@ -222,6 +222,7 @@ export const TOOL_DOMAIN_MAP: Readonly<Record<string, ToolDomain>> = {
   finals_piece_trash: "finals",
   finals_publish: "finals",
   finals_calendar: "finals",
+  finals_prepare_review: "finals",
   finals_schedule: "finals",
   finals_reply_rule: "finals",
   finals_social_report: "finals",
