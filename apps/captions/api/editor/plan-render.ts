@@ -10,6 +10,7 @@ import { hasActiveMusicBed, hasIntentionalVoiceAttenuation, masterAudioChain, me
 import { frameDuration } from "./fcpxml";
 import { fitted } from "./framing";
 import { cdlFilter, type Cdl } from "./grade";
+import { cachedSegment, trimSegments } from "./segcache";
 import { LETTERBOX, sourceSpan, speedAt } from "./plan";
 import {
   alphaDecoderArgs,
@@ -24,6 +25,8 @@ import {
   shotFilter,
   toSdr,
   type RenderItem,
+  type PreviewWindow,
+  toolVersion,
 } from "./preview";
 
 /**
@@ -390,12 +393,12 @@ export async function renderChunkedSfxMix(
  * (from input `first` on) and a filter that lays each over `[0:v]` in ascending track order (higher track on top) for exactly
  * its own frames, into `[v]`. Ungraded, as a draft's cutaways are (preview.ts). Null when overlays draw nothing.
  */
-export function v2OverlayFilter(tl: Timeline, files: Record<string, string>, first: number): { inputs: string[]; filter: string } | null {
+export function v2OverlayFilter(tl: Timeline, files: Record<string, string>, first: number, from = 0, until = Infinity): { inputs: string[]; filter: string } | null {
   const overlayTracks = trackIdsOf(tl.tracks, "V", true);
   const items = overlayTracks.flatMap((t) => {
     const tr = tl.tracks[t];
     if (!tr || tr.hidden) return [];
-    return tr.items.filter((it) => it.enabled !== false && !!files[it.src] && !!tl.sources[it.src]?.w).sort((a, b) => a.rec - b.rec);
+    return tr.items.filter((it) => it.enabled !== false && it.rec < until && it.rec + it.len > from && !!files[it.src] && !!tl.sources[it.src]?.w).sort((a, b) => a.rec - b.rec);
   });
   if (!items.length) return null;
   const [num, den] = frameDuration(tl.fps);
@@ -405,6 +408,10 @@ export function v2OverlayFilter(tl: Timeline, files: Record<string, string>, fir
   const chains = [`[0:v]fps=${den}/${num}[v2b]`];
   items.forEach((rawIt, k) => {
     const it = rawIt as RenderItem;
+    // Keep keyframes, fades and holds on the original clip clock. Trim after drawing it.
+    const skip = Math.max(0, from - it.rec);
+    const rec = Math.max(0, it.rec - from);
+    const clip = skip ? `trim=start_frame=${skip}:end_frame=${it.len},setpts=PTS-STARTPTS` : `trim=end_frame=${it.len}`;
     const src = tl.sources[it.src]!;
     const still = isStillSource(src);
     const spd = typeof it.speed === "number" ? safeStretchSpeed(it.speed) : 1;
@@ -429,25 +436,25 @@ export function v2OverlayFilter(tl: Timeline, files: Record<string, string>, fir
           prefix: `p2_${k}`,
           fadeArgs: fades,
         }),
-        `[v2k_${k}]trim=end_frame=${it.len},${tailOf(clear ? "yuva420p" : "yuv420p")}${blendMode ? "" : `,setpts=PTS-STARTPTS+round(${secs(it.rec)}/TB)`}[v2_${k}]`,
+        `[v2k_${k}]${clip},${tailOf(clear ? "yuva420p" : "yuv420p")}${blendMode ? "" : `,setpts=PTS-STARTPTS+round(${secs(rec)}/TB)`}[v2_${k}]`,
       );
     } else {
       const head = hold ? `${hold},` : "";
       const fadeStr = fades.length ? `,${fades.join(",")}` : "";
-      const ptsShift = blendMode ? ",setpts=PTS-STARTPTS" : `,setpts=PTS-STARTPTS+round(${secs(it.rec)}/TB)`;
+      const ptsShift = blendMode ? ",setpts=PTS-STARTPTS" : `,setpts=PTS-STARTPTS+round(${secs(rec)}/TB)`;
       chains.push(
-        `[${first + k}:v]${head}${shotFilter(tl, it, undefined, undefined, 0, clear, spd, `v2_${k}_`)}${fadeStr},trim=end_frame=${it.len},${tailOf(clear ? "yuva420p" : "yuv420p")}${ptsShift}[v2_${k}]`,
+        `[${first + k}:v]${head}${shotFilter(tl, it, undefined, undefined, 0, clear, spd, `v2_${k}_`)}${fadeStr},${clip},${tailOf(clear ? "yuva420p" : "yuv420p")}${ptsShift}[v2_${k}]`,
       );
     }
 
     if (blendMode) {
       chains.push(
         `[${baseLabel}]split[v2s1_${k}][v2s2_${k}]`,
-        `[v2s1_${k}]trim=start_frame=${it.rec}:end_frame=${it.rec + it.len},setpts=PTS-STARTPTS,format=rgba[v2bg_${k}]`,
+        `[v2s1_${k}]trim=start_frame=${rec}:end_frame=${rec + it.len - skip},setpts=PTS-STARTPTS,format=rgba[v2bg_${k}]`,
         `[v2_${k}]format=rgba,split[v2o1_${k}][v2o2_${k}]`,
         `[v2bg_${k}][v2o1_${k}]blend=all_mode=${blendMode}:shortest=1[v2bl_${k}]`,
         `[v2o2_${k}]alphaextract[v2oa_${k}]`,
-        `[v2bl_${k}][v2oa_${k}]alphamerge,setpts=PTS-STARTPTS+round(${secs(it.rec)}/TB)[v2ba_${k}]`,
+        `[v2bl_${k}][v2oa_${k}]alphamerge,setpts=PTS-STARTPTS+round(${secs(rec)}/TB)[v2ba_${k}]`,
         `[v2s2_${k}][v2ba_${k}]overlay=eof_action=pass${outSuffix}`,
       );
     } else {
@@ -504,12 +511,42 @@ export async function audioAvailability(tl: Timeline, files: Record<string, stri
   return { silent, hasAudioAt, looseVoices };
 }
 
+/** Keep the full renderer's stretch boundaries and clocks. A dissolve uses the previous rendered tail,
+ * and a dissolving ramp is composited after joining all its stretches. */
+export function planShots(tl: Timeline, window?: Pick<PreviewWindow, "start" | "end">) {
+  const shots = [...tl.tracks.V1.items].sort((a, b) => a.rec - b.rec);
+  const [num, den] = frameDuration(tl.fps);
+  let frame = 0;
+  const indexed = shots.map((item, i) => {
+    const start = frame;
+    let source = 0;
+    const stretches = stretchesOf(item, tl.fps).map(s => {
+      const at = frame, srcOff = source;
+      source += ((s.frames * num) / den) * safeStretchSpeed(s.speed);
+      frame += s.frames;
+      return { ...s, at, srcOff };
+    });
+    return { item, prev: shots[i - 1], start, end: frame, stretches };
+  });
+  if (!window) return indexed;
+  let first = indexed.findIndex(x => x.end > window.start);
+  if (first < 0) return [];
+  while (first > 0 && indexed[first]!.item.enter === "dissolve") --first;
+  return indexed.slice(first).filter(x => x.start < window.end).map(x => {
+    if (x.item.enter === "dissolve") return x;
+    // A predecessor may only be needed to supply a final frame.
+    const stretches = x.end <= window.start ? x.stretches.slice(-1)
+      : x.stretches.filter(s => s.at < window.end && s.at + s.frames > window.start);
+    return { ...x, stretches };
+  });
+}
+
 /**
  * Renders a planned timeline into `out` (.mp4): V1's shots with their effects, the B-roll on V2 over them (the picture
  * is encoded again only then), the linked A1 sound where a shot plays its own, the song on A2 at its level under all of
  * it, and the sound effects on A3, brought to -14 LUFS as every preview is.
  */
-export async function renderPlanPreview(tl: Timeline, files: Record<string, string>, out: string, signal?: AbortSignal, grade?: Cdl): Promise<void> {
+export async function renderPlanPreview(tl: Timeline, files: Record<string, string>, out: string, signal?: AbortSignal, grade?: Cdl, window?: PreviewWindow): Promise<void> {
   const [num, den] = frameDuration(tl.fps);
   const secs = (frames: number) => (frames * num) / den;
   const gop = Math.max(12, Math.round((tl.fps || 30) / 2));
@@ -528,28 +565,33 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
     const segs: { file: string; frames: number }[] = [];
     let segSeq = 0;
     let total = 0;
-    const shots = [...tl.tracks.V1.items].sort((a, b) => a.rec - b.rec);
+    const shots = planShots(tl, window);
+    const cache = window?.cache;
+    const seen = new Map<string, string>();
+    const version = cache ? await toolVersion() : "";
+    const fromFrame = window?.start ?? 0;
+    const totalFrames = tl.tracks.V1.items.reduce((n, item) => n + item.len, 0);
+    const until = window?.end ?? totalFrames;
+    const overlaps = (it: Item) => it.len > 0 && it.rec < until && it.rec + it.len > fromFrame;
     const { silent, hasAudioAt, looseVoices } = await audioAvailability(tl, files, signal);
     const voices = tl.tracks.A1.mute ? [] : tl.tracks.A1.items.filter((x) => x.enabled !== false && !silent.has(x.src));
-    const usedVoices = new Set<Item>();
+    const usedVoices = new Set(tl.tracks.V1.items.map(v => voices.find(x => v.link && x.link === v.link)));
     let heard = false;
-    for (const [j, v] of shots.entries()) {
+    for (const { item: v, prev: preceding, stretches } of shots) {
       const linked = voices.find((x) => v.link && x.link === v.link);
-      if (linked) usedVoices.add(linked);
       const src = tl.sources[v.src]!;
       // an inset plays over the shot before it, from where that shot ends (pulled back when its source ends sooner)
-      const prev = v.frame === "inset" ? shots[j - 1] : undefined;
+      const prev = v.frame === "inset" ? preceding : undefined;
       const under = prev && tl.sources[prev.src]!.w ? tl.sources[prev.src]! : undefined;
       const underFrom = prev && under ? Math.max(0, Math.min(prev.in / under.fps + sourceSpan(prev.len / tl.fps, prev.speed, prev.ramp), under.dur / under.fps - (v.len / tl.fps) * 4)) : 0;
-      const stretches = stretchesOf(v, tl.fps);
       const multiDissolve = v.enter === "dissolve" && stretches.length > 1;
       const shotSegs: Array<{ file: string; frames: number }> = [];
-      let srcOff = 0;
       for (const s of stretches) {
+        const { srcOff } = s;
         if (signal?.aborted) throw new Error("Stopped");
         const safeSpeed = safeStretchSpeed(s.speed);
         const safeStretch: Stretch = safeSpeed === s.speed ? s : { ...s, speed: safeSpeed };
-        const seg = path.join(parts, `${String(segSeq++).padStart(4, "0")}.mov`);
+        let seg = path.join(parts, `${String(segSeq++).padStart(4, "0")}.mov`);
         const at = secs(v.rec) + s.off;
         const from = v.in / src.fps + srcOff;
         const vStill = isStillSource(src);
@@ -560,7 +602,9 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
         const picture = src.w ? picIn(src, files[v.src]!, from, vStill) : ["-f", "lavfi", "-i", `color=c=black:s=${PW}x${PH}:r=${den}/${num}`];
         const audioStart = linked ? linked.in / tl.sources[linked.src]!.fps + srcOff : 0;
         const a = linked && await hasAudioAt(linked.src, audioStart) ? linked : undefined;
-        heard ||= !!a;
+        if (a && !heard && s.at + s.frames > fromFrame && s.at < until) {
+          heard = s.at >= fromFrame || await hasAudioAt(a.src, audioStart + secs(fromFrame - s.at) * safeSpeed);
+        }
         const sound = a ? ["-ss", audioStart.toFixed(6), "-i", files[a.src]!] : ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"];
         const more = src.w
           ? [
@@ -593,7 +637,7 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
               dissolveFrames: Math.max(1, Math.min(Math.round(0.3 * tl.fps), Math.floor(v.len / 2))),
             })
           : null;
-        await ffmpeg([
+        const args = [
           ...picture,
           ...sound,
           ...more,
@@ -608,8 +652,20 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
           "-keyint_min", String(gop),
           "-sc_threshold", "0",
           "-c:a", "pcm_s16le",
-          seg,
-        ]);
+        ];
+        let reused = !!cache;
+        if (cache) {
+          const inputs = args.filter((_, k) => args[k - 1] === "-i" && args[k - 2] !== "lavfi");
+          // Temporary text paths vary on every invocation. Hash the words and the font instead.
+          const key = texts.length ? [...args.map(arg => arg.replaceAll(filterEscape(parts), "{parts}")),
+            JSON.stringify(texts.map(x => x.text)), font!] : args;
+          if (font) inputs.push(font);
+          seg = await cachedSegment(cache, key, inputs, seen, async file => {
+            reused = false;
+            await ffmpeg([...args, "-f", "mov", file]);
+          }, version);
+        } else await ffmpeg([...args, seg]);
+        window?.segments.push({ start: s.at, end: s.at + s.frames, reused });
         if (multiDissolve) {
           shotSegs.push({ file: seg, frames: s.frames });
         } else if (dissolveIn && prevSeg) {
@@ -634,7 +690,6 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
         } else {
           segs.push({ file: seg, frames: s.frames });
         }
-        srcOff += secs(s.frames) * safeSpeed;
         total += secs(s.frames);
       }
       if (multiDissolve && shotSegs.length) {
@@ -692,7 +747,20 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
     if (!segs.length) throw new Error("The plan has no shots");
     const listFile = path.join(parts, "list.txt");
     await writeFile(listFile, segs.map((x) => `file '${x.file.replace(/'/g, "'\\''")}'`).join("\n"));
-    const totalFrames = Math.round(total * tl.fps);
+    if (window) {
+      const skip = window.start - shots[0]!.stretches[0]!.at;
+      const count = window.end - window.start;
+      if (skip || count !== Math.round(total * den / num)) {
+        const slice = path.join(parts, "slice.mov");
+        await ffmpeg(["-f", "concat", "-safe", "0", "-i", listFile,
+          "-vf", `trim=start_frame=${skip}:end_frame=${skip + count},setpts=PTS-STARTPTS`,
+          "-af", `atrim=start=${secs(skip)}:end=${secs(skip + count)},asetpts=PTS-STARTPTS`,
+          "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-bf", "0", "-video_track_timescale", "90000",
+          "-c:a", "pcm_s16le", slice]);
+        await writeFile(listFile, "file 'slice.mov'\n");
+      }
+      total = secs(count);
+    }
     const a2Tl: Timeline = {
       ...tl,
       tracks: {
@@ -710,7 +778,7 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
       },
     };
     // Calibrate the full A1 voice bus (both linked A1 in listFile and any unlinked A1 clips) to -16 LUFS BEFORE mixing A2..A9.
-    const looseA1 = await looseVoices(voices.filter((x) => !usedVoices.has(x) && x.len > 0 && x.rec < totalFrames && !!tl.sources[x.src] && !!files[x.src]));
+    const looseA1 = await looseVoices(voices.filter((x) => !usedVoices.has(x) && overlaps(x) && !!tl.sources[x.src] && !!files[x.src]), fromFrame);
     const hasVoice = heard || looseA1.size > 0;
     let voiceBusWav: string | null = null;
     if (looseA1.size > 0) {
@@ -721,7 +789,7 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
         "[0:a]",
         ["A1"],
         (it) => looseA1.has(it),
-        { tempDir: parts, durationS: total, signal },
+        { tempDir: parts, durationS: total, signal, fromFrame },
       );
       if (a1Mix) {
         voiceBusWav = await renderVoiceBusWav(listFile, a1Mix, path.join(parts, "voice-bus.wav"), signal);
@@ -742,14 +810,14 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
       voiceBusWav ? 2 : 1,
       bed,
       audioOverlays,
-      (it) => it.len > 0 && it.rec < totalFrames && !!tl.sources[it.src] && !!files[it.src] && !silent.has(it.src),
-      { tempDir: parts, durationS: total, signal },
+      (it) => overlaps(it) && !!tl.sources[it.src] && !!files[it.src] && !silent.has(it.src),
+      { tempDir: parts, durationS: total, signal, fromFrame },
     );
     const postMixGainDb = !hasVoice && sfx && hasActiveMusicBed(a2Tl) ? voiceBusGainDb(await measureMixedLufs(listFile, sfx, signal)) : 0;
     const mix = `${masterAudioChain({ heard: hasVoice, voicePre, sfxFilter: sfx?.filter ?? null, postMixGainDb, voiceInput }).filter};[a]asetpts=PTS-STARTPTS,apad=whole_dur=${total.toFixed(6)},atrim=0:${total.toFixed(6)},asetpts=PTS-STARTPTS[a_out]`;
     // the B-roll's inputs come after the joined shots (0), optional voiceBusWav, and the mixed sound (A2 + A3)
     const v2First = (voiceBusWav ? 2 : 1) + (sfx ? sfx.inputs.filter((x) => x === "-i").length : 0);
-    const v2 = v2OverlayFilter(tl, files, v2First);
+    const v2 = v2OverlayFilter(tl, files, v2First, fromFrame, until);
     await ffmpegTo(out, [
       "-f", "concat", "-safe", "0", "-i", listFile,
       ...(voiceBusWav ? ["-i", voiceBusWav] : []),
@@ -768,6 +836,7 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
       "-ar", "48000", "-c:a", "aac", "-b:a", "192k",
       "-movflags", "+faststart",
     ]);
+    if (cache) await trimSegments(cache).catch(e => console.warn(`[editor] segment cache: ${e}`));
   } finally {
     await rm(parts, { recursive: true, force: true });
   }

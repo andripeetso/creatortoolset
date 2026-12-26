@@ -18,8 +18,8 @@ const dir = mkdtempSync(path.join(scratch, "editor-plan-render-"));
 process.env.DATA_DIR = dir;
 
 const { ffmpeg: ffmpegSpy } = await import("../library/media/run");
-const { atempo, dissolveInFilter, renderPlanPreview, safeStretchSpeed, sfxMix, stretchesOf, stretchFilter, TAIL, v2OverlayFilter } = await import("./plan-render");
-const { renderPreview, rendersOf } = await import("./preview");
+const { planShots, atempo, dissolveInFilter, renderPlanPreview, safeStretchSpeed, sfxMix, stretchesOf, stretchFilter, TAIL, v2OverlayFilter } = await import("./plan-render");
+const { timelineSignature, renderPreview, rendersOf, writePreviewWindow } = await import("./preview");
 const { emptyTracks } = await import("./timeline");
 const { handCheck, NOT_RENDERED } = await import("../../src/lib/nle/check");
 const { toNle } = await import("../../src/lib/nle/draft");
@@ -150,6 +150,63 @@ describe("a planned edit drawn", () => {
     ff("-f", "lavfi", "-i", "sine=f=880:d=10", song);
   }, 60_000);
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("keeps original stretch offsets and invalidates a full preview after unlinking its sound", () => {
+    const t = tl([shot([], { len: 60, ramp: [{ t: 0, speed: 0.5 }, { t: 1.03, speed: 2.25 }, { t: 2, speed: 1 }] })]);
+    t.tracks.A1.items = [shot([], { len: 60 })];
+    const linked = timelineSignature(t);
+    delete t.tracks.A1.items[0]!.link;
+    expect(timelineSignature(t)).not.toBe(linked);
+    expect(planShots(t, { start: 31, end: 32 })[0]?.stretches[0]?.srcOff).toBeCloseTo(1.423759, 5);
+  });
+
+  it.each([23.976, 25, 29.97, 30])("renders a planned range with its preceding dissolve, original effect and overlay clocks at %s fps", async fps => {
+    const t = tl([
+      shot([], { len: 15, in: 10 }),
+      shot([{ type: "reverse" }, { type: "freeze", at: 0.2, dur: 0.1 }], { rec: 15, len: 30, in: 60, enter: "dissolve" }),
+      shot([], { rec: 45, len: 15, src: "unused" }),
+    ]);
+    t.fps = fps;
+    t.sources.unused = { ...t.sources.game!, versionId: "unused" };
+    t.tracks.V2.items = [{ src: "game", in: 90, rec: 19, len: 21, zoom: 0.45, fade_in: 5 }];
+    t.tracks.A2.items = [{ src: "song", in: 0, rec: 0, len: 60 }];
+    const full = path.join(dir, "full.mp4"), excerpt = path.join(dir, "excerpt.mp4");
+    await renderPreview(t, { game, unused: game, song }, full);
+    const range = { start: 17, end: 32, segments: [], cache: path.join(dir, "segments") };
+    const result = await writePreviewWindow(excerpt, t, range, { game, song }, {});
+    expect(result).toMatchObject({ actualFrames: 15, hasAudio: true, mix: "range_loudness" });
+    for (const n of [0, 5, 14]) {
+      const expected = frame(full, range.start + n);
+      const actual = frame(excerpt, n);
+      expect(actual.length).toBe(expected.length);
+      const error = actual.reduce((sum, v, k) => sum + Math.abs(v - expected[k]!), 0) / actual.length;
+      expect(error).toBeLessThan(5);
+    }
+    const again: import("./preview").PreviewWindow = { ...range, segments: [] };
+    t.tracks.A2.items[0]!.gainDb = -12;
+    await writePreviewWindow(excerpt, t, again, { game, song }, {});
+    expect(again.segments.map(s => s.reused)).toEqual([true, true]);
+  }, 90_000);
+
+  it("preserves exact frame identifiers across a range within a speed ramp", async () => {
+    const chart = path.join(dir, "numbered.mp4");
+    // Each vertical stripe encodes one bit of the source frame index.
+    ff("-f", "lavfi", "-i", "nullsrc=s=320x180:r=30:d=5,geq=lum='16+219*mod(floor(N/pow(2,floor(X/40))),2)':cb=128:cr=128", "-c:v", "libx264", chart);
+    const t = tl([shot([], { len: 60, ramp: [{ t: 0, speed: 0.5 }, { t: 1.03, speed: 2.25 }, { t: 2, speed: 1 }] })]);
+    const full = path.join(dir, "ramp.mp4"), excerpt = path.join(dir, "ramp-range.mp4");
+    await renderPreview(t, { game: chart }, full);
+    const range = { start: 32, end: 44, segments: [] };
+    await writePreviewWindow(excerpt, t, range, { game: chart }, {});
+    const numbers = (file: string) => {
+      const raw = ff("-i", file, "-vf", "scale=8:1:flags=area", "-pix_fmt", "gray", "-f", "rawvideo", "-");
+      return Array.from({ length: raw.length / 8 }, (_, n) =>
+        raw.subarray(n * 8, n * 8 + 8).reduce((v, y, k) => v + (y > 128 ? 2 ** k : 0), 0));
+    };
+    const ids = numbers(excerpt);
+    expect(new Set(ids).size).toBeGreaterThan(5);
+    expect(ids).toEqual(numbers(full).slice(range.start, range.end));
+    expect(range.segments.length).toBeLessThan(stretchesOf(t.tracks.V1.items[0]!, 30).length);
+  }, 90_000);
 
   it("renders every effect and a ramp to the frame, with the song under it, through the preview's own entry", async () => {
     const items: Item[] = [

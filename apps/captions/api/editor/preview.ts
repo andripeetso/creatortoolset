@@ -33,7 +33,7 @@ import { sayFor } from "./progress";
 import { followPicked, HELD_NOTE } from "./subject";
 import { hasActiveMusicBed, hasIntentionalVoiceAttenuation, masterAudioChain, measureAudioFileLufs, measureConcatVoiceLufs, measureMixedLufs, renderVoiceBusWav, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
 import { analyzeAudioQc } from "./audio-qc";
-import { atempo, audioAvailability, renderChunkedSfxMix, renderPlanPreview } from "./plan-render";
+import { atempo, audioAvailability, planShots, renderChunkedSfxMix, renderPlanPreview } from "./plan-render";
 import { cachedSegment, segDir, trimSegments } from "./segcache";
 import { AI_NOTE, type DraftFile, editDir, type EditMeta, gradeOf, markDraft, ownerOf, plainWhy, POST_UNFINISHED, postFiles, postUnfinished, readDraft, readEdit, readFiled, readStep, saveDraft, saveFiled, saveStep } from "./store";
 import { nextPass, PASS_WORD } from "./passes";
@@ -1000,6 +1000,7 @@ function transSplit(tr: EdjTrans): { pre: number; post: number } {
 }
 
 export type PreviewWindow = {
+  cache?: string | null;
   start: number;
   end: number;
   segments: { start: number; end: number; reused: boolean }[];
@@ -1007,7 +1008,7 @@ export type PreviewWindow = {
 
 let tool: Promise<string> | null = null;
 /** The encoder's version line: a cached segment another build made is not reused (segcache.ts). */
-const toolVersion = () => (tool ??= promisify(execFile)(ffmpegCommand(), ["-version"]).then((r) => r.stdout.split("\n", 1)[0] ?? "", () => ""));
+export const toolVersion = () => (tool ??= promisify(execFile)(ffmpegCommand(), ["-version"]).then((r) => r.stdout.split("\n", 1)[0] ?? "", () => ""));
 
 /**
  * Renders the speaker track V1 with its voice from A1, and overlays (V2..V9) laid over it, into `out` (.mp4),
@@ -1025,11 +1026,11 @@ export async function renderPreview(
 ): Promise<void> {
   const window = opts?.window;
   const writeSig = !window && opts?.writeSig !== false;
-  if (window && tl.plan) throw new Error("Use the matching full preview for a planned edit.");
+  if (window && window.cache === undefined) window.cache = segDir();
   tl = await withHdr(tl, files);
   // a planned edit's shots have speeds, effects and texts, and a song under them (plan-render.ts)
   if (tl.plan) {
-    await renderPlanPreview(tl, files, out, signal, grade);
+    await renderPlanPreview(tl, files, out, signal, grade, window);
     await keepUpright(out);
     if (writeSig) await writeSigAtomic(sigPathFor(out), timelineSignature(tl, { grade: grade ?? null }));
     return;
@@ -1040,7 +1041,7 @@ export async function renderPreview(
   await rm(parts, { recursive: true, force: true });
   await mkdir(parts, { recursive: true });
   // on the person's Mac a chunk that did not change comes from the segment cache (segcache.ts)
-  const cache = segDir();
+  const cache = window ? window.cache : segDir();
   const seen = new Map<string, string>();
   const version = cache ? await toolVersion() : "";
   try {
@@ -1831,9 +1832,9 @@ export function previewSeconds(tl: Timeline): number {
 }
 
 /** Resolve only footage needed for this interval, including connected transition groups. */
-function rangeSources(tl: Timeline, start: number, end: number) {
+export function rangeSources(tl: Timeline, start: number, end: number) {
   const shots = tl.tracks.V1.items.filter(i => i.enabled !== false).sort((a, b) => a.rec - b.rec) as RenderItem[];
-  for (let i = 0; i < shots.length; ++i) {
+  for (let i = 0; !tl.plan && i < shots.length; ++i) {
     const first = shots[i]!;
     let last = first;
     while (shots[i + 1]?.trans && shots[i + 1]!.rec === last.rec + last.len) last = shots[++i]!;
@@ -1843,15 +1844,24 @@ function rangeSources(tl: Timeline, start: number, end: number) {
     }
   }
   const ids = new Set(Object.entries(tl.tracks).flatMap(([id, track]) =>
-    (id.startsWith("A") ? track.mute : id !== "V1" && track.hidden) ? [] :
+    (id.startsWith("A") ? track.mute : id === "V1" ? !!tl.plan : track.hidden) ? [] :
       track.items.filter(i => i.enabled !== false && i.rec < end && i.rec + i.len > start).map(i => i.src)));
+  if (tl.plan) for (const { item, prev } of planShots(tl, { start, end })) {
+    ids.add(item.src);
+    for (const cell of item.split ?? []) ids.add(cell.src);
+    if (item.frame === "inset" && prev) ids.add(prev.src);
+    const voice = item.link && !tl.tracks.A1.mute && tl.tracks.A1.items.find(x => x.enabled !== false && x.link === item.link);
+    if (voice) ids.add(voice.src);
+  }
   return Object.fromEntries(Object.entries(tl.sources).filter(([id]) => ids.has(id)));
 }
 
-/** Local preview only. A fresh full render already includes the final voice mix and any plan effects. */
+/** Portable renderer. An edit and its database need only exist on the coordinating server. */
 export async function writePreviewWindow(
-  tmp: string, edit: EditMeta, variant: string, tl: Timeline, current: string | null, window: PreviewWindow, signal?: AbortSignal,
+  tmp: string, tl: Timeline, window: PreviewWindow, files: Record<string, string>,
+  options: { current?: string; grade?: Cdl; savedMix?: string; signal?: AbortSignal },
 ) {
+  const { current, grade, savedMix, signal } = options;
   const { start, end } = window;
   const [num, den] = frameDuration(tl.fps);
   const in_s = start * num / den;
@@ -1862,26 +1872,23 @@ export async function writePreviewWindow(
       "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
       "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", tmp]);
   } else {
-    if (tl.plan) throw new Error("Planned shots need a matching full preview first. Render the version before selecting a range.");
-    const sources = rangeSources(tl, start, end);
-    const files = await localFiles({ ...tl, sources }, edit.id, true);
-    const post = postFiles(edit.id, variant);
-    for (const id of Object.keys(sources)) if (post[id]) files[id] = post[id];
-    const grade = await gradeOf(ownerOf(edit), edit.bundle);
     await renderPreview(tl, files, tmp, signal, grade, { window });
-    const stems = await stemsFor(edit, variant, tl);
-    if (stems && stems.set.voice !== "off") {
-      await ffmpegTo(tmp, ["-i", tmp, "-ss", in_s.toFixed(9), "-i", path.join(stems.dir, "mix.m4a"),
+    if (savedMix) {
+      await ffmpegTo(tmp, ["-i", tmp, "-ss", in_s.toFixed(9), "-i", savedMix,
         "-t", (out_s - in_s).toFixed(9), "-map", "0:v", "-map", "1:a", "-c:v", "copy",
         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]);
       mix = "saved_mix";
     }
   }
-  const { streams } = await ffprobe(tmp, ["-show_entries", "stream=codec_type,nb_frames"]);
-  const actualFrames = Number(streams?.find(s => s.codec_type === "video")?.nb_frames);
-  const hasAudio = !!streams?.some(s => s.codec_type === "audio");
+  const { streams } = await ffprobe(tmp, ["-show_entries", "stream=codec_type,nb_frames,start_time,duration"]);
+  const video = streams?.find(s => s.codec_type === "video");
+  const audio = streams?.find(s => s.codec_type === "audio");
+  const actualFrames = Number(video?.nb_frames);
+  const hasAudio = !!audio;
   if (actualFrames !== end - start) throw new Error(`Expected ${end - start} frames, got ${actualFrames}.`);
-  return { actualFrames, hasAudio, mix };
+  const first_s = Number(video?.start_time ?? 0);
+  return { actualFrames, hasAudio, mix, first_s, last_s: first_s + (actualFrames - 1) * num / den,
+    audio_start_s: audio && Number(audio.start_time ?? 0), audio_duration_s: audio && Number(audio.duration) };
 }
 
 /** The rendered preview's sound replaced by the voice's mix (the picture copied as it is). */

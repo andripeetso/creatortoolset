@@ -27,6 +27,18 @@ const inspect = (args: Args, ctx = {}) => sceneInspectTools.handlers.scene_inspe
 }>;
 
 describe("scene_inspect", () => {
+  it("compares an excerpt by artifact, retaining both clocks without running a full check", async () => {
+    const data = (await frame(0)).toString("base64");
+    const json = vi.fn().mockResolvedValue({
+      coverage: { in_s: 8, out_s: 9 }, timeline_offset_s: 8,
+      frames: [0, 1 / 3, 2 / 3].map(requestedS => ({ requestedS, timeS: Number(requestedS.toFixed(3)), data })),
+    });
+    const result = await inspect({ ranges: [{ ...cut, artifact: "range" }], samples: 3 }, { json });
+    expect(json).toHaveBeenCalledWith("/api/editor/render-check", "POST", expect.objectContaining({ artifact: "range", framesOnly: true }));
+    expect(result.ranges[0].complete).toBe(true);
+    expect(result.ranges[0].frames[1]).toMatchObject({ seek_s: 0.333, timeline_s: 8 + 1 / 3 });
+  });
+
   it("registers motion and holds and compares matching positions across two different clocks", async () => {
     const a = await frame(0), b = await frame(4);
     const api = vi.fn().mockResolvedValueOnce(new Response(new Uint8Array(a)))

@@ -12,7 +12,7 @@ const index = { type: "integer", minimum: 0 };
 const regionKeys = ["x", "y", "width", "height"];
 type Region = { x: number; y: number; width: number; height: number };
 const full = { x: 0, y: 0, width: 1, height: 1 };
-type Source = { version_id: string } | { review: string; n: number } | { edit: string; version: string };
+type Source = { version_id: string } | { review: string; n: number } | { edit: string; version: string; artifact?: string };
 type Range = { source: Source; start_s: number; end_s: number; region: Region };
 type Frame = { jpeg: string; at: number; label?: string };
 type Page = { frames: (Frame | null)[]; info: Args; sheets?: string[] };
@@ -32,11 +32,13 @@ function parseRange(raw: unknown): Range {
       region.x < 0 || region.y < 0 || region.width <= 0 || region.height <= 0 ||
       region.x + region.width > 1 || region.y + region.height > 1)
     throw new ToolError("Use a positive region inside the picture in 0–1 coordinates.");
+  if (a.artifact !== undefined && (!id(a.artifact) || !id(edit) || !id(version)))
+    throw new ToolError("Give edit, version and artifact.");
   let source: Source;
   if (id(version_id) && review === undefined && edit === undefined) source = { version_id };
   else if (id(review) && version_id === undefined && edit === undefined && typeof n === "number" && Number.isSafeInteger(n) && n > 0)
     source = { review, n };
-  else if (id(edit) && id(version) && review === undefined && version_id === undefined) source = { edit, version };
+  else if (id(edit) && id(version) && review === undefined && version_id === undefined) source = { edit, version, ...(id(a.artifact) && { artifact: a.artifact }) };
   else throw new ToolError("Choose one source per range: version_id, review id with n, or edit with version.");
   return { source, start_s, end_s, region };
 }
@@ -79,6 +81,18 @@ async function readFrames(ctx: ToolContext, source: Source, times: number[], unt
       ...(frames.includes(null) ? { note: "Some times are past the end or still being prepared. Retry pending frames." } : {}) } };
   }
 
+  if (source.artifact) {
+    const report = await ctx.json<{ timeline_offset_s?: number; coverage?: { out_s: number; in_s: number };
+      state?: string; error?: string; frames?: { timeS: number; requestedS: number; data: string }[] }>("/api/editor/render-check", "POST",
+      { ...source, timestamps: times, frameWidth: 640, framesOnly: true });
+    const frames = times.map(t => {
+      if (!report.coverage || t >= report.coverage.out_s - report.coverage.in_s) return null;
+      const image = report.frames?.find(f => f.requestedS === t);
+      return image ? { at: image.timeS, jpeg: image.data } : null;
+    });
+    return { frames, info: { timeline_offset_s: report.timeline_offset_s, state: report.state, note: report.error ??
+      (report.state ? "Repeat this request when the computer finishes preparing the frames." : undefined) } };
+  }
   const q = new URLSearchParams({ rendered: "1", frameWidth: "640", times: times.join(",") });
   const look = await ctx.json<LookResult>(`/api/editor/${source.edit}/drafts/${source.version}/look?${q}`);
   const info = { picture: look.source, note: look.note, notes: look.notes, tiles: look.tiles };
@@ -150,6 +164,7 @@ async function inspect(range: Range, ctx: ToolContext, samples: number, offset: 
     const frame = page.frames[i];
     const x = (i % cols) * width, y = Math.floor(i / cols) * (height + 24);
     const row: Args = { sample: offset + i, requested_s: t };
+    if (typeof page.info.timeline_offset_s === "number") row.timeline_s = t + page.info.timeline_offset_s;
     frames.push(row);
     if (!frame) {
       grids.push(null);
@@ -188,9 +203,9 @@ export const sceneInspectTools: ToolModule = {
       type: "object",
       properties: {
         ranges: { type: "array", minItems: 1, maxItems: 2, items: {
-          type: "object", description: "Give version_id, review (asset id) with n, or edit with version. End is exclusive.",
+          type: "object", description: "Give version_id, review (asset id) with n, or edit with version and optional artifact for an excerpt. Times are file-relative. End is exclusive.",
           properties: {
-            version_id: str, review: str, n: { type: "integer", minimum: 1 }, edit: str, version: str,
+            version_id: str, review: str, n: { type: "integer", minimum: 1 }, edit: str, version: str, artifact: str,
             start_s: number, end_s: number,
             region: { type: "object", description: "Normalized top-left corner and size in 0–1.", required: regionKeys,
               properties: Object.fromEntries(regionKeys.map(key => [key, { ...number, maximum: 1 }])) },

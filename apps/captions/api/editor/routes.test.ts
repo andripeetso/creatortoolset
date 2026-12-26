@@ -1594,26 +1594,102 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
     expect(readCards(id, "v1")?.done).toBe(false);
   });
 
-  it("keeps range previews local, authorized and separate from the render queue", async () => {
+  it("queues range previews for a computer, supports cancellation and keeps them separate from the render queue", async () => {
     const { id } = await json<{ id: string }>(create("maker", ["ver_a1"]));
     settle(id);
     await saveDraft(id, "v1", { timeline: sampleTl(120), notes: [] });
     const url = `/api/editor/${id}/drafts/v1/range-preview`;
     const range = { in_s: 0.25, out_s: 0.5 };
+    const { readServerWork, writeServerWork } = await import("../work/server-work");
+    const work = readServerWork();
     const previous = process.env.CT_SERVER;
     try {
       process.env.CT_SERVER = "server";
-      expect((await call("maker", "POST", url, range)).status).toBe(403);
+      writeServerWork({ on: false });
+      const queued = await json(call("maker", "POST", url, range));
+      expect(queued).toMatchObject({ state: "queued", filed: false });
+      const status = url + "/" + queued.artifact;
+      expect((await call("other", "GET", status)).status).toBe(404);
+      expect(await json(call("maker", "GET", status))).toMatchObject({ state: "queued" });
+      expect(await json(call("maker", "DELETE", status))).toMatchObject({ state: "cancelled" });
+      expect((await call("maker", "GET", status)).status).toBe(404);
       process.env.CT_SERVER = "mac";
       expect((await call("other", "POST", url, range)).status).toBe(404);
       expect((await call("maker", "POST", url, {})).status).toBe(400);
       expect(queuedKinds(id)).toEqual([]);
       expect(readDraft(id, "v1")?.due).toBeUndefined();
     } finally {
+      writeServerWork(work ?? { on: false });
       if (previous === undefined) delete process.env.CT_SERVER;
       else process.env.CT_SERVER = previous;
     }
   });
+
+  it("serves an authenticated planned range from server work and a computer without filing in Review", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { ffmpegCommand } = await import("../ffmpeg-runtime");
+    const { pairDevice } = await import("../lib/devices");
+    const { client } = await import("../work/computer");
+    const { readServerWork, writeServerWork } = await import("../work/server-work");
+    const { runTaskJob } = await import("../work/tasks");
+    const { WORK_V } = await import("../../contracts/work");
+    const { id } = await json<{ id: string }>(create("maker", ["ver_a1"]));
+    settle(id);
+    const t = sampleTl(30);
+    t.plan = { kind: "hard edit" };
+    t.width = 160; t.height = 90;
+    Object.assign(t.sources.ver_a1!, { file: "chart.mp4", w: 160, h: 90 });
+    execFileSync(ffmpegCommand(), ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=2",
+      "-f", "lavfi", "-i", "sine=f=440:d=2", "-c:v", "libx264", "-c:a", "aac", path.join(editDir(id), "chart.mp4")]);
+    await saveDraft(id, "v1", { timeline: t, notes: [] });
+    const rev = readDraft(id, "v1")!.rev;
+    const url = "/api/editor/" + id + "/drafts/v1/range-preview";
+    const work = readServerWork();
+    const previous = process.env.CT_SERVER;
+    try {
+      process.env.CT_SERVER = "server";
+      writeServerWork({ on: true });
+      const range = { in_s: 0.2, out_s: 0.8 };
+      const done = await json(call("maker", "POST", url, range));
+      expect(done).toMatchObject({ state: "ready", coverage: { frames: 18, has_audio: true }, filed: false });
+      expect(done.path).toBeUndefined();
+      expect((await call("other", "GET", done.playback)).status).toBe(404);
+      const byteRange = await app.request(done.playback, { headers: { cookie: cookies.maker!, range: "bytes=0-7" } });
+      expect(byteRange.status).toBe(206);
+      expect((await byteRange.arrayBuffer()).byteLength).toBe(8);
+      const report = await json(call("maker", "POST", "/api/editor/render-check", { edit: id, version: "v1", artifact: done.artifact, timestamps: [0.1] }));
+      expect(report).toMatchObject({ timeline_offset_s: 0.2, frames: [{ timeS: 0.1 }] });
+      expect(report.path).toBeUndefined();
+
+      writeServerWork({ on: false });
+      const pc = pairDevice("maker", "Preview computer");
+      const options = { server: "http://server.test", token: pc.token, beatMs: 100,
+        fetch: (u: string, i?: RequestInit) => Promise.resolve(app.request(u, i)) };
+      const c = client(options);
+      const queued = await json(call("maker", "POST", url, range));
+      expect(queued.state).toBe("queued");
+      const claim = async () => (await c.post<{ task: import("../../contracts/work").TaskPackage }>("work/claim",
+        { v: WORK_V, steps: [], tasks: ["edit-range"] })).task;
+      const job = await claim();
+      expect(job.task.kind).toBe("edit-range");
+      expect(await runTaskJob(job, c, options)).toBe("done");
+      const remote = await json(call("maker", "GET", url + "/" + queued.artifact));
+      expect(remote).toMatchObject({ state: "ready", coverage: done.coverage });
+      expect(remote.path).toBeUndefined();
+      expect(readDraft(id, "v1")!.rev).toBe(rev);
+      expect(queuedKinds(id)).toEqual([]);
+      expect(readStep(id, "review")).toBeNull();
+      const stale = await json(call("maker", "POST", url, range));
+      const staleJob = await claim();
+      await saveDraft(id, "v1", { timeline: t, notes: ["changed"] });
+      expect(await runTaskJob(staleJob, c, options)).not.toBe("done");
+      expect((await call("maker", "GET", url + "/" + stale.artifact + "/video")).status).toBe(404);
+    } finally {
+      writeServerWork(work ?? { on: false });
+      if (previous === undefined) delete process.env.CT_SERVER;
+      else process.env.CT_SERVER = previous;
+    }
+  }, 120_000);
 
   it("POST /render supports stage: true (due: 1) for round-1 self-fix staging while keeping manual renders non-blocking (REM-20)", async () => {
     const { id } = await json<{ id: string }>(create("maker", ["ver_a1"]));

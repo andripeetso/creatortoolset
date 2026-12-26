@@ -13,3 +13,4 @@ import "./tasks/loudness";
 import "./tasks/review";
 import "./tasks/documentary";
 import "./tasks/social-prints";
+import "./tasks/range-preview";

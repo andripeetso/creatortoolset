@@ -1870,21 +1870,38 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
   });
 });
 
-/** Local excerpt of the current cut. A separate endpoint keeps bad range requests out of the filing queue. */
+/** Excerpt of the current cut. A separate endpoint keeps bad range requests out of the filing queue. */
 editorApp.post("/:id/drafts/:name/range-preview", async (c) => {
   const r = await load(c, true);
   if (!r) return notFound(c);
-  if (serverKind() !== "mac") return c.json({ error: "Range previews run on This Mac.", code: "forbidden" }, 403);
   const name = c.req.param("name");
   const d = readDraft(r.e.id, name);
   if (!d) return notFound(c);
   if (isSymbolicUnmaterialized(d.symbolic)) return c.json({ error: "Materialize this cut into tracks first.", code: "SYMBOLIC_DRAFT" }, 409);
   try {
-    const { rangePreview } = await import("./range-preview");
-    return c.json(await rangePreview(r.e, name, d, await body(c), c.req.raw.signal));
+    const { requestRange } = await import("./range-preview");
+    const result = await requestRange(r.user, r.e, name, d, await body(c), c.req.raw.signal);
+    return c.json(result, result?.queued ? 202 : 200);
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : String(err), code: "invalid" }, 400);
   }
+});
+
+editorApp.on(["GET", "DELETE"], "/:id/drafts/:name/range-preview/:artifact", async c => {
+  const r = await load(c, true);
+  if (!r) return notFound(c);
+  const { rangeStatus } = await import("./range-preview");
+  const info = await rangeStatus(r.e.id, c.req.param("name"), c.req.param("artifact"), c.req.method === "DELETE");
+  return info ? c.json(info) : notFound(c);
+});
+
+editorApp.get("/:id/drafts/:name/range-preview/:artifact/video", async c => {
+  const r = await load(c, true);
+  if (!r) return notFound(c);
+  const { rangeStatus, rangeFile } = await import("./range-preview");
+  const info = await rangeStatus(r.e.id, c.req.param("name"), c.req.param("artifact"));
+  if (!info || !("coverage" in info)) return notFound(c);
+  return serveEditMedia(c, rangeFile(r.e.id, info.artifact), "video/mp4");
 });
 
 /** Renders a staged version (after `render: false` on /cut, /cards or /restore): queues `cards` if undrawn cards await drawing, else `post`. */
@@ -3379,6 +3396,8 @@ editorApp.post("/render-check", async (c) => {
     edit?: unknown;
     version?: unknown;
     expectAudio?: unknown;
+    artifact?: unknown;
+    framesOnly?: unknown;
     timestamps?: unknown;
     frameWidth?: unknown;
     expectedScript?: unknown;
@@ -3404,6 +3423,23 @@ editorApp.post("/render-check", async (c) => {
     const variant = reqVersion || newestDraft(e.id);
     const draft = variant ? readDraft(e.id, variant) : null;
     if (!variant || !draft) return c.json({ error: "Draft not found for this edit", code: "not_found" }, 404);
+    if (b?.artifact !== undefined) {
+      if (typeof b.artifact !== "string" || !mayChange(userObj, "editor", perms)) return notFound(c);
+      const { rangeStatus, checkRange } = await import("./range-preview");
+      const info = await rangeStatus(e.id, variant, b.artifact);
+      if (!info) return notFound(c);
+      if (!("coverage" in info)) return c.json({ ...info, checked: false });
+      const { in_s, out_s } = info.coverage;
+      const speech = !b.framesOnly && info.revision === (draft.rev ?? 0) ? timelineSpeechInfo(draft.timeline) : undefined;
+      const result = await checkRange(userObj.username, e, info, {
+        version: variant, expectAudio: typeof b.expectAudio === "boolean" ? b.expectAudio : undefined,
+        timestamps, frameWidth, blackMinS, freezeMinS, expectedScript,
+        actualWords: speech?.words.filter(w => w.at < out_s && w.end > in_s),
+        speechSpans: speech?.speechSpans.filter(([a, b]) => a < out_s && b > in_s)
+          .map(([a, b]) => [Math.max(0, a - in_s), Math.min(b, out_s) - in_s]),
+      }, b.framesOnly === true);
+      return c.json(result);
+    }
     const resolved = await currentPreview(e.id, variant, draft.timeline).catch(() => null);
     if (!resolved) {
       return c.json({ error: `No matching render for the current draft of ${variant}. Run editor_render first.`, code: "invalid" }, 400);
@@ -3460,10 +3496,14 @@ editorApp.get("/:id/baked/:variant/:file", async (c) => {
   } catch {
     return notFound(c);
   }
+  const type = file.endsWith(".webm") ? "video/webm" : file.endsWith(".wav") ? "audio/wav" : "video/mp4";
+  return serveEditMedia(c, absPath, type);
+});
+
+async function serveEditMedia(c: C, absPath: string, contentType: string) {
   const info = await stat(absPath).catch(() => null);
   if (!info?.isFile()) return notFound(c);
   const size = info.size;
-  const contentType = file.endsWith(".webm") ? "video/webm" : file.endsWith(".wav") ? "audio/wav" : "video/mp4";
   const baseHeaders: Record<string, string> = {
     "Content-Type": contentType,
     "Accept-Ranges": "bytes",
@@ -3507,7 +3547,7 @@ editorApp.get("/:id/baked/:variant/:file", async (c) => {
       "Content-Length": String(size),
     },
   });
-});
+}
 
 /**
  * A version's draft with its checks, run against the edit's other drafts as they are now; `view`, the draft as an editable

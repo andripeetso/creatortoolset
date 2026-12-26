@@ -790,13 +790,15 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_render",
       description:
-        "Render a version's staged changes and file it in Review. With range on This Mac, return a local preview MP4 and measured coverage without changing the edit or filing. Reuses matching previews or renders selected tracks. Planned edits need a matching full preview. The full render checks run independently of optional AI critique.",
+        "Render a version's staged changes and file it in Review. Use range for an independent excerpt of a planned or ordinary cut. Returns an artifact with playback and measured coverage or a queued task. Pass the artifact back for status, or to render_check or scene_inspect. No Review filing or draft changes. The full render checks run independently of optional AI critique.",
       inputSchema: {
         type: "object",
         properties: {
           edit,
           version,
           stage: stageArg,
+          artifact: { type: "string", description: "Read the status of this range artifact." },
+          cancel: { type: "boolean", description: "Cancel a pending range artifact." },
           range: {
             type: "object",
             description: "Timeline seconds. Add handles_s before and after for context. End exclusive, clamped to the cut. No stage or Review filing.",
@@ -1061,6 +1063,7 @@ export const editorAgentTools: ToolModule = {
       inputSchema: {
         type: "object",
         properties: {
+          artifact: { type: "string", description: "With edit and version, check a range preview in file-relative seconds. Repeat a queued request to get the report." },
           path: { type: "string", description: "Absolute local path to a rendered video file (This Mac only; use edit+version on team servers)." },
           edit: { type: "string", description: "Optional edit id (or /api/editor/<id>) to check a server-rendered draft preview on any server." },
           version: { type: "string", description: "Optional draft version name (e.g. v1) when edit is provided (defaults to newest draft)." },
@@ -1618,6 +1621,10 @@ export const editorAgentTools: ToolModule = {
       const e = await ctx.json<Edit>(path);
       const draft = a.version ? versionOf(a.version) : (e.drafts.at(-1) ?? "v1");
       if (!e.drafts.includes(draft)) throw new ToolError(`No version ${draft}: the edit's versions are ${e.drafts.join(", ") || "none yet"}.`);
+      if (a.artifact !== undefined || a.cancel) {
+        if (typeof a.artifact !== "string" || !/^[a-f0-9-]{36}$/.test(a.artifact)) throw new ToolError("Give the range preview artifact.");
+        return ctx.json<Args>(`${draftOf(path, draft)}/range-preview/${a.artifact}`, a.cancel ? "DELETE" : "GET");
+      }
       if (a.range !== undefined) {
         if (!a.range || typeof a.range !== "object" || Array.isArray(a.range)) throw new ToolError("Give range.in_s and range.out_s.");
         return ctx.json<Args>(`${draftOf(path, draft)}/range-preview`, "POST", a.range);
@@ -2072,6 +2079,7 @@ export const editorAgentTools: ToolModule = {
         "POST",
         {
           ...(p ? { path: p } : { edit: editArg }),
+          ...(a.artifact !== undefined ? { artifact: a.artifact } : {}),
           ...(typeof a.version === "string" && a.version.trim() ? { version: a.version.trim() } : {}),
           ...(typeof a.expect_audio === "boolean" ? { expectAudio: a.expect_audio } : {}),
           ...(Array.isArray(a.timestamps) ? { timestamps: a.timestamps } : {}),

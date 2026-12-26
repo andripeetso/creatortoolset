@@ -84,6 +84,8 @@ export interface TaskKind<I = unknown, R = unknown> {
   calls?: Record<string, (t: TaskRow & { input: I }, body: unknown) => Promise<unknown>>;
   /** which of the asker's computers may take it (default: any whose worker runs this kind) */
   can?(d: Device, t: TaskRow & { input: I }): boolean;
+  /** Resolve machine-specific paths only after choosing the computer. */
+  inputFor?(d: Device, t: TaskRow & { input: I }): I;
   /** server: whether the server itself may run this task (default: true; false routes to a computer or wait) */
   canRunOnServer?(t: TaskRow & { input: I }): boolean;
 }
@@ -344,7 +346,8 @@ export function claimTask(d: Device, now = Date.now()): TaskPackage | null {
     if (got) {
       const localRoots = actorStorageRoots(t.actor, { keepTilde: true });
       const localAllowed: Record<string, string> = {};
-      const paths = (t.input as { paths?: Record<string, unknown> } | null)?.paths;
+      const input = kinds.get(t.kind)!.inputFor?.(me, t) ?? t.input;
+      const paths = (input as { paths?: Record<string, unknown> } | null)?.paths;
       if (paths && typeof paths === "object") {
         for (const [name, rawPath] of Object.entries(paths)) {
           if (typeof rawPath !== "string" || !rawPath || rawPath.includes("\0") || !path.isAbsolute(rawPath)) continue;
@@ -362,7 +365,7 @@ export function claimTask(d: Device, now = Date.now()): TaskPackage | null {
       return {
         v: WORK_V,
         task: { id: t.id, kind: t.kind, claim, actor: t.actor },
-        input: t.input,
+        input,
         localRoots,
         ...(Object.keys(localAllowed).length ? { localAllowed } : {}),
       };

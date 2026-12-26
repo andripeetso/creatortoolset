@@ -574,7 +574,43 @@ export interface LocalRenderCheckResult {
   scriptCoverage?: ScriptCoverageReport;
   issues: string[];
   notes?: string[];
-  frames?: Array<{ label: string; timeS: number; mimeType: "image/jpeg"; data: string }>;
+  frames?: Array<{ label: string; timeS: number; requestedS?: number; mimeType: "image/jpeg"; data: string }>;
+}
+
+/** Independent frame extraction for a range comparison or a full technical report. */
+export async function renderFrames(filePath: string, timestamps: number[] | undefined, frameWidth: number | undefined, lastTime: number) {
+  let frames: LocalRenderCheckResult["frames"];
+  const maxWidth = Math.max(320, Math.min(1080, Math.round(frameWidth ?? 720)));
+  if (timestamps?.length) {
+    frames = [];
+    const stamps = timestamps.slice(0, 12);
+    for (let i = 0; i < stamps.length; i++) {
+      const t = Math.max(0, Math.min(lastTime, stamps[i]!));
+      const buf = await runMediaBuffer(
+        [
+          "-ss", t.toFixed(3),
+          "-i", filePath,
+          "-map", "0:v:0",
+          "-frames:v", "1",
+          "-vf", `scale='min(${maxWidth},iw)':-2`,
+          "-f", "image2",
+          "-vcodec", "mjpeg",
+          "-q:v", "3",
+          "pipe:1",
+        ],
+        { soon: true },
+      ).catch(() => null);
+      if (buf?.length) {
+        frames.push({
+          label: `Frame ${i + 1} @ ${t.toFixed(2)}s`,
+          timeS: Number(t.toFixed(3)), requestedS: stamps[i],
+          mimeType: "image/jpeg",
+          data: buf.toString("base64"),
+        });
+      }
+    }
+  }
+  return frames;
 }
 
 /** Deterministic L1 video + audio QC check on any rendered video file, with optional high-res frame extraction. */
@@ -673,37 +709,7 @@ export async function runRenderCheck(
     }
   }
 
-  let frames: LocalRenderCheckResult["frames"];
-  const maxWidth = Math.max(320, Math.min(1080, Math.round(opts.frameWidth ?? 720)));
-  if (opts.timestamps?.length && p.vcodec) {
-    frames = [];
-    const stamps = opts.timestamps.slice(0, 12);
-    for (let i = 0; i < stamps.length; i++) {
-      const t = Math.max(0, Math.min(Math.max(0, (p.duration || 1) - 0.05), stamps[i]!));
-      const buf = await runMediaBuffer(
-        [
-          "-ss", t.toFixed(3),
-          "-i", filePath,
-          "-map", "0:v:0",
-          "-frames:v", "1",
-          "-vf", `scale='min(${maxWidth},iw)':-2`,
-          "-f", "image2",
-          "-vcodec", "mjpeg",
-          "-q:v", "3",
-          "pipe:1",
-        ],
-        { soon: true },
-      ).catch(() => null);
-      if (buf?.length) {
-        frames.push({
-          label: `Frame ${i + 1} @ ${t.toFixed(2)}s`,
-          timeS: Math.round(t * 100) / 100,
-          mimeType: "image/jpeg",
-          data: buf.toString("base64"),
-        });
-      }
-    }
-  }
+  const frames = p.vcodec ? await renderFrames(filePath, opts.timestamps, opts.frameWidth, Math.max(0, (p.duration || 1) - 0.05)) : undefined;
 
   return {
     ok: issues.length === 0,
