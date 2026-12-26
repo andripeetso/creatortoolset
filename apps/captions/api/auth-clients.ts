@@ -131,6 +131,7 @@ export function sessionRefused(c: Context, code: SessionErrorCode) {
 
 /** The scope a request on /api needs. */
 export function scopeFor(method: string, path: string): Scope {
+  if (method === "POST" && path === "/api/context/export") return "read";
   if (/^\/api\/(?:connect|auth\/(?:pairing-links|access|clients))(?:\/|$)/.test(path)) return "access";
   return method === "GET" || method === "HEAD" ? "read" : "write";
 }

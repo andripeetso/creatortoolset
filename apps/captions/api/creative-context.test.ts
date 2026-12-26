@@ -2,6 +2,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
+import type { ContextItem, ContextPage } from "../contracts/creative-context";
 
 process.env.DATA_DIR = mkdtempSync(path.join(tmpdir(), "creative-context-"));
 process.env.APP_SECRET = "test-context";
@@ -204,3 +205,97 @@ it("reads linked briefs and feedback in the selected workspace without crossing 
   expect(other.history.edit).toBeUndefined();
   expect(other.history.workshop).toBeUndefined();
 });
+
+it("keeps mixed batch identities and forward links after a lost response", async () => {
+  const entries = [
+    { title: "Direction", text: "Use the close-up.", event_id: "direction", related: ["@shot"] },
+    { title: "Close-up", source: "media:close-up", part_id: "shot" },
+  ];
+  const first = (await tool("reference_add", { entries })).saved;
+  const retry = (await tool("reference_add", { entries })).saved;
+  expect(retry).toMatchObject([
+    { receipt: "existing", id: first[0].id, related: [first[1].id] },
+    { receipt: "existing", id: first[1].id },
+  ]);
+  expect((await tool("context_search", { version_id: "close-up" })).hits).toMatchObject([{ id: first[1].id }]);
+});
+
+it("orders by capture time and keeps the first timestamp across deliveries", async () => {
+  async function deliver(title: string, at: number) {
+    const res = await app.request("/api/context?workspace=" + a, { method: "POST",
+      headers: { authorization: key, "content-type": "application/json", "idempotency-key": title, "x-ct-captured-at": String(at) },
+      body: JSON.stringify([{ title, kind: "observation", quote: title, production_id: "timed" }]) });
+    expect(res.ok).toBe(true);
+  }
+  await deliver("Cut away", 200);
+  await deliver("Keep", 100);
+  await deliver("Keep", 300);
+  expect((await tool("context_search", { production_id: "timed", order: "oldest" })).hits)
+    .toMatchObject([{ title: "Keep", observed_at: 100 }, { title: "Cut away", observed_at: 200 }]);
+});
+
+it("resolves live skills at their exact revision and reports missing or disabled evidence", async () => {
+  const skill = await addSkill(u.username, { name: "Cut timing", when: "On cuts", body: "Follow the eyes.", projectIds: [a] });
+  const id = "skill:" + skill.id;
+  const exported = await request("/api/context/" + id + "?workspace=" + a + "&format=markdown&revision=" + skill.updatedAt);
+  expect(await exported.json()).toMatchObject({ text: expect.stringMatching(/^---\nname: ct-cut-timing-[\s\S]*Follow the eyes\./) });
+  const [record] = (await tool("reference_add", { title: "Timing", text: "Second try", related: ["missing"],
+    relations: [{ type: "derived_from", id, revision: skill.updatedAt }], review_id: "unknown" })).saved;
+  const inspect = async () => (await (await request("/api/context/" + record.id + "?workspace=" + a + "&history=related")).json()) as
+    { history: { related: { items: unknown[] }; unavailable: string[] } };
+  expect((await inspect()).history).toMatchObject({ related: { items: [{ id, direct: true }] }, unavailable: ["missing"] });
+  await updateSkill(u.username, skill.id, { body: "Different note." });
+  expect((await inspect()).history).toMatchObject({ related: { items: [] }, unavailable: ["missing", id] });
+  const full = await tool("context_get", { id: record.id, history: true });
+  expect(full.history.unavailable).toContain("unknown");
+});
+
+it("exports a film-sized selection as one batch with links across the whole selection", async () => {
+  const rows = Array.from({ length: 452 }, (_, i) => ({ title: "Clip " + i, source: "take" + i, part_id: String(i),
+    ...(i === 0 && { related: ["@451"] }) }));
+  const records = keepReferences({ username: u.username, workspace: a }, rows.map(r => ({ ...r, kind: "reference" as const })));
+  const endpoint = "/api/context/export?workspace=" + a;
+  const ids = records.map(r => r.id);
+  const response = await request(endpoint, "POST", ids);
+  expect(response.status).toBe(200);
+  const saved = await response.json() as { id: string; related?: string[] }[];
+  expect(saved).toHaveLength(452);
+  expect(saved.find(x => x.id === ids[0])?.related).toEqual(["@" + ids[451]]);
+  expect((await request(endpoint, "POST", [ids[0], "missing"])).status).toBe(404);
+  expect((await request(endpoint, "POST", [false])).status).toBe(400);
+  await tool("reference_add", { ...records[0], title: "Updated" });
+  const old = await request(endpoint + "&revision=1", "POST", [ids[0]]);
+  expect(await old.json()).toMatchObject([{ title: "Clip 0", revision: 1 }]);
+});
+
+it("preserves verified upload identity on export and separates later corrections from the original", async () => {
+  const { keepFetched, removeFile } = await import("./assistant-files");
+  const { preserveAttachment } = await import("./lib/reference-media");
+  const { libraryDb } = await import("./library/db");
+  const { homeOf } = await import("./library/access");
+  const user = createUser("uploads", "password1", { role: "admin" });
+  const auth = "Bearer " + newApiKey(user, "full");
+  const scope = { username: user.username, workspace: "" };
+  libraryDb().prepare("INSERT INTO libraries (id,workspace_id,name,storage_kind,settings,created_at) VALUES ('lib_upload',?,'Library','local',?,0)")
+    .run(homeOf(user.username), JSON.stringify({ upload: "all" }));
+  const file = await keepFetched(user.username, "take.wav", "audio/wav", new Response("sample").body!);
+  const [ref] = keepReferences(scope, [{ title: file.name, kind: "reference", source: "file:" + file.id }], undefined, { chat: "c", message: "m" });
+  await preserveAttachment(scope, ref);
+  await removeFile(user.username, file.id);
+  const read = async <T = ContextItem>(path: string, body?: unknown, method = body ? "POST" : "GET") => {
+    const res = await request("/api/context" + path, method, body, auth);
+    expect(res.ok).toBe(true);
+    return await res.json() as T;
+  };
+  const [row] = await read<ContextItem[]>("/export", [ref.id]);
+  expect(row.version_id).toBeTruthy();
+  expect(row.sha256).toMatch(/^[a-f0-9]{64}$/);
+  const [copy] = (await read<{ saved: ContextItem[] }>("", [row])).saved;
+  expect((await read("/" + copy.id)).attachment).toMatchObject({ state: "saved", version_id: row.version_id, sha256: row.sha256 });
+  const correction = await read("/" + ref.id, { ...ref, sha256: "a".repeat(64) }, "PUT");
+  expect((await read("/" + ref.id)).attachment).toMatchObject({ state: "incomplete", reason: expect.stringMatching(/digest/) });
+  await read("/" + ref.id, { ...correction, version_id: "different" }, "PUT");
+  expect((await read("/" + ref.id)).attachment?.state).toBe("incomplete");
+  expect((await read("/" + ref.id + "?revision=1")).attachment).toMatchObject({ state: "saved", version_id: row.version_id });
+  expect((await read<ContextPage>("?version_id=" + row.version_id)).hits).toMatchObject([{ id: copy.id }]);
+}, 60000);

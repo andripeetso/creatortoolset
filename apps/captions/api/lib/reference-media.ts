@@ -5,7 +5,7 @@ import { libraryDb } from "../library/db";
 import { hasMembers } from "../library/upload-gate";
 import { whereIs } from "../library/whereis";
 import { findUser, LOCAL_USER, mayChange, mayUse } from "../users";
-import { recordAttachment, savedReferences, waitingAttachments, type Scope } from "./creative-references";
+import { mediaDigest, mediaVersion, recordAttachment, savedReferences, waitingAttachments, type Scope } from "./creative-references";
 import { sha256File } from "./uploads";
 import { explicitWorkspaceId, workspaceScope } from "./workspace-scope";
 import { workspacePermissionsOf } from "./workspaces";
@@ -31,8 +31,8 @@ export async function availableAttachment(scope: Scope, item: ContextItem): Prom
   if (!source) return;
   if (source === item.imageSource || (source.startsWith("paste:") && item.text)) return { state: "saved" };
   if (source.startsWith("image:")) return { state: "incomplete", reason: "The original picture could not be recovered." };
-  let version = item.attachment?.version_id ?? (source.startsWith("media:") ? source.slice(6) : item.version_id);
-  const sha256 = item.attachment?.sha256 ?? item.sha256;
+  let version = mediaVersion(item);
+  const sha256 = mediaDigest(item);
   if (!version && source.startsWith("intake:")) {
     const row = intake(scope, source);
     if (!row?.version_id) return row && ["open", "finishing"].includes(row.state)
@@ -54,6 +54,8 @@ export async function availableAttachment(scope: Scope, item: ContextItem): Prom
   if (!clip?.length) return unavailable;
   const row = libraryDb().prepare("SELECT full_sha256,sha256 FROM asset_versions WHERE id=?").get(id);
   const current = [row?.full_sha256, row?.sha256].find(v => typeof v === "string" && /^[a-f0-9]{64}$/i.test(v)) as string | undefined;
+  if (sha256 && !current)
+    return { state: "incomplete", reason: "The original digest has not been verified.", version_id: id, sha256 };
   if (sha256 && current && current.toLowerCase() !== sha256.toLowerCase())
     return { state: "incomplete", reason: "The recorded digest differs from this version.", version_id: id, sha256 };
   const location = whereIs(id);

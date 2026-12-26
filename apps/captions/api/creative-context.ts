@@ -1,17 +1,18 @@
 import { createHash } from "node:crypto";
 import { configuredVideoSkill, videoFields, VIDEO_FIELDS, videoSkills } from "../contracts/video-skills";
 import { Hono } from "hono";
+import { skillMarkdown } from "../contracts/skill-markdown.mjs";
 import { placeOf } from "../contracts/skills";
 import type { ContextItem } from "../contracts/creative-context";
 import { type AuthVars, jobTurn } from "./auth";
 import { inProjectOf } from "./lib/project-of";
 import { importChatReferences, retainedObservations, unattended } from "./assistant";
-import { keepReferences, parseReference, ReferenceError, removeReference, savedPicture, savedReferences, type Scope } from "./lib/creative-references";
+import { keepReferences, mediaDigest, mediaVersion, parseReference, ReferenceError, removeReference, savedPicture, savedReferences, type Scope } from "./lib/creative-references";
 import { listMemory } from "./lib/memory";
 import { listSkills, listWorkspaceSkills, skillOn, videoSettings } from "./lib/skills";
 import { getWorkspace } from "./lib/workshop/workspace";
 import { workspaceKnowledge } from "./lib/workshop/context";
-import { explicitWorkspaceId, currentWorkspaceId, WORKSPACE_HEADER, workspaceScope } from "./lib/workspace-scope";
+import { explicitWorkspaceId, currentWorkspaceId, workspaceScope } from "./lib/workspace-scope";
 import { workspacePermissionsOf } from "./lib/workspaces";
 import { mayUse, type SessionUser } from "./users";
 
@@ -139,32 +140,41 @@ export function contextApp(call: (path: string, init: RequestInit) => Promise<Re
     };
     const scope = c.get("contextScope");
     const items = await contextItems(c.get("user"), scope, kind, query.all_revisions === "true");
-    const keys = ["production_id", "edit_id", "review_id", "workshop_id", "version_id", "sha256"] as const;
+    const keys = ["production_id", "edit_id", "review_id", "workshop_id"] as const;
     const results = items.filter(x => overlaps(x) && (!source || source === x.source) &&
       (!query.tag || x.tags?.includes(query.tag)) &&
       (!production || x.production === production || x.aliases?.includes(production)) &&
-      keys.every(key => !query[key] || query[key] === x[key] || (key === "version_id" && x.attachment?.version_id === query[key]) ||
-        (key === "sha256" && x.attachment?.sha256 === query[key])) &&
+      keys.every(key => !query[key] || query[key] === x[key]) &&
+      (!query.version_id || query.version_id === mediaVersion(x)) &&
+      (!query.sha256 || query.sha256.toLowerCase() === mediaDigest(x)) &&
       ((!related && !query.relation) || (related && !query.relation && x.related?.includes(related)) ||
         x.relations?.some(link => (!related || link.id === related) && (!query.relation || link.type === query.relation))));
-    return c.json(searchContext(results, q ?? "", number(offset, 0), number(limit, 25, 1), scope.workspace, mode, order));
+    return c.json(searchContext(results, q ?? "", number(offset, 0), number(limit, 25, 1), scope.workspace, mode, order, scope.username));
   });
 
   // One portable batch. A link outside the selection retains its original ID.
   // Revisions from a different store are provenance, not revisions of the new copy.
-  contextApp.get("/export", async c => {
+  contextApp.on(["GET", "POST"], "/export", async c => {
     const scope = c.get("contextScope");
-    const ids = new Set(c.req.queries("id"));
+    const input: unknown = c.req.method === "POST" ? await c.req.json().catch(() => null) : (c.req.queries("id") ?? []);
+    if (!Array.isArray(input) || input.some(id => typeof id !== "string" || !id)) throw new ReferenceError("Give an array of reference IDs.");
+    const ids = new Set<string>(input);
+    const revision = number(c.req.query("revision"), 0, 1);
+    if (revision && ids.size !== 1) throw new ReferenceError("Select one reference for a specific revision.");
     const production = c.req.query("production_id");
     if (!ids.size && !production) throw new ReferenceError("Select references or a production.");
-    const selected = savedReferences(scope).filter(x => (!ids.size || ids.has(x.id)) && (!production || production === x.production_id));
+    const items = revision ? savedReferences(scope, input[0]).filter(x => x.revision === revision) : savedReferences(scope);
+    const selected = items.filter(x => (!ids.size || ids.has(x.id)) && (!production || production === x.production_id));
     if (ids.size && ids.size !== selected.length) return c.json({ error: "A selected reference is no longer available." }, 404);
     const parts = new Map(selected.map(item => [item.id, item.revision]));
     const link = (id: string) => parts.has(id) ? "@" + id : id;
     const records = [];
     for (const item of selected.sort((a,b) => a.id.localeCompare(b.id))) {
       const attachment = await availableAttachment(scope, item);
+      // Import accepts identity, never a claim that the bytes are available in the destination.
       records.push({ ...item, event_id: undefined, part_id: item.id, attachment,
+        version_id: mediaVersion(item) ?? attachment?.version_id,
+        sha256: item.sha256 ?? item.attachment?.sha256 ?? attachment?.sha256,
         related: item.related?.map(link),
         relations: item.relations?.map(r => {
           if (!parts.has(r.id) || (r.revision != null && parts.get(r.id) !== r.revision)) return r;
@@ -191,13 +201,13 @@ export function contextApp(call: (path: string, init: RequestInit) => Promise<Re
       : savedReferences(scope, id);
     const target = revision == null ? history[0] : history.find(x => x.revision === number(revision, 0));
     if (!target) return c.json({ error: "No such item in this workspace." }, 404);
+    if (target.kind === "skill" && c.req.query("format") === "markdown") return c.json(skillMarkdown(target));
     const start = number(offset, 0), text = target.text ?? "";
     const end = start + number(length, text.length, 1);
-    const links = c.req.query("history") === "true" ? await linkedHistory(target, scope, c.req.query(), path => {
-      const headers = new Headers(c.req.raw.headers);
-      if (scope.workspace) headers.set(WORKSPACE_HEADER, scope.workspace);
-      return call(path, { headers });
-    }) : undefined;
+    const query = c.req.query();
+    const links = query.history === "true" || query.history === "related"
+      ? await linkedHistory(target, scope, query, path => call(path, { headers: c.req.raw.headers }),
+        kind => contextItems(c.get("user"), scope, kind)) : undefined;
     return c.json({ ...target, attachment: await availableAttachment(scope, target), history: links,
       text: text.slice(start, end), workspace: scope.workspace || null,
       revisions: history.map(i => i.revision), offset: start, ...(end < text.length && { next_offset: end }) });
@@ -213,10 +223,16 @@ export function contextApp(call: (path: string, init: RequestInit) => Promise<Re
     const input: unknown = await c.req.json().catch(() => null);
     const rows = (Array.isArray(input) ? input : [input]).map(parseReference);
     // Whole-file imports are repeatable. An intentional new observation uses a new event ID.
-    const key = c.req.header("idempotency-key")?.trim() || c.req.query("event_id")?.trim() ||
-      (Array.isArray(input) && !rows.some(row => row.event_id) ? "import:" + digest(JSON.stringify(rows)) : undefined);
+    let key = c.req.header("idempotency-key")?.trim() || c.req.query("event_id")?.trim() || undefined;
+    if (!key && Array.isArray(input) && rows.some(row => !row.event_id)) {
+      const batch = "import:" + digest(JSON.stringify(rows));
+      if (rows.every(row => !row.event_id)) key = batch;
+      else for (const row of rows) row.event_id ??= batch;
+    }
+    const capturedAt = c.req.header("x-ct-captured-at");
     const dryRun = c.req.query("dry_run") === "true";
-    const saved = keepReferences(c.get("contextScope"), rows, undefined, undefined, undefined, key, dryRun);
+    const saved = keepReferences(c.get("contextScope"), rows, undefined, undefined, undefined, key, dryRun,
+      capturedAt == null ? undefined : number(capturedAt, 0));
     return c.json({ saved, dry_run: dryRun, event_id: key }, dryRun ? 200 : 201);
   });
   contextApp.put("/:id", async c => {

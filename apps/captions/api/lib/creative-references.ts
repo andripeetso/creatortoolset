@@ -59,6 +59,15 @@ function hasReceipts(db: DatabaseSync) {
   return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='receipts'").get();
 }
 
+// An explicit correction on this revision takes precedence over the original chat upload.
+export function mediaVersion(item: ContextItem) {
+  return item.version_id ?? (item.source?.startsWith("media:") ? item.source.slice(6) : item.attachment?.version_id);
+}
+
+export function mediaDigest(item: ContextItem) {
+  return (item.sha256 ?? item.attachment?.sha256)?.toLowerCase();
+}
+
 export function savedReferences(scope: Scope, id?: string, allRevisions = false): ContextItem[] {
   if (!existsSync(file())) return [];
   return withStore(scope, "read", (db, p) => {
@@ -74,7 +83,10 @@ export function savedReferences(scope: Scope, id?: string, allRevisions = false)
       const bySource = new Map(media.map(row => [JSON.stringify([row.id, row.source]), row.data]));
       for (const item of items) {
         const data = bySource.get(JSON.stringify([item.id, item.source]));
-        if (data) item.attachment = JSON.parse(String(data));
+        if (!data) continue;
+        const attachment = JSON.parse(String(data)) as ReferenceAttachment;
+        // Sidecars belong to the original locator. Never overlay another version or its digest.
+        if (!item.version_id || item.version_id === attachment.version_id) item.attachment = attachment;
       }
     }
     return items;
@@ -129,7 +141,7 @@ export function parseReference(raw: unknown): CreativeReference {
 
 /** One receipt per submission part, independent of content equality across different submissions. */
 export function keepReferences(scope: Scope, inputs: CreativeReference[], edit?: { id: string; revision: number }, capture?: ContextItem["capture"],
-  pictures?: Map<string, { type: string; bytes: Buffer }>, eventId?: string, dryRun = false): ContextItem[] {
+  pictures?: Map<string, { type: string; bytes: Buffer }>, eventId?: string, dryRun = false, capturedAt?: number): ContextItem[] {
   const origin = capture ? "chat" : "saved";
   const exists = existsSync(file());
   const candidates = new Set<string>();
@@ -177,7 +189,8 @@ export function keepReferences(scope: Scope, inputs: CreativeReference[], edit?:
       const row = (edit || receipt) ? current?.get(...p, id) : undefined;
       const old: ContextItem | undefined = row && JSON.parse(String(row.item));
       const picture = input.source && pictures?.get(input.source);
-      const item: ContextItem = { ...input, id, revision: (old?.revision ?? 0) + 1, updated: now,
+      // Transport timestamps are not part of an event's content. Redelivery retains the first timestamp.
+      const item: ContextItem = { ...input, observed_at: input.observed_at ?? capturedAt, id, revision: (old?.revision ?? 0) + 1, updated: now,
         indexed_at: old?.indexed_at ?? old?.updated ?? now,
         imageSource: picture ? input.source : old?.imageSource,
         origin: old?.origin ?? origin, capture: old?.capture ?? capture };

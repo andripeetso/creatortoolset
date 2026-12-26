@@ -341,6 +341,7 @@ export const WRITE_GATES: [string, Tool][] = [
  * Keep this allowlist minimal: every other POST is treated as a write and refused in Read / view-only mode.
  */
 export const READ_POSTS: readonly RegExp[] = [
+  /^\/api\/context\/export$/, // Read-only selection. A film’s IDs can exceed the request URL size.
   // NLE bridge POSTs enforce read-only per kind inside nle-bridge.ts (state/look are read-only; run checks mayChange("editor")).
   /^\/api\/editor\/nle\/(?:wait|reply)$/,
 ];

@@ -117,7 +117,9 @@ export async function harness(command, dir, flags, args, { mirror, stat, replace
         // Two different payloads can arrive for one host event before the first
         // delivery finishes. Acknowledging one must never erase the other.
         const filename = sha(JSON.stringify([key, rows]));
-        await save(join(outbox, filename + ".json"), { scope: scope(), key, rows });
+        const path = join(outbox, filename + ".json");
+        // Keep first observation time outside the payload hash. Offline deliveries can arrive in any order.
+        if (!await json(path)) await save(path, { scope: scope(), key, rows, capturedAt: observed_at ?? Date.now() });
       }
     }
     await save(observed, { at: now(), event: id });
@@ -188,11 +190,14 @@ export async function harness(command, dir, flags, args, { mirror, stat, replace
         if (!job) continue;
         if (["server", "instance", "account", "workspace"].some(k => job.scope[k] !== scope()[k]))
           throw Error("Unsent observations belong to another connection.");
-        const result = await request(context, job.rows, { "idempotency-key": job.key ?? filename.slice(0, -5) })
+        const result = await request(context, job.rows, {
+          "idempotency-key": job.key ?? filename.slice(0, -5),
+          ...(job.capturedAt != null && { "x-ct-captured-at": String(job.capturedAt) }),
+        })
           .catch(e => { if (e.message === "HTTP 409") return null; throw e; });
         if (!result) { conflicts++; continue; }
         if (!Array.isArray(result.saved) || result.saved.length !== job.rows.length ||
-            result.saved.some(s => !["existing", "created"].includes(s.receipt))) throw Error("Unconfirmed observation. Check the pending capture.");
+            result.saved.some(s => !["existing", "created", "deleted"].includes(s.receipt))) throw Error("Unconfirmed observation. Check the pending capture.");
         await rm(path, { force: true });
       }
       if (conflicts) throw Error("Conflicting prompt deliveries kept in the outbox: " + conflicts);

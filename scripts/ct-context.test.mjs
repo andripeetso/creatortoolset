@@ -48,7 +48,8 @@ async function fixture(t) {
           res.writeHead(409);
           return res.end();
         }
-        const receipt = state.receipts.has(id) ? "existing" : "created";
+        state.times?.set(rows[0].quote, Number(req.headers["x-ct-captured-at"]));
+        const receipt = state.deleted?.has(id) ? "deleted" : state.receipts.has(id) ? "existing" : "created";
         state.receipts.set(id, rows);
         return res.end(JSON.stringify({ saved: rows.map(() => ({ receipt })) }));
       }
@@ -258,4 +259,35 @@ test("offline edits to a host event stay recoverable and do not block unrelated 
   assert.equal(report.pending, 1);
   assert.match(report.error, /Conflicting/);
   assert.equal(state.receipts.size, 2);
+});
+
+test("a deleted delivery does not stall later prompts and offline timestamps survive retries", async t => {
+  const { dir, run, key, state } = await fixture(t);
+  const root = join(dir, "project"), profile = join(dir, "profile"), keyfile = join(dir, "key");
+  await mkdir(root);
+  await writeFile(keyfile, key, { mode: 0o600 });
+  state.account = "tiny";
+  state.receipts = new Map();
+  state.times = new Map();
+  await run(["connect", profile, "--client", "codex", "--root", root, "--key-file", keyfile, "--capture", "prompts"]);
+  const queue = (turn_id, prompt) => run(["hook", profile], 0, "tiny",
+    { cwd: root, hook_event_name: "UserPromptSubmit", session_id: "edit", turn_id, prompt });
+  state.offline = true;
+  await queue("first", "Keep the shot.");
+  const between = Date.now();
+  await queue("second", "Cut away.");
+  await queue("first", "Keep the shot.");
+  assert.equal((await run(["doctor", profile], 1)).pending, 2);
+  state.offline = false;
+  assert.equal((await run(["flush", profile])).pending, 0);
+  assert.ok(state.times.get("Keep the shot.") <= between);
+  assert.ok(state.times.get("Cut away.") >= between);
+  state.deleted = new Set(state.receipts.keys());
+  state.offline = true;
+  await queue("first", "Keep the shot.");
+  await queue("third", "Use a wide shot.");
+  await run(["doctor", profile], 1);
+  state.offline = false;
+  assert.equal((await run(["flush", profile])).pending, 0);
+  assert.equal(state.receipts.size, 3);
 });

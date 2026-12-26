@@ -114,3 +114,17 @@ describe("optional Review production records", () => {
     expect(() => cut(1, { responses: [{ comment_id: "unknown", at: "0:02" }] })).toThrow();
   });
 });
+
+it("pages original notes before matching versions and keeps replies and the full count", () => {
+  const notes = [...comments, { id: "reply", parentId: "one", version: 1 }];
+  const versions = [cut(1, { groups: [{ key: "feet", start: 0 }] }), cut(2, { groups: [{ key: "feet", start: 3 }] })];
+  const trace = { trace: "true", notes_limit: "1" };
+  expect(productionHistory(versions, trace, notes)).toMatchObject({
+    notes_total: 2, notes_next_offset: 1, notes: [{ original: comments[0], replies: [notes[2]] }],
+  });
+  const last = productionHistory(versions, { ...trace, notes_offset: "1" }, notes);
+  expect(last.notes).toMatchObject([{ original: comments[1] }]);
+  expect(last.notes_next_offset).toBeUndefined();
+  expect(productionHistory(versions, { ...trace, notes_offset: "2" }, notes).notes).toEqual([]);
+  expect(() => productionHistory(versions, { ...trace, notes_limit: "0" }, notes)).toThrow(/positive limit/);
+});

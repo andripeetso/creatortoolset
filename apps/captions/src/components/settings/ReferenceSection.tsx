@@ -18,6 +18,12 @@ async function request<T>(workspace: string | null, path: string, method = "GET"
   return value;
 }
 
+async function exportRecords(workspace: string | null, ids: string[], revision?: number) {
+  const path = "/export" + (revision == null ? "" : "?revision=" + revision);
+  const rows = await request<ContextItem[]>(workspace, path, "POST", ids);
+  downloadText("references.json", JSON.stringify(rows, null, 2), "application/json");
+}
+
 export function ReferenceSection() {
   const w = useSettingsWorkspace("one");
   return <References key={w.id} workspace={w.id} name={w.many ? w.name(w.id) : ""} />;
@@ -50,11 +56,7 @@ function References({ workspace, name }: { workspace: string | null; name: strin
   const reload = () => { setSelected([]); setOpen(undefined); setOffset(0); setRefresh(n => n + 1); };
   const exportSelected = async () => {
     setExporting(true);
-    const query = new URLSearchParams(selected.map(id => ["id", id]));
-    try {
-      const records = await request<ContextItem[]>(workspace, "/export?" + query);
-      downloadText("references.json", JSON.stringify(records, null, 2), "application/json");
-    } catch (e) { setImportStatus(message(e)); } finally { setExporting(false); }
+    try { await exportRecords(workspace, selected); } catch (e) { setImportStatus(message(e)); } finally { setExporting(false); }
   };
   const fromChats = async () => {
     setImporting(true);
@@ -153,6 +155,17 @@ function ReferenceDialog({ id, workspace, writable, close, saved }: {
       saved();
     } catch (e) { setError(message(e)); setBusy(false); }
   };
+  const exportRecord = async () => {
+    setBusy(true);
+    try {
+      if (item.kind === "skill") {
+        const skill = await request<{ text: string }>(workspace, "/" + encodeURIComponent(id) + "?format=markdown&revision=" + item.revision);
+        downloadText("SKILL.md", skill.text);
+      } else if (id.includes(":")) {
+        downloadText("context.md", [item.title, item.source, item.quote, item.text].filter(Boolean).join("\n\n"));
+      } else await exportRecords(workspace, [id], item.revision);
+    } catch (e) { setError(message(e)); } finally { setBusy(false); }
+  };
   const field = (key: keyof Pick<CreativeReference, "production_id" | "edit_id" | "review_id" | "workshop_id" | "version_id" | "actor" | "title" | "source" | "text" | "reason" | "outcome" | "production" | "quote">, label: string, rows = 0) => {
     if (!editable && !item[key]) return null;
     const props = { value: item[key] ?? "", readOnly: !editable, required: key === "title",
@@ -196,7 +209,7 @@ function ReferenceDialog({ id, workspace, writable, close, saved }: {
       </div>
     </details>
     {!fresh && item.id && <Button type="button" size="sm" variant="outline"
-      onClick={() => downloadText("reference.json", JSON.stringify([item], null, 2), "application/json")}>Export record</Button>}
+      disabled={busy} onClick={exportRecord}>{item.kind === "skill" ? "Export SKILL.md" : id.includes(":") ? "Export Markdown" : "Export saved revision"}</Button>}
     {(["tags", "related"] as const).map(key => (editable || item[key]?.length) ? <label key={key} className="block space-y-1 text-sm">
       {key === "tags" ? "Tags, one per line" : "Related item IDs, one per line"}
       <Textarea rows={2} readOnly={!editable} value={item[key]?.join("\n") ?? ""}
@@ -218,6 +231,7 @@ type EvidencePage = {
 function RelatedEvidence({ workspace, id, revision }: { workspace: string | null; id: string; revision: number }) {
   const [offset, setOffset] = useState<number>();
   const [page, setPage] = useState<EvidencePage>();
+  const [unavailable, setUnavailable] = useState<string[]>([]);
   const [target, setTarget] = useState<EvidencePage["items"][number]>();
   const [record, setRecord] = useState<ContextItem>();
   const [error, setError] = useState("");
@@ -231,9 +245,12 @@ function RelatedEvidence({ workspace, id, revision }: { workspace: string | null
         const item = await get<ContextItem>("/" + encodeURIComponent(target.id) + "?revision=" + target.revision);
         if (!controller.signal.aborted) setRecord(item);
       } else {
-        const data = await get<{ history: { related: EvidencePage } }>(
-          "/" + encodeURIComponent(id) + "?length=1&revision=" + revision + "&history=true&history_limit=5&history_offset=" + offset);
-        if (!controller.signal.aborted) setPage(data.history.related);
+        const data = await get<{ history: { related: EvidencePage; unavailable: string[] } }>(
+          "/" + encodeURIComponent(id) + "?length=1&revision=" + revision + "&history=related&history_limit=5&history_offset=" + offset);
+        if (!controller.signal.aborted) {
+          setPage(data.history.related);
+          setUnavailable(data.history.unavailable);
+        }
       }
     };
     void load().catch(e => { if (!controller.signal.aborted) setError(message(e)); });
@@ -258,7 +275,8 @@ function RelatedEvidence({ workspace, id, revision }: { workspace: string | null
       </div>}
     </div>}
     {offset != null && page && !target && <>
-      {!page.items.length && <p>No related records found.</p>}
+      {!page.items.length && !unavailable.length && <p>No related records found.</p>}
+      {unavailable.map(id => <p key={id} className="break-all">Linked record or revision unavailable · {id}</p>)}
       {page.items.map(row => <button key={row.id + ":" + row.revision} type="button"
         className="block text-left underline" onClick={() => setTarget(row)}>
         {row.title}{row.start_s != null && " · " + row.start_s + " s"} · {row.direct ? "Linked" : "Shared details"}

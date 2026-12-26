@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 import app, { cookieSiteWrites, isReadRequest, ownFailure, READ_POSTS, readOnlyFor, TOOL_GATES } from "./boot";
 import { env } from "./lib/env";
+import { scopeFor } from "./auth-clients";
 import type { SessionUser, Tool } from "./users";
 
 describe("ownFailure", () => {
@@ -24,6 +25,10 @@ describe("readOnlyFor: an app set to Read refuses writes, AI keys included", () 
 
   it("allows explicitly listed READ_POSTS in read-only and view-only mode without weakening write protection", () => {
     const viewOnly: SessionUser = { username: "ana", role: "admin", cloud: true, off: [], viewOnly: true };
+    expect(isReadRequest("POST", "/api/context/export")).toBe(true);
+    expect(scopeFor("POST", "/api/context/export")).toBe("read");
+    expect(isReadRequest("POST", "/api/context")).toBe(false);
+    expect(scopeFor("POST", "/api/context")).toBe("write");
     // built-in READ_POSTS: NLE bridge wait/reply POSTs pass the mount gate (handler checks write permission for kind=run)
     expect(isReadRequest("POST", "/api/editor/nle/wait")).toBe(true);
     expect(isReadRequest("POST", "/api/editor/nle/reply")).toBe(true);

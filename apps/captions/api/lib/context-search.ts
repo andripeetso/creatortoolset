@@ -1,19 +1,28 @@
+import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type { ContextItem, ContextPage } from "../../contracts/creative-context";
 
 const fold = (s: string) => s.normalize("NFKC").toLowerCase();
 const body = (r: ContextItem) => [r.reason, r.outcome, r.text, r.production, r.source, r.selection, ...(r.aliases ?? [])].filter(Boolean).join("\n");
 
-// Rank the caller's authorized snapshot only. No retained index of a deleted chat,
-// a revoked grant or a previously enabled skill. Literal matches survive stemming.
-function fullText(items: ContextItem[], query: string) {
-  const terms = [...new Set(query.match(/[\p{L}\p{N}]+/gu))];
-  // In a question, infrequent pronouns can outrank the subject. Keep the full
-  // wording for exact/substring matches and when it is the only evidence.
-  const focus = /^(who|whose|what|where|when|why|which|how)\b/.test(query)
-    ? terms.filter(t => !/^(who|what|where|when|why|which|how|did|is|i|do|we|about|in|the|a|an|are|should)$/.test(t)) : terms;
-  const words = focus.length ? focus : terms;
-  if (!words.length || !items.length) return new Map<number, number>();
+// Reuse the last contentless index while typing. Always authorize and filter first.
+// Hash actual text too: a live document can change without a new revision number.
+let cached: { key: string; db: DatabaseSync; expiry: NodeJS.Timeout } | undefined;
+function discardIndex() {
+  if (!cached) return;
+  clearTimeout(cached.expiry);
+  cached.db.close();
+  cached = undefined;
+}
+function searchIndex(items: ContextItem[], workspace: string, username: string) {
+  const hash = createHash("sha256").update(JSON.stringify([username, workspace]));
+  for (const r of items) hash.update(JSON.stringify([r.id, r.revision, r.title, r.tags, r.quote, body(r)]));
+  const key = hash.digest("hex");
+  if (cached?.key === key) {
+    cached.expiry.refresh();
+    return cached.db;
+  }
+  discardIndex();
   const db = new DatabaseSync(":memory:");
   try {
     db.exec("CREATE VIRTUAL TABLE material USING fts5(title,tags,quote,body,content='',tokenize='porter unicode61')");
@@ -21,6 +30,24 @@ function fullText(items: ContextItem[], query: string) {
     db.exec("BEGIN");
     items.forEach((r, i) => insert.run(i + 1, fold(r.title), fold((r.tags ?? []).join(" ")), fold(r.quote ?? ""), fold(body(r))));
     db.exec("COMMIT");
+    cached = { key, db, expiry: setTimeout(discardIndex, 60_000).unref() };
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+function fullText(items: ContextItem[], query: string, workspace: string, username: string) {
+  const terms = [...new Set(query.match(/[\p{L}\p{N}]+/gu))];
+  // In a question, infrequent pronouns can outrank the subject. Keep the full
+  // wording for exact/substring matches and when it is the only evidence.
+  const focus = /^(who|whose|what|where|when|why|which|how)\b/.test(query)
+    ? terms.filter(t => !/^(who|what|where|when|why|which|how|did|is|i|do|we|about|in|the|a|an|are|should)$/.test(t)) : terms;
+  const words = focus.length ? focus : terms;
+  if (!words.length || !items.length) return new Map<number, number>();
+  try {
+    const db = searchIndex(items, workspace, username);
     const rows = db.prepare("SELECT rowid, bm25(material,5,3,2,1) AS weight FROM material WHERE material MATCH ?")
       .all(words.map(w => '"' + w + '"').join(" OR "));
     return new Map(rows.map(r => [Number(r.rowid) - 1, -Number(r.weight)]));
@@ -28,14 +55,14 @@ function fullText(items: ContextItem[], query: string) {
     // Some embedded SQLite builds lack FTS5. Very long queries can exceed the parser depth.
     if (e instanceof Error && /no such module: fts5|too (?:many|large|deep)|stack overflow/i.test(e.message)) return null;
     throw e;
-  } finally { db.close(); }
+  }
 }
 
 export function searchContext(items: ContextItem[], q: string, offset: number, limit: number, workspace: string,
-  mode = "ranked", order = "relevance"): ContextPage & { search_mode: string } {
+  mode = "ranked", order = "relevance", username = ""): ContextPage & { search_mode: string } {
   const query = fold(q.trim());
   const terms = [...new Set(query.split(/\s+/).filter(Boolean))];
-  const index = mode === "ranked" && query ? fullText(items, query) : null;
+  const index = mode === "ranked" && query ? fullText(items, query, workspace, username) : null;
   const ranked = items.flatMap((item, i) => {
     const { id, title, origin, revision, updated, kind, production, production_id, source, start_s, end_s, observed_at } = item;
     const detail = [item.quote, ...(item.tags ?? []), body(item)].filter(Boolean).join("\n");

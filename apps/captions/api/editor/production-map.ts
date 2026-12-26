@@ -270,13 +270,19 @@ export function productionHistory(versions: Production[], query: Record<string, 
     };
   }
   const targets = query.versions ? query.versions.split(",").map(lookup) : versions;
-  const tracks = new Map(versions.map(p => [p.version.n, usage(p)]));
   const notes = comments.filter(c => (!source || c.version === source.version.n) &&
     (query.comment_id ? c.id === query.comment_id : !c.parentId));
   if (query.comment_id && !notes.length) throw new MapError("No such comment on this selection.");
+  const offset = Number(query.notes_offset ?? 0), limit = Number(query.notes_limit ?? Math.max(notes.length, 1));
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit <= 0)
+    throw new MapError("Give a non-negative notes offset and positive limit.");
+  const page = notes.slice(offset, offset + limit);
+  const tracks = new Map(page.length ? versions.map(p => [p.version.n, usage(p)] as const) : []);
   return {
     versions: versions.map(summary),
-    notes: notes.map(note => ({
+    notes_total: notes.length,
+    notes_next_offset: offset + limit < notes.length ? offset + limit : undefined,
+    notes: page.map(note => ({
       original: note, replies: comments.filter(c => c.parentId === note.id),
       original_responses: versions.find(p => p.version.n === note.version)?.map?.responses?.filter(r => r.comment_id === note.id) ?? [],
       destinations: targets.filter(p => p.version.n !== note.version).map(p => ({
