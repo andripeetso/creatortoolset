@@ -337,6 +337,9 @@ describe("the sound effects, the cut's card, the new clips", () => {
         const b = body as Args;
         return { id: EDIT, name: "Tiny", restored: true, ...(b.rev != null ? { rev: b.rev } : {}), ...(b.reviewVersion != null ? { reviewVersion: b.reviewVersion } : {}) };
       }
+      if (path === `/api/editor/${EDIT}/drafts/v1/range-preview` && method === "POST") {
+        return { id: EDIT, queued: false, filed: false, coverage: { frames: 60 } };
+      }
       if (path === `/api/editor/${EDIT}/drafts/v1/render` && method === "POST") {
         return { id: EDIT, name: "Tiny", step: "preview" };
       }
@@ -358,6 +361,13 @@ describe("the sound effects, the cut's card, the new clips", () => {
     expect(calls.at(-1)).toMatchObject({ path: `/api/editor/${EDIT}/drafts/v1/restore`, method: "POST", body: { rev: 2 } });
     expect(fullRestore).toMatchObject({ draft: "v1", restored: true, queued: true, rev: 2 });
     expect(editorAgentTools.work!("editor_restore", {}, fullRestore)?.card.id).toBe(`cut:${EDIT}:v1`);
+
+    const range = { in_s: 1, out_s: 2, handles_s: 0.5 };
+    const preview = await handler("editor_render")({ edit: EDIT, range }, ctx) as Args;
+    expect(calls.at(-1)).toMatchObject({ path: `/api/editor/${EDIT}/drafts/v1/range-preview`, method: "POST", body: range });
+    expect(preview).toMatchObject({ queued: false, filed: false, coverage: { frames: 60 } });
+    expect(editorAgentTools.work!("editor_render", {}, preview)).toBeNull();
+    await expect(handler("editor_render")({ edit: EDIT, range: null }, ctx)).rejects.toThrow(/range/);
 
     const rendered = (await handler("editor_render")({ edit: EDIT, version: "v1" }, ctx)) as Record<string, unknown>;
     expect(calls.at(-1)).toMatchObject({ path: `/api/editor/${EDIT}/drafts/v1/render`, method: "POST", body: {} });

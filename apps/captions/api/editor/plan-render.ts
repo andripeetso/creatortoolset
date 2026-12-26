@@ -307,19 +307,22 @@ export function atempo(k: number): string[] {
  */
 export const SFX_MIX_CHUNK_SIZE = 24;
 
-function sfxItemsMix(tl: Timeline, items: Item[], files: Record<string, string>, first: number, bed: string): { inputs: string[]; filter: string } {
+function sfxItemsMix(tl: Timeline, items: Item[], files: Record<string, string>, first: number, bed: string, fromFrame = 0): { inputs: string[]; filter: string } {
   const inputs: string[] = [];
   const chains: string[] = [];
   items.forEach((it, k) => {
     const src = tl.sources[it.src]!;
-    inputs.push("-ss", (it.in / src.fps).toFixed(6), "-i", files[it.src]!);
-    const fades = fadeFilter(it, 0, it.len, tl.fps, true).map((f) => `${f},`).join("");
     const spd = typeof it.speed === "number" ? Math.min(1000, safeStretchSpeed(it.speed)) : 1;
+    const skip = Math.max(0, fromFrame - it.rec);
+    const start = it.in + (skip / tl.fps) * src.fps * spd;
+    const len = it.len - skip;
+    inputs.push("-ss", (start / src.fps).toFixed(6), "-i", files[it.src]!);
+    const fades = fadeFilter(it, skip, len, tl.fps, true).map((f) => `${f},`).join("");
     const tempo = spd !== 1 ? atempo(spd) : [];
     const speed = tempo.length ? `${tempo.join(",")},` : "";
-    const gain = gainFilter(it as RenderItem, it.in, src.fps * spd, it.len / tl.fps);
+    const gain = gainFilter(it as RenderItem, start, src.fps * spd, len / tl.fps);
     chains.push(
-      `[${first + k}:a]asetpts=PTS-STARTPTS,${speed}atrim=0:${(it.len / tl.fps).toFixed(6)},${gain ? `${gain},` : ""}${fades}adelay=${Math.max(0, Math.round((it.rec / tl.fps) * 1000))}:all=1,aresample=48000,aformat=channel_layouts=stereo[f${k}]`,
+      `[${first + k}:a]asetpts=PTS-STARTPTS,${speed}atrim=0:${(len / tl.fps).toFixed(6)},${gain ? `${gain},` : ""}${fades}adelay=${Math.max(0, Math.round(((it.rec - fromFrame) / tl.fps) * 1000))}:all=1,aresample=48000,aformat=channel_layouts=stereo[f${k}]`,
     );
   });
   chains.push(`${bed}${items.map((_, k) => `[f${k}]`).join("")}amix=inputs=${items.length + 1}:duration=first:normalize=0[sfxm]`);
@@ -345,20 +348,20 @@ export async function renderChunkedSfxMix(
   bed: string,
   tracks: AnyTrackId[],
   only: (it: Item) => boolean,
-  opts: { tempDir: string; durationS: number; chunkSize?: number; signal?: AbortSignal },
+  opts: { tempDir: string; durationS: number; fromFrame?: number; chunkSize?: number; signal?: AbortSignal },
 ): Promise<{ inputs: string[]; filter: string } | null> {
   const items = tracks.filter((t) => !tl.tracks[t]?.mute).flatMap((t) => tl.tracks[t]?.items ?? []).filter((it) => it.enabled !== false && only(it));
   if (!items.length) return null;
   const chunkSize = Math.max(2, opts.chunkSize ?? SFX_MIX_CHUNK_SIZE);
   if (items.length <= chunkSize) {
-    return sfxItemsMix(tl, items, files, first, bed);
+    return sfxItemsMix(tl, items, files, first, bed, opts.fromFrame);
   }
   const dur = Math.max(0.1, Number.isFinite(opts.durationS) ? opts.durationS : 0.1);
   const submixPaths: string[] = [];
   for (let i = 0; i < items.length; i += chunkSize) {
     if (opts.signal?.aborted) throw new Error("Aborted");
     const chunk = items.slice(i, i + chunkSize);
-    const sub = sfxItemsMix(tl, chunk, files, 1, "[0:a]");
+    const sub = sfxItemsMix(tl, chunk, files, 1, "[0:a]", opts.fromFrame);
     const outWav = path.join(opts.tempDir, `sfx-submix-${submixPaths.length}.wav`);
     const submixArgs = [
       "-f", "lavfi", "-t", dur.toFixed(6), "-i", "anullsrc=r=48000:cl=stereo",

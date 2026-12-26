@@ -790,13 +790,23 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_render",
       description:
-        "Render a version's staged changes in one pass and file it in Review. The black-frame and audio checks run independently of optional AI critique.",
+        "Render a version's staged changes and file it in Review. With range on This Mac, return a local preview MP4 and measured coverage without changing the edit or filing. Reuses matching previews or renders selected tracks. Planned edits need a matching full preview. The full render checks run independently of optional AI critique.",
       inputSchema: {
         type: "object",
         properties: {
           edit,
           version,
           stage: stageArg,
+          range: {
+            type: "object",
+            description: "Timeline seconds. Add handles_s before and after for context. End exclusive, clamped to the cut. No stage or Review filing.",
+            properties: {
+              in_s: { type: "number", minimum: 0 },
+              out_s: { type: "number", exclusiveMinimum: 0 },
+              handles_s: { type: "number", minimum: 0 },
+            },
+            required: ["in_s", "out_s"],
+          },
         },
         required: ["edit"],
       },
@@ -1608,6 +1618,10 @@ export const editorAgentTools: ToolModule = {
       const e = await ctx.json<Edit>(path);
       const draft = a.version ? versionOf(a.version) : (e.drafts.at(-1) ?? "v1");
       if (!e.drafts.includes(draft)) throw new ToolError(`No version ${draft}: the edit's versions are ${e.drafts.join(", ") || "none yet"}.`);
+      if (a.range !== undefined) {
+        if (!a.range || typeof a.range !== "object" || Array.isArray(a.range)) throw new ToolError("Give range.in_s and range.out_s.");
+        return ctx.json<Args>(`${draftOf(path, draft)}/range-preview`, "POST", a.range);
+      }
       const made = await ctx.json<Args>(`${draftOf(path, draft)}/render`, "POST", typeof a.stage === "boolean" ? { stage: a.stage } : {});
       const stage = made.stage === true;
       const p = e.previews?.[draft];

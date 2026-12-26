@@ -103,6 +103,58 @@ beforeAll(async () => {
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("AI Editor preview", () => {
+  it("renders just a handled range, reuses unchanged shots and keeps the draft and Review untouched", async () => {
+    const { previewBounds, rangePreview } = await import("./range-preview");
+    const { previewFile } = await import("./preview");
+    const { existsSync } = await import("node:fs");
+    const t = timeline();
+    expect(previewBounds(t, { in_s: 0.1, out_s: 0.9, handles_s: 1 })).toMatchObject({ start: 0, end: 30 });
+    expect(() => previewBounds(t, { in_s: 1, out_s: 2 })).toThrow(/past/);
+    expect(() => previewBounds(t, { in_s: 0, out_s: 1, handles_s: -1 })).toThrow(/handles/);
+    const edit = (await createEdit("mem-a", { name: "Range", sources: ["ver_a"] }))!;
+    const range = { in_s: 0.4, out_s: 0.6, handles_s: 0.1 };
+    const render = () => rangePreview(edit, "v1", readDraft(edit.id, "v1")!, range);
+    // A disconnected shot outside the range is never read. Sound enters two frames after the cut.
+    t.sources.away = { ...t.sources.ver_a!, versionId: "away" };
+    t.tracks.V1.items.push({ src: "away", rec: 30, in: 0, len: 30 });
+    t.tracks.A1.items = [];
+    t.tracks.A2.items = [{ src: "ver_a", in: 0, rec: 17, len: 12 }];
+    await saveDraft(edit.id, "v1", { timeline: t, notes: ["unchanged"] });
+    const rev = readDraft(edit.id, "v1")!.rev;
+    const old = process.env.CT_LOCAL;
+    try {
+      process.env.CT_LOCAL = "1";
+      const first = await render();
+      expect(first).toMatchObject({
+        basis: "timeline", revision: rev, queued: false, filed: false,
+        coverage: { in_s: 0.3, out_s: 0.7, frames: 12, has_audio: true },
+        segments: [{ start: 9, end: 15, reused: false }, { start: 15, end: 21, reused: false }],
+      });
+      expect(loud(first.path, 0.02, 0.18)).toBeLessThan(0.001);
+      expect(loud(first.path, 0.3, 0.37)).toBeGreaterThan(0.01);
+      expect((await render()).segments.every(s => s.reused)).toBe(true);
+      expect(readDraft(edit.id, "v1")?.rev).toBe(rev);
+      expect(readStep(edit.id, "review")).toBeNull();
+      expect(existsSync(previewFile(edit.id, "v1"))).toBe(false);
+      t.tracks.V1.items[1]!.zoom = 1.25;
+      await saveDraft(edit.id, "v1", { timeline: t, notes: [] });
+      expect((await render()).segments.map(s => s.reused)).toEqual([true, false]);
+      Object.assign(t.tracks.V1.items[1]!, { trans: { type: "dissolve", at: "center", len: 6 } });
+      await saveDraft(edit.id, "v1", { timeline: t, notes: [] });
+      const dissolve = await render();
+      expect(dissolve.segments).toEqual([{ start: 9, end: 21, reused: false }]);
+      expect(Number(ffprobe(dissolve.path, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(12);
+      t.tracks.V1.items.pop();
+      delete t.sources.away;
+      await saveDraft(edit.id, "v1", { timeline: t, notes: [] });
+      await renderPreview(t, { ver_a: fixture }, previewFile(edit.id, "v1"));
+      expect(await render()).toMatchObject({ basis: "matching_preview", mix: "full_preview", segments: [], coverage: { frames: 12 } });
+    } finally {
+      if (old === undefined) delete process.env.CT_LOCAL;
+      else process.env.CT_LOCAL = old;
+    }
+  }, 60_000);
+
 
   it("renders as long as the timeline to the frame, and a punched-in shot differs from the same frames wide", async () => {
     const out = path.join(dir, "render.mp4");

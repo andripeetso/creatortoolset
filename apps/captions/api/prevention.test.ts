@@ -44,7 +44,7 @@ const DECODERS: Record<string, string> = {
   "api/editor/mediapipe.ts": "mayRunHere (placeOf)",
   "api/editor/plan-render.ts": "mayRunHere (placeOf)",
   "api/editor/plan.ts": "mayRunHere (placeOf)",
-  "api/editor/preview.ts": "mayRunHere (placeOf: preview on a computer)",
+  "api/editor/preview.ts": "mayRunHere (placeOf: preview on a computer), local range previews on This Mac via editor/routes.ts",
   "api/editor/speakers.ts": "mayRunHere (placeOf)",
   "api/editor/subject-engine.ts": "mayRunHere (placeOf); unverified",
   "api/editor/subject.ts": "mayRunHere (placeOf); unverified",

@@ -1870,6 +1870,23 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
   });
 });
 
+/** Local excerpt of the current cut. A separate endpoint keeps bad range requests out of the filing queue. */
+editorApp.post("/:id/drafts/:name/range-preview", async (c) => {
+  const r = await load(c, true);
+  if (!r) return notFound(c);
+  if (serverKind() !== "mac") return c.json({ error: "Range previews run on This Mac.", code: "forbidden" }, 403);
+  const name = c.req.param("name");
+  const d = readDraft(r.e.id, name);
+  if (!d) return notFound(c);
+  if (isSymbolicUnmaterialized(d.symbolic)) return c.json({ error: "Materialize this cut into tracks first.", code: "SYMBOLIC_DRAFT" }, 409);
+  try {
+    const { rangePreview } = await import("./range-preview");
+    return c.json(await rangePreview(r.e, name, d, await body(c), c.req.raw.signal));
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err), code: "invalid" }, 400);
+  }
+});
+
 /** Renders a staged version (after `render: false` on /cut, /cards or /restore): queues `cards` if undrawn cards await drawing, else `post`. */
 editorApp.post("/:id/drafts/:name/render", async (c) => {
   const r = await load(c, true);

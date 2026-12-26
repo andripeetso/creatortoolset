@@ -1594,6 +1594,27 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
     expect(readCards(id, "v1")?.done).toBe(false);
   });
 
+  it("keeps range previews local, authorized and separate from the render queue", async () => {
+    const { id } = await json<{ id: string }>(create("maker", ["ver_a1"]));
+    settle(id);
+    await saveDraft(id, "v1", { timeline: sampleTl(120), notes: [] });
+    const url = `/api/editor/${id}/drafts/v1/range-preview`;
+    const range = { in_s: 0.25, out_s: 0.5 };
+    const previous = process.env.CT_SERVER;
+    try {
+      process.env.CT_SERVER = "server";
+      expect((await call("maker", "POST", url, range)).status).toBe(403);
+      process.env.CT_SERVER = "mac";
+      expect((await call("other", "POST", url, range)).status).toBe(404);
+      expect((await call("maker", "POST", url, {})).status).toBe(400);
+      expect(queuedKinds(id)).toEqual([]);
+      expect(readDraft(id, "v1")?.due).toBeUndefined();
+    } finally {
+      if (previous === undefined) delete process.env.CT_SERVER;
+      else process.env.CT_SERVER = previous;
+    }
+  });
+
   it("POST /render supports stage: true (due: 1) for round-1 self-fix staging while keeping manual renders non-blocking (REM-20)", async () => {
     const { id } = await json<{ id: string }>(create("maker", ["ver_a1"]));
     settle(id);
