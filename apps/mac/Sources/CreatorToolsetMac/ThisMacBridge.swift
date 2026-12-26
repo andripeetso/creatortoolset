@@ -217,9 +217,16 @@ extension Shell {
         if DownloadLocation.isMoving { return ["path": NSNull(), "error": "Your downloads are being moved. Try again in a minute."] }
         // the cache's files come along first (a kept proxy may be the only copy); the new folder is kept only once they are there
         let from = DownloadLocation.path()
-        let moves = from.map { [(URL(fileURLWithPath: $0), url)] } ?? cacheRoots(into: url.path)
         do {
-            for (root, to) in moves { try ProxyCacheMove.move(from: root, to: to) }
+            let roots = cacheRoots(into: url.path)
+            if let from {
+                let servers = roots.map { $0.1.lastPathComponent } + ProxyCache.relays().map { $0.lastPathComponent }
+                try ProxyCacheMove.changeLocation(from: URL(fileURLWithPath: from), to: url, servers: Set(servers))
+            } else {
+                try ProxyCacheMove.move(roots: roots)
+            }
+        } catch ProxyCacheMoveError.conflict(let name) {
+            return ["path": NSNull(), "error": "The other folder has a different copy of \(name). Both files were kept. Choose another folder or resolve the conflict first."]
         } catch ProxyCacheMoveError.noSpace(let needed, let free) {
             return ["path": NSNull(), "error": "That disk has \(workBytes(free)) free; the downloads need \(workBytes(needed))."]
         } catch ProxyCacheMoveError.inside {

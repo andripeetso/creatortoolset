@@ -421,6 +421,62 @@ final class ProxyCacheTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: old.appendingPathComponent("vk.mp4").path))
     }
 
+    func testChangingDownloadLocationOnlyMovesKnownCachesAndPreservesConflicts() throws {
+        let base = ProcessInfo.processInfo.environment["CT_SCRATCH_DIR"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.temporaryDirectory
+        let work = base.appendingPathComponent("proxy-move-tests/\(UUID().uuidString)", isDirectory: true)
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: work) }
+        let old = work.appendingPathComponent("old"), new = work.appendingPathComponent("new")
+        func put(_ root: URL, _ name: String, _ text: String = "mine") throws {
+            let file = root.appendingPathComponent(name)
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(text.utf8).write(to: file)
+        }
+        let personal = ["notes.txt", "trip/tiny/v.mp4", "studio/tiny/notes.txt", "studio/tiny/trip/home.mp4"]
+        for name in personal { try put(old, name) }
+        let version = "studio/tiny/v.original"
+        try put(old, version)
+        try put(new, version, "different")
+        try put(old, "other/tiny/v.mp4")
+        func change() throws {
+            try ProxyCacheMove.changeLocation(from: old, to: new, servers: ["studio", "other"], free: { _ in 1024 })
+        }
+        XCTAssertThrowsError(try change()) { error in
+            XCTAssertEqual(error as? ProxyCacheMoveError, .conflict("tiny/v.original"))
+        }
+        XCTAssertEqual(try Data(contentsOf: old.appendingPathComponent(version)), Data("mine".utf8))
+        XCTAssertEqual(try Data(contentsOf: new.appendingPathComponent(version)), Data("different".utf8))
+        XCTAssertTrue(fm.fileExists(atPath: old.appendingPathComponent("other/tiny/v.mp4").path))
+        try fm.removeItem(at: new.appendingPathComponent(version))
+        try change()
+        XCTAssertTrue(fm.fileExists(atPath: new.appendingPathComponent("other/tiny/v.mp4").path))
+        XCTAssertTrue(fm.fileExists(atPath: new.appendingPathComponent(version).path))
+        for name in personal {
+            XCTAssertTrue(fm.fileExists(atPath: old.appendingPathComponent(name).path))
+            XCTAssertFalse(fm.fileExists(atPath: new.appendingPathComponent(name).path))
+        }
+    }
+
+    func testAChangedDestinationCannotDeleteTheOnlyCopy() throws {
+        let base = ProcessInfo.processInfo.environment["CT_SCRATCH_DIR"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.temporaryDirectory
+        let work = base.appendingPathComponent("proxy-move-tests/\(UUID().uuidString)", isDirectory: true)
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: work) }
+        let from = work.appendingPathComponent("old"), to = work.appendingPathComponent("new")
+        let name = "tiny/v.mp4"
+        for root in [from, to] {
+            try fm.createDirectory(at: root.appendingPathComponent("tiny"), withIntermediateDirectories: true)
+            try Data("same".utf8).write(to: root.appendingPathComponent(name))
+        }
+        try Data("copy".utf8).write(to: from.appendingPathComponent("tiny/other.original"))
+        XCTAssertThrowsError(try ProxyCacheMove.move(from: from, to: to, free: { _ in
+            try? Data("different".utf8).write(to: to.appendingPathComponent(name))
+            return 1024
+        }))
+        XCTAssertEqual(try Data(contentsOf: from.appendingPathComponent(name)), Data("same".utf8))
+        XCTAssertEqual(try Data(contentsOf: to.appendingPathComponent(name)), Data("different".utf8))
+    }
+
     /// Moving into a folder that has its own cache (its disk came back): the worker's lists are joined, never one dropped
     /// (kept.json protects proxies made here from the size limit), a version already there wins and its copy goes, a
     /// download still being written stays, and a folder inside the one it moves from is refused.
@@ -436,7 +492,7 @@ final class ProxyCacheTests: XCTestCase {
         try Data(#"{"a":{"w":1,"h":1},"b":{"skip":true}}"#.utf8).write(to: from.appendingPathComponent("made.json"))
         try Data(#"{"a":{"w":2,"h":2}}"#.utf8).write(to: to.appendingPathComponent("made.json"))
         try Data("new".utf8).write(to: from.appendingPathComponent("v_new.mp4"))
-        try Data("dup".utf8).write(to: from.appendingPathComponent("v_old.mp4"))
+        try Data("old".utf8).write(to: from.appendingPathComponent("v_old.mp4"))
         try Data("old".utf8).write(to: to.appendingPathComponent("v_old.mp4"))
         try Data("going".utf8).write(to: from.appendingPathComponent("v_live.mp4.part"))
 

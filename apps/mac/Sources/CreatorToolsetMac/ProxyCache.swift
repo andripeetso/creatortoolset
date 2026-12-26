@@ -204,6 +204,7 @@ enum ProxyCacheMoveError: Error, Equatable {
     case noSpace(needed: Int64, free: Int64)
     /// the new folder is inside the one it moves from: it would sink a level deeper on every move
     case inside
+    case conflict(String)
 }
 
 /// A Download location change (UNIFIED-PRD M15): the cache's files move to the new folder, kept ones too (a kept proxy
@@ -213,10 +214,22 @@ enum ProxyCacheMove {
         (try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
     }
 
-    /// Every file in a folder, at any depth.
+    /// Only the worker's account files, even if the chosen location also holds personal footage.
     private static func files(_ root: URL) -> [URL] {
-        (FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey])?.allObjects as? [URL] ?? [])
-            .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        guard let entries = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys) else { return [] }
+        return entries.compactMap { item -> URL? in
+            guard let file = item as? URL, let info = try? file.resourceValues(forKeys: Set(keys)),
+                  info.isRegularFile == true, info.isSymbolicLink != true else { return nil }
+            let parts = file.pathComponents.dropFirst(root.pathComponents.count)
+            let name = file.lastPathComponent
+            if parts.count == 2, lists.contains(name) { return file }
+            let ext = file.pathExtension == "part" ? file.deletingPathExtension().pathExtension : file.pathExtension
+            if parts.count == 2, ext == "mp4" || ext == "original" { return file }
+            if parts.count == 3, [".segments", ".reviews"].contains(file.deletingLastPathComponent().lastPathComponent),
+               ext == "mov" || ext == "mp4" { return file }
+            return nil
+        }
     }
 
     /// The bytes of every file in a folder.
@@ -228,45 +241,90 @@ enum ProxyCacheMove {
     /// made here (kept.json: the only copy) would lose its protection from the size limit.
     static let lists = ["kept.json", "offline.json", "made.json"]
 
+    /// A chosen folder belongs to the user. Only the known servers' subfolders are cache roots.
+    static func changeLocation(from: URL, to: URL, servers: Set<String>, free: (URL) -> Int64? = freeSpace) throws {
+        let source = from.resolvingSymlinksInPath(), destination = to.resolvingSymlinksInPath()
+        guard source.path != destination.path else { return }
+        guard !destination.path.hasPrefix(source.path + "/") else { throw ProxyCacheMoveError.inside }
+        let roots = servers.map { (source.appendingPathComponent($0), destination.appendingPathComponent($0)) }
+        try move(roots: roots, free: free)
+    }
+
     /// `busy`: a file left where it is this time (a download still being written).
     static func move(from: URL, to: URL, free: (URL) -> Int64? = freeSpace, busy: (URL) -> Bool = { _ in false }) throws {
-        guard from.standardizedFileURL.path != to.standardizedFileURL.path else { return }
-        guard !to.resolvingSymlinksInPath().path.hasPrefix(from.resolvingSymlinksInPath().path + "/") else { throw ProxyCacheMoveError.inside }
+        try move(roots: [(from, to)], free: free, busy: busy)
+    }
+
+    /// Check every server before moving the first file. All destinations share one download location.
+    static func move(roots: [(URL, URL)], free: (URL) -> Int64? = freeSpace, busy: (URL) -> Bool = { _ in false }) throws {
         let fm = FileManager.default
-        // the enumerator returns real paths (/var → /private/var), so the base is resolved too, or the relative paths come out wrong
-        let root = from.resolvingSymlinksInPath()
-        let files = files(root).filter { !busy($0) }
-        let needed = files.reduce(Int64(0)) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
-        try fm.createDirectory(at: to, withIntermediateDirectories: true)
-        let have = free(to) ?? 0
-        guard needed == 0 || have >= needed else { throw ProxyCacheMoveError.noSpace(needed: needed, free: have) }
-        for file in files {
-            let rel = String(file.resolvingSymlinksInPath().path.dropFirst(root.path.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let target = to.appendingPathComponent(rel)
-            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if !fm.fileExists(atPath: target.path) {
-                try fm.moveItem(at: file, to: target)
-            } else if lists.contains(file.lastPathComponent) {
-                try merge(file, into: target)
-                try fm.removeItem(at: file)
-            } else {
-                // the same version is already there (the target's copy wins, never overwritten): this one goes
-                try fm.removeItem(at: file)
+        var moves: [(URL, URL)] = [], duplicates: [(URL, URL)] = []
+        var needed: Int64 = 0
+        var spaceAt: URL?
+        var seen = Set<String>()
+        for (from, to) in roots {
+            let root = from.resolvingSymlinksInPath(), dest = to.resolvingSymlinksInPath()
+            guard root.path != dest.path, seen.insert(root.path).inserted else { continue }
+            if let id = try? root.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
+               let other = try? dest.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
+               id.isEqual(other) { continue }
+            guard !dest.path.hasPrefix(root.path + "/") else { throw ProxyCacheMoveError.inside }
+            guard (try? from.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true,
+                  (try? to.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else {
+                throw ProxyCacheMoveError.conflict(from.lastPathComponent)
             }
+            for file in files(root) where !busy(file) {
+                let rel = String(file.path.dropFirst(root.path.count + 1))
+                let target = dest.appendingPathComponent(rel)
+                guard target.resolvingSymlinksInPath().path == target.path else { throw ProxyCacheMoveError.conflict(rel) }
+                if !fm.fileExists(atPath: target.path) {
+                    needed += Int64(try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+                    spaceAt = dest
+                    moves.append((file, target))
+                } else {
+                    if lists.contains(file.lastPathComponent) {
+                        _ = try mergedList(file, target)
+                    } else if !fm.contentsEqual(atPath: file.path, andPath: target.path) {
+                        throw ProxyCacheMoveError.conflict(rel)
+                    }
+                    duplicates.append((file, target))
+                }
+            }
+        }
+        if let to = spaceAt, needed > 0 {
+            try fm.createDirectory(at: to, withIntermediateDirectories: true)
+            let have = free(to) ?? 0
+            guard have >= needed else { throw ProxyCacheMoveError.noSpace(needed: needed, free: have) }
+        }
+        for (file, target) in moves {
+            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.moveItem(at: file, to: target)
+        }
+        // A large copy can take minutes. Check the destination again before deleting its source.
+        for (file, target) in duplicates {
+            guard target.resolvingSymlinksInPath().path == target.path else { throw ProxyCacheMoveError.conflict(file.lastPathComponent) }
+            if lists.contains(file.lastPathComponent) {
+                try mergedList(file, target).write(to: target, options: .atomic)
+            } else if !fm.contentsEqual(atPath: file.path, andPath: target.path) {
+                throw ProxyCacheMoveError.conflict(file.lastPathComponent)
+            }
+            try fm.removeItem(at: file)
         }
     }
 
     /// A list (ids) or made.json (id → size) joined into the target's: the target's entries win.
-    static func merge(_ file: URL, into target: URL) throws {
+    private static func mergedList(_ file: URL, _ target: URL) throws -> Data {
         let read = { (u: URL) in (try? Data(contentsOf: u)).flatMap { try? JSONSerialization.jsonObject(with: $0) } }
         let merged: Any
         switch (read(file), read(target)) {
-        case let (a as [String], b as [String]): merged = b + a.filter { !b.contains($0) }
-        case let (a as [String: Any], b as [String: Any]): merged = a.merging(b) { _, theirs in theirs }
-        case let (a?, nil): merged = a
-        default: return
+        case let (a as [String], b as [String]) where file.lastPathComponent != "made.json":
+            let existing = Set(b)
+            merged = b + a.filter { !existing.contains($0) }
+        case let (a as [String: Any], b as [String: Any]) where file.lastPathComponent == "made.json":
+            merged = a.merging(b) { _, theirs in theirs }
+        default: throw ProxyCacheMoveError.conflict(file.lastPathComponent)
         }
-        try JSONSerialization.data(withJSONObject: merged).write(to: target, options: .atomic)
+        return try JSONSerialization.data(withJSONObject: merged)
     }
 }
 
