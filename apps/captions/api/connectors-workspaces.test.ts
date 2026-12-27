@@ -10,6 +10,7 @@ process.env.DATA_DIR = mkdtempSync(path.join(tmpdir(), "connector-workspaces-"))
 process.env.META_APP_ID = "app";
 process.env.META_APP_SECRET = "secret";
 const { connectorsApp, connectorsCallbackApp } = await import("./connectors");
+const platforms = await import("./lib/connectors/platforms");
 const { dropConnectors, findAccount, patchAccount, saveAccounts } = await import("./lib/connectors/store");
 const { checkLinkedPages, readyToPublish } = await import("./lib/connectors/linked-page");
 const { inRequestWorkspace } = await import("./lib/workspace-scope");
@@ -27,6 +28,9 @@ app.route("/api/connectors", connectorsApp);
 app.route("/api/instagram", (await import("./instagram")).instagramApp);
 
 beforeEach(() => {
+  // Sign-ins also start a background analytics pull. Keep those requests out of
+  // the next test's fetch spy. The platform tests exercise the actual readers.
+  vi.spyOn(platforms, "pullAccount").mockResolvedValue({ stats: {}, posts: [] });
   dropConnectors(owner);
   for (const id of ["north", "south"]) writeFileSync(path.join(projects, id + ".json"), JSON.stringify({ id, name: id, owner }));
   vi.stubGlobal("fetch", async (url: string | URL) => {
