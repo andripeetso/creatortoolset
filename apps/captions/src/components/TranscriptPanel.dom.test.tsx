@@ -17,6 +17,9 @@ vi.mock("@/lib/refine", () => ({
   aiStatus: aiStatusMock,
 }));
 
+// Keep transcript renders independent of the switcher's API key fetch.
+vi.mock("./settings/JobAiPicker", () => ({ JobAiSwitcher: () => null }));
+
 vi.mock("@/lib/providers", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/providers")>();
   return {
@@ -62,6 +65,70 @@ afterEach(() => {
   providersState.data = null;
   aiStatusMock.mockClear();
   vi.useRealTimers();
+});
+
+async function renderTranscript(rows: Cue[], currentTime: number) {
+  useStudio.setState({
+    cues: rows,
+    words: rows.flatMap((c) => c.words),
+    currentTime,
+    playing: false,
+  });
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  await act(async () => root.render(<TranscriptPanel />));
+  const editor = host.querySelector<HTMLElement>("[contenteditable='true']")!;
+  const highlighted = (selector: string) =>
+    Array.from(editor.querySelectorAll(selector), (el) => el.textContent?.trim());
+  return { root, editor, highlighted };
+}
+
+it("tracks overlapping, unsorted lines across seeks and respects the word grace period", async () => {
+  const overlap = {
+    id: 3,
+    start: 0.5,
+    end: 3,
+    words: [{ id: 5, text: "Also", start: 0.5, end: 3 }],
+  };
+  const { root, editor, highlighted } = await renderTranscript([cues[1], overlap, cues[0]], 11);
+  const scroll = vi.spyOn(editor, "scrollTo");
+  Object.defineProperty(editor.children[2], "offsetTop", { value: 120 });
+
+  act(() => useStudio.setState({ currentTime: 1.05, playing: true }));
+  expect(highlighted(".cue-line-active")).toEqual(["Also", "First line"]);
+  expect(highlighted(".word-active")).toEqual(["Also", "First", "line"]);
+  expect(scroll).toHaveBeenCalledWith({ top: 120, behavior: "smooth" });
+  const inactive = vi.spyOn(editor.children[0] as HTMLElement, "dataset", "get");
+  act(() => useStudio.setState({ currentTime: 1.06 }));
+  expect(highlighted(".word-active")).toEqual(["Also", "line"]);
+  act(() => useStudio.setState({ currentTime: 2 }));
+  expect(highlighted(".cue-line-active")).toEqual(["Also"]);
+  expect(highlighted(".word-active")).toEqual(["Also"]);
+  act(() => useStudio.setState({ currentTime: 5, playing: false }));
+  expect(highlighted(".cue-line-active, .word-active")).toEqual([]);
+  expect(inactive).not.toHaveBeenCalled();
+  await act(async () => root.unmount());
+});
+
+it("follows replacement lines during live edits and resets timings on rebuild", async () => {
+  vi.useFakeTimers();
+  const { root, editor, highlighted } = await renderTranscript(cues, 0.5);
+  const replacement = editor.children[0].cloneNode(true) as HTMLElement;
+  replacement.dataset.start = "1";
+  editor.children[0].replaceWith(replacement);
+  act(() => {
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  act(() => useStudio.setState({ currentTime: 0.75 }));
+  expect(highlighted(".cue-line-active, .word-active")).toEqual([]);
+  act(() => useStudio.setState({ currentTime: 1.5 }));
+  expect(highlighted(".word-active")).toEqual(["line"]);
+
+  act(() => useStudio.setState({ cues: [...cues].reverse(), currentTime: 0.5 }));
+  expect(highlighted(".word-active")).toEqual(["First"]);
+  act(() => useStudio.setState({ currentTime: 10 }));
+  expect(highlighted(".word-active")).toEqual(["all"]);
+  await act(async () => root.unmount());
 });
 
 it("marks the transcript panel data-no-ask and preserves scroll + word highlight after correcting a word", async () => {
