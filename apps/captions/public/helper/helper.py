@@ -1235,7 +1235,30 @@ def rel_ok(rel):
     return isinstance(rel, str) and 0 < len(rel) <= 1000 and not re.search(r"[\0\n\r\\]", rel) and not rel.startswith("/") and all(s not in ("", ".", "..") for s in rel.split("/"))
 
 
-def real(root, rel, make=False):
+def disk_name(parent, name, indexes):
+    """First NFC match in listing order. Only a check reuses listings, and only while the folder is unchanged."""
+    key = nfc(name)
+    if indexes is not None:
+        try:
+            st = os.stat(parent)
+        except OSError:
+            indexes.pop(parent, None)
+            indexes = None  # A share may still allow a listing.
+    if indexes is None:
+        return next((x for x in os.listdir(parent) if nfc(x) == key), name)
+
+    stamp = (st.st_dev, st.st_ino, st.st_mtime_ns)
+    cached = indexes.get(parent)
+    if cached and cached[0] == stamp:
+        return cached[1].get(key, name)
+    names = {}
+    for x in os.listdir(parent):
+        names.setdefault(nfc(x), x)
+    indexes[parent] = (stamp, names)
+    return names.get(key, name)
+
+
+def real(root, rel, make=False, *, indexes=None):
     """`rel` in `root` as the disk names it (each name compared in NFC: an NFD name there is the same name). With `make`,
     its missing folders are made one at a time (os.mkdir), so `root` itself is never made."""
     p, parts = root, rel.split("/")
@@ -1243,9 +1266,10 @@ def real(root, rel, make=False):
         q = os.path.join(p, s)
         if not os.path.lexists(q):
             try:
-                q = next((os.path.join(p, x) for x in os.listdir(p) if nfc(x) == nfc(s)), q)
+                q = os.path.join(p, disk_name(p, s, None if make else indexes))
             except OSError:
-                pass
+                if indexes is not None:
+                    indexes.pop(p, None)
             if make and i < len(parts) - 1 and not os.path.lexists(q):
                 os.mkdir(q)
         p = q
@@ -1586,8 +1610,10 @@ def sweep(root, device, keep=None):
 def copy_check(folder, m):
     """op "check": each file the marker `m` lists still there at its size; the gone ones leave the marker and are reported."""
     sweep(folder.root, folder.device)
-    gone = [k for k, f in m["files"].items() if size_of(real(folder.root, f["rel"])) != f["size"]]
+    indexes = {}
+    gone = [k for k, f in m["files"].items() if size_of(real(folder.root, f["rel"], indexes=indexes)) != f["size"]]
     if gone:
+        indexes.clear()  # Release the listings before reading the marker again.
         folder.save({k: None for k in gone})
     return gone
 
