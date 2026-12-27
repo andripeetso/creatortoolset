@@ -23,7 +23,7 @@ process.env.DATA_DIR = dir;
 process.env.LIBRARY_SCRATCH_DIR = path.join(dir, "scratch");
 delete process.env.APP_SECRET;
 delete process.env.GEMINI_API_KEY;
-const { blobs, libraryDb } = await import("./db");
+const { blobs, libraryDb, newLibrarySettings } = await import("./db");
 const { tick } = await import("./worker");
 const { searchLibrary, assetDetail } = await import("./search");
 const { queueLook, WATCH_LABEL } = await import("./shots");
@@ -331,6 +331,30 @@ describe("in the look job", () => {
       expect(askedWatch.has(v)).toBe(false);
     } finally {
       libraryDb().prepare(`UPDATE libraries SET settings = json_remove(settings, '$.timeline') WHERE id = 'lib_t'`).run();
+    }
+  });
+
+  it("skips the full timeline sweep when only an empty library has timelines on", async () => {
+    const d = libraryDb();
+    saveMyKey("local", "GEMINI_API_KEY", "gk-test");
+    d.exec("SAVEPOINT idle");
+    const prepare = vi.spyOn(d, "prepare");
+    try {
+      const { v } = await seed("idle");
+      d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_t', ?, 'look', 'done', 'local')").run(v);
+      d.prepare("UPDATE libraries SET settings = json_set(settings, '$.timeline', 0) WHERE id = 'lib_t'").run();
+      d.prepare("INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('empty', 'local', 'Empty', 'local', ?, 1)").run(newLibrarySettings());
+      prepare.mockClear();
+      expect(sweepWatch(d, () => true)).toBe(false);
+      expect(prepare).toHaveBeenCalledTimes(1);
+      const plan = d.prepare(`EXPLAIN QUERY PLAN ${prepare.mock.calls[0]![0]}`).all();
+      expect(plan.map((row) => row.detail).join(" ")).toContain("idx_versions_pre_epoch");
+
+      d.prepare("UPDATE libraries SET settings = json_remove(settings, '$.timeline') WHERE id = 'lib_t'").run();
+      expect(sweepWatch(d, (id) => id === v)).toBe(true);
+    } finally {
+      prepare.mockRestore();
+      d.exec("ROLLBACK TO idle; RELEASE idle");
     }
   });
 

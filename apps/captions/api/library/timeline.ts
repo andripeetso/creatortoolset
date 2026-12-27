@@ -825,9 +825,10 @@ function askSoon(db: DatabaseSync, versionId: string): void {
  */
 export function sweepWatch(db: DatabaseSync, queueLook: (versionId: string, actor: string) => boolean, now = Date.now()): boolean {
   if (watchesFull(false) && watchesFull(true)) return false;
-  // Skip the joins only when neither AUTO nor PRESSED can match. Even without a press, PRESSED_AT defaults
-  // to -1, so check the normally empty idx_versions_pre_epoch for versions that old.
-  const possible = db.prepare(`SELECT 1 FROM libraries l WHERE ${TIMELINES_ON} OR ${ASKED_AT} IS NOT NULL
+  // New workspaces can have empty libraries with timelines on. Only assets visible to WANTS count.
+  // Without a press, PRESSED_AT defaults to -1, so check idx_versions_pre_epoch for versions that old.
+  const possible = db.prepare(`SELECT 1 FROM libraries l WHERE (${TIMELINES_ON} OR ${ASKED_AT} IS NOT NULL)
+    AND EXISTS (SELECT 1 FROM assets a WHERE a.library_id = l.id AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL)
     UNION ALL SELECT 1 FROM asset_versions WHERE created_at <= -1 LIMIT 1`).get();
   if (!possible) {
     sweepFrom = 0;
