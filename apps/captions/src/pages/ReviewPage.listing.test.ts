@@ -63,6 +63,29 @@ describe("Review's folders view listing", () => {
     expect(names(reviewListing(assets, projects, { project: "new", done: false, q: "", sort: "recent" }))).toEqual(["Roll B", "Roll A"]);
   });
 
+  it("matches a direct scan for tied activity, reopened videos and missing folders", () => {
+    const list = [
+      video("a", "Take 2", 1, "old"),
+      video("b", "Take 10", 9, "new"),
+      { ...video("c", "TAKE 2", 9, "old", true), versions: [{ createdAt: 2 } as A["versions"][number]] },
+      video("d", "Take 1", 8, "old", true),
+    ];
+    const at = { done: false, q: "", sort: "recent" } as const;
+    for (const folders of [projects, projects.slice(1), []]) {
+      const members = (p: P) => list.filter((a) => a.projectId === p.id);
+      const latest = (p: P) => Math.max(p.createdAt, ...members(p).map((a) => a.updatedAt ?? a.createdAt));
+      const top = reviewListing(list, folders, at);
+      expect(top.projects).toEqual([...folders].sort((x, y) => latest(y) - latest(x)));
+      expect(top.videos).toEqual(list.filter((a) => a.id !== "d" && !folders.some((p) => p.id === a.projectId)));
+      for (const p of projects) {
+        expect(reviewListing(list, folders, { ...at, project: p.id }).videos).toEqual(folders.includes(p) ? members(p) : []);
+      }
+    }
+    // The two equivalent names keep their server order. The manual mark on c predates its latest version.
+    const sorted = reviewListing(list, projects, { ...at, project: "old", sort: "name" });
+    expect(sorted.videos?.map((a) => a.id)).toEqual(["a", "c", "d"]);
+  });
+
   it("a search at the top level finds videos inside projects too, and projects by name", () => {
     expect(names(reviewListing(assets, projects, { done: false, q: "bath", sort: "recent" }))).toEqual(["[Bath time tips]", "Bath clip"]);
     expect(names(reviewListing(assets, projects, { done: false, q: "roll", sort: "recent" }))).toEqual(["[Rolling practice]", "Roll B"]);

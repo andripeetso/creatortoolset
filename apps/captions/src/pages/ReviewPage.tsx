@@ -98,6 +98,7 @@ type Act = (change: Promise<unknown>, now?: Now, undo?: Undo) => void;
 const DRAG = "application/x-review-asset";
 const STATUSES = Object.keys(APPROVAL) as Approval[];
 const NONE: ReadonlySet<string> = new Set();
+const NO_PROJECTS: ReviewProject[] = [];
 
 /** Mark videos Finished or back In progress by hand (Review's tabs); `act`'s arguments. */
 const markFinished = (list: ReviewAsset[], finished: boolean): Parameters<Act> => {
@@ -149,8 +150,49 @@ const activeAt = (a: ReviewAsset) => a.updatedAt ?? a.createdAt;
 
 /** A video turned down: out of In progress and Finished, kept under Rejected. */
 const isRejected = (a: ReviewAsset) => a.approval.status === "rejected";
-/** Nothing left to do on it: finished, or turned down. A project of only such videos is a finished one. */
-const putAway = (a: ReviewAsset) => isFinished(a) || isRejected(a);
+const isReady = (a: ReviewAsset) => a.versions.at(-1)?.status === "ready";
+
+type ReviewFolder = {
+  assets: ReviewAsset[];
+  covers: ReviewAsset[];
+  activeAt: number;
+  finished: number;
+  inProgress: number;
+};
+
+// Rejected videos can put a project on Finished, but only manual marks count on its card.
+const folderDone = (folder: ReviewFolder) => folder.assets.length > 0 && folder.inProgress === 0;
+
+function reviewIndex(assets: ReviewAsset[] | null, projects: ReviewProject[]) {
+  const folders = new Map<string, ReviewFolder>();
+  for (const p of projects) {
+    folders.set(p.id, { assets: [], covers: [], activeAt: p.createdAt, finished: 0, inProgress: 0 });
+  }
+  const loose: ReviewAsset[] = [];
+  const rejected: ReviewAsset[] = [];
+  const finished = new Set<ReviewAsset>();
+  let doneCount = 0;
+  for (const a of assets ?? []) {
+    const done = isFinished(a);
+    const turnedDown = isRejected(a);
+    if (done) finished.add(a);
+    if (turnedDown) rejected.push(a);
+    const folder = a.projectId && folders.get(a.projectId);
+    if (!folder) {
+      // A video whose project is gone shows at the top level.
+      loose.push(a);
+      if (done && !turnedDown) doneCount++;
+      continue;
+    }
+    folder.assets.push(a);
+    folder.activeAt = Math.max(folder.activeAt, activeAt(a));
+    if (done) folder.finished++;
+    else if (!turnedDown) folder.inProgress++;
+    if (folder.covers.length < 4 && isReady(a)) folder.covers.push(a);
+  }
+  for (const folder of folders.values()) if (folderDone(folder)) doneCount++;
+  return { folders, loose, rejected, finished, doneCount };
+}
 
 /**
  * What the folders view lists: the projects (top level only) and the videos, for the tab (`done`: Finished;
@@ -165,27 +207,27 @@ export function reviewListing(
   assets: ReviewAsset[] | null,
   projects: ReviewProject[],
   at: { project?: string; done: boolean; rejected?: boolean; q: string; sort: ReviewSort },
+  index = reviewIndex(assets, projects),
 ): { projects: ReviewProject[]; videos: ReviewAsset[] | null } {
-  const ids = new Set(projects.map((p) => p.id));
-  const folderOf = (a: ReviewAsset) => (a.projectId && ids.has(a.projectId) ? a.projectId : undefined);
+  const { folders, loose, rejected, finished } = index;
   const hit = (name: string) => !at.q || name.toLowerCase().includes(at.q);
-  const inside = (p: ReviewProject) => assets?.filter((a) => folderOf(a) === p.id) ?? [];
-  const finished = (p: ReviewProject) => inside(p).length > 0 && inside(p).every(putAway);
-  const projectAt = (p: ReviewProject) => Math.max(p.createdAt, ...inside(p).map(activeAt));
-  const rank = (a: ReviewAsset) => (isRejected(a) ? 2 : isFinished(a) ? 1 : 0);
-  const tab = (a: ReviewAsset) => (at.rejected ? isRejected(a) : !isRejected(a) && (at.q ? true : !folderOf(a)) && isFinished(a) === at.done);
-  return {
-    projects:
-      at.project || at.rejected
-        ? []
-        : projects.filter((p) => finished(p) === at.done && hit(p.name)).sort(at.sort === "name" ? byName : (x, y) => projectAt(y) - projectAt(x)),
-    videos:
-      assets
-        ?.filter((a) => (at.project ? folderOf(a) === at.project : tab(a)) && (hit(a.name) || hit(assetTitle(a.name))))
-        .sort((x, y) => (at.sort === "name" ? byName(x, y) : 0))
-        // the order on screen, which a shift-click's range goes by: a rejected one, folded away, is never between two cards
-        .sort((x, y) => (at.project ? rank(x) - rank(y) : 0)) ?? null,
-  };
+  const folder = (p: ReviewProject) => folders.get(p.id)!;
+  const listed = at.project || at.rejected ? [] : projects.filter((p) => folderDone(folder(p)) === at.done && hit(p.name));
+  listed.sort(at.sort === "name" ? byName : (x, y) => folder(y).activeAt - folder(x).activeAt);
+  if (!assets) return { projects: listed, videos: null };
+
+  let source = at.q ? assets : loose;
+  if (at.project) source = folders.get(at.project)?.assets ?? [];
+  else if (at.rejected) source = rejected;
+  const videos = source.filter((a) => {
+    if (!at.project && !at.rejected && (isRejected(a) || finished.has(a) !== at.done)) return false;
+    return hit(a.name) || hit(assetTitle(a.name));
+  });
+  // Keep server order for Recent and ties. Shift-click uses this order, with folded rejections last.
+  const rank = (a: ReviewAsset) => (isRejected(a) ? 2 : finished.has(a) ? 1 : 0);
+  if (at.sort === "name") videos.sort(byName);
+  if (at.project) videos.sort((x, y) => rank(x) - rank(y));
+  return { projects: listed, videos };
 }
 
 /** Review library: projects (folders) and videos, newest activity first.
@@ -199,7 +241,7 @@ export default function ReviewPage() {
   const projectsList = useCachedLoad("/api/review/projects", listReviewProjects);
   const assets = assetsList.data;
   const setAssets = assetsList.set;
-  const projects = projectsList.data ?? [];
+  const projects = projectsList.data ?? NO_PROJECTS;
   const { refresh: refreshAssets } = assetsList;
   const { refresh: refreshProjects } = projectsList;
   const [uploads, setUploads] = useState<Upload[]>([]);
@@ -238,14 +280,14 @@ export default function ReviewPage() {
   // the top level shows what's in progress; marked finished = Finished
   const done = !project && !trash && params.get("done") === "1";
   const rejected = !project && !trash && !done && params.get("rejected") === "1";
-  // a video whose project is gone shows at the top level
-  const folderOf = (a: ReviewAsset) => projects.find((p) => p.id === a.projectId)?.id;
-  const finished = (p: ReviewProject) => {
-    const inside = assets?.filter((a) => folderOf(a) === p.id) ?? [];
-    return inside.length > 0 && inside.every(putAway);
-  };
   const q = find.trim().toLowerCase();
-  const { projects: listedProjects, videos: listed } = reviewListing(assets, projects, { project: project?.id, done, rejected, q, sort });
+  const index = useMemo(() => reviewIndex(assets, projects), [assets, projects]);
+  const { folders, doneCount } = index;
+  const rejectedCount = index.rejected.length;
+  const { projects: listedProjects, videos: listed } = useMemo(
+    () => reviewListing(assets, projects, { project: project?.id, done, rejected, q, sort }, index),
+    [assets, projects, project?.id, done, rejected, q, sort, index],
+  );
   // what is on screen: scrolled away from the top, the cards keep their places and a new video waits up there;
   // with the top in sight it comes in and the others slide over (lib/steady-list). Picks belong to the search they
   // were made in; another search or sort is another list.
@@ -254,21 +296,17 @@ export default function ReviewPage() {
   const cards = useSteadyList<ReviewProject | ReviewAsset>([...listedProjects, ...(listed ?? [])], grid, { scope: `${where}|${sort}` });
   const shownProjects = cards.filter((c): c is ReviewProject => !("versions" in c));
   const shown = listed && cards.filter((c): c is ReviewAsset => "versions" in c);
-  const doneCount =
-    projects.filter(finished).length + (assets?.filter((a) => !folderOf(a) && isFinished(a) && !isRejected(a)).length ?? 0);
-  const rejectedCount = assets?.filter(isRejected).length ?? 0;
   // inside a folder the rejected videos wait in a folded section of their own (nine filed together showed the three
   // turned down among the six still being worked on)
   const out = project && shown ? shown.filter(isRejected) : [];
-  const live = (shown ?? []).filter((a) => !out.includes(a));
+  const live = project && shown ? shown.filter((a) => !isRejected(a)) : shown ?? [];
   const outGrid = useRef<HTMLDivElement>(null);
 
   // Thumbnails fade in top to bottom: a picture may show once every picture above it has loaded. The page preloads
   // them in list order (the browser's own order is not the list's); the cards get the set that may show now.
-  const readyOf = (list: ReviewAsset[]) => list.filter((a) => a.versions.at(-1)?.status === "ready");
   const order = [
-    ...shownProjects.flatMap((p) => readyOf(assets?.filter((a) => folderOf(a) === p.id) ?? []).slice(0, 4).map((a) => thumbUrl(a))),
-    ...readyOf(shown ?? []).map((a) => thumbUrl(a)),
+    ...shownProjects.flatMap((p) => folders.get(p.id)!.covers.map((a) => thumbUrl(a))),
+    ...(shown ?? []).filter(isReady).map((a) => thumbUrl(a)),
   ];
   const orderKey = order.join("\n");
   const [loaded, setLoaded] = useState<Set<string>>(() => new Set());
@@ -660,7 +698,7 @@ export default function ReviewPage() {
                 row={view === "list"}
                 editable={editable}
                 project={p}
-                assets={assets!.filter((a) => folderOf(a) === p.id)}
+                contents={folders.get(p.id)!}
                 dragId={dragId}
                 dragCount={dragId ? carried(dragId).length : 0}
                 act={act}
@@ -760,7 +798,7 @@ function ProjectCard({
   row = false,
   editable,
   project: p,
-  assets,
+  contents: { assets, covers, finished },
   dragId,
   dragCount,
   act,
@@ -772,7 +810,7 @@ function ProjectCard({
   editable: boolean;
   project: ReviewProject;
   reveal: Set<string>;
-  assets: ReviewAsset[];
+  contents: ReviewFolder;
   dragId: string | null;
   /** how many videos the card being dragged carries */
   dragCount: number;
@@ -781,8 +819,6 @@ function ProjectCard({
   onDropFiles: (files: File[]) => void;
 }) {
   const [deleting, setDeleting] = useState(false);
-  const covers = assets.filter((a) => a.versions.at(-1)?.status === "ready").slice(0, 4);
-  const finished = assets.filter(isFinished).length;
   const allDone = assets.length > 0 && finished === assets.length;
   const folder: FolderProps = {
     name: p.name,
