@@ -306,7 +306,8 @@ export interface CutResult {
 
 /**
  * One take → source frames. `words` are the take's words with one neighbour each side when the file has one (so the
- * cut before and after finds the real gap); `energy` is the source's loudness at ENERGY_PER_SECOND; `fps` its frame rate.
+ * cut before and after finds the real gap). `energy` is the source's loudness at ENERGY_PER_SECOND or a lazy read of
+ * its normalized frameEnergy at the source's `fps`, shared across takes.
  * When `policy` is supplied, honors `policy.silenceCut` (preserving pauses when `enabled === false`, or using its
  * `minSilenceS`, `keepHeadS`, `keepTailS` when enabled).
  */
@@ -315,7 +316,7 @@ export function cutTake(
   from: number,
   to: number,
   text: string,
-  energy: Float32Array,
+  energy: Float32Array | (() => Float32Array),
   fps: number,
   c: CutSettings = CUT,
   policy?: Pick<EditPolicy, "silenceCut"> | null,
@@ -328,7 +329,7 @@ export function cutTake(
   if (t1 <= t0) return { segments: [], removed: [] };
   const i0 = from + t0;
   const i1 = from + t1;
-  const e = frameEnergy(energy, fps);
+  const e = typeof energy === "function" ? energy() : frameEnergy(energy, fps);
   const f = (s: number) => Math.round(s * fps);
   const pad = Math.round(fps / 3);
   const cap = (frame: number) => (maxFrame && maxFrame > 0 ? Math.min(frame, maxFrame) : frame);

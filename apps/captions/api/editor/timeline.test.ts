@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { DEFAULT_EYELINE, defaultPolicyFor, type Line, type Sentence, type TimelineSource, type VersionPlan } from "../../contracts/editor";
 import type { TimedWord } from "../library/transcribe";
 
@@ -72,6 +72,27 @@ describe("AI Editor timeline", () => {
     expect(timecodeFrames("00:10:00;00", 29.97)).toBe(17_982);
     expect(timecodeFrames(undefined, 25)).toBe(0);
     expect(sourceOf("v", "Take A", { ...probe, fps: 25 })).toEqual({ versionId: "v", name: "Take A", fps: 25, tc: 90_000, dur: 100, w: 1080, h: 1920 });
+  });
+
+  it("normalizes each recording once at its own frame rate and reads it afresh on the next build", async () => {
+    const normalize = vi.spyOn(await import("./cut"), "frameEnergy");
+    try {
+      const sources = { ver_a: sourceOf("ver_a", "A", probe), ver_b: sourceOf("ver_b", "B", { ...probe, fps: 50 }) };
+      const plan = { ...plans[0]!, lines: plans.flatMap((p) => p.lines) };
+      const audio = { ver_a: energy.slice(), ver_b: energy };
+      const build = () => buildTimeline({
+        name: "Tiny", plan, lines, sentences, sources, words: { ver_a: words, ver_b: words }, energy: audio, punch: 1, eyeline: {},
+      }).timeline.tracks.A1.items;
+      const first = build();
+      expect(normalize.mock.calls.map(([, fps]) => fps)).toEqual([25, 50]);
+      audio.ver_a.fill(0.5);
+      const second = build();
+      expect(second[0]!.in).not.toBe(first[0]!.in);
+      expect(second[1]!.in).toBe(first[1]!.in);
+      expect(normalize.mock.calls.map(([, fps]) => fps)).toEqual([25, 50, 25, 50]);
+    } finally {
+      normalize.mockRestore();
+    }
   });
 
   it("lays a camera take's separate mic under its picture, and every other line on its second camera", () => {
