@@ -68,13 +68,12 @@ export const rootsOn = (device: string): string[] => disksOf(device).flatMap((d)
  */
 export const OWN = `(SELECT op.path FROM version_places op WHERE op.version_id = v.id AND op.device = ? AND op.kind = 'original' AND op.state <> 'gone'
   ORDER BY CASE op.state WHEN 'verified' THEN 0 WHEN 'found' THEN 1 ELSE 2 END, op.checked_at DESC LIMIT 1)`;
-/** When computer `?` last found version `v` gone, while it has no other place for it (else null). */
-const GONE_AT = `(SELECT max(gp.gone_at) FROM version_places gp WHERE gp.version_id = v.id AND gp.device = ? AND gp.kind = 'original' AND gp.state = 'gone'
-  AND NOT EXISTS (SELECT 1 FROM version_places hp WHERE hp.version_id = v.id AND hp.device = gp.device AND hp.kind = 'original' AND hp.state <> 'gone'))`;
 
-/** The versions whose proxy is in computer `device`'s cache: its proxy place rows (kind 'proxy', written from its work claims). */
-export const cachedOn = (device: string): string[] =>
-  (libraryDb().prepare("SELECT version_id FROM version_places WHERE device = ? AND kind = 'proxy' AND state IN ('verified','found')").all(device) as { version_id: string }[]).map((r) => r.version_id);
+/** The requested versions whose proxy is in computer `device`'s cache. */
+export const cachedOn = (device: string, ids: string[]): string[] =>
+  (libraryDb()
+    .prepare("SELECT version_id FROM version_places WHERE device = ? AND kind = 'proxy' AND state IN ('verified','found') AND version_id IN (SELECT value FROM json_each(?))")
+    .all(device, JSON.stringify(ids)) as { version_id: string }[]).map((r) => r.version_id);
 
 /** The computer a connected editor is working on. Never use it as authorization. */
 export const editingComputer = new AsyncLocalStorage<string>();
@@ -185,18 +184,20 @@ export async function folderStatesFor(versionIds: string[]): Promise<(device: st
   return (_device, folder) => states.get(folder);
 }
 
-type Row = PlaceVersion & { id: string; asset_id: string; bytes: number; quick: string | null; own: string | null; gone_at: number | null; gone_path: string | null; title: string };
+type Row = PlaceVersion & { id: string; asset_id: string; bytes: number; quick: string | null; own: string | null; gone_path: string | null; title: string };
 
 /** The library's versions among `ids`, out of the trash, each with `device`'s place; only the ones `viewer` may see. */
 async function versionsOf(libraryId: string, viewer: LibraryViewer, device: string, ids: string[]): Promise<Row[]> {
+  // CROSS JOIN keeps SQLite on the requested version IDs first. Preserve the old asset scan order for proxy queues.
   const rows = libraryDb()
     .prepare(
-      `SELECT v.id, v.asset_id, v.bytes, v.quick, v.root, v.root_rel, v.mac_path, v.mac_device, v.from_path, v.from_device, a.title, ${OWN} AS own, ${GONE_AT} AS gone_at,
+      `SELECT v.id, v.asset_id, v.bytes, v.quick, v.root, v.root_rel, v.mac_path, v.mac_device, v.from_path, v.from_device, a.title, ${OWN} AS own,
          (SELECT gp.path FROM version_places gp WHERE gp.version_id = v.id AND gp.device = ? AND gp.kind = 'original' AND gp.state = 'gone' ORDER BY gp.gone_at DESC LIMIT 1) AS gone_path
-       FROM asset_versions v JOIN assets a ON a.id = v.asset_id
-       WHERE a.library_id = ? AND a.trashed_at IS NULL AND v.id IN (SELECT value FROM json_each(?))`,
+       FROM asset_versions v CROSS JOIN assets a ON a.id = v.asset_id
+       WHERE a.library_id = ? AND a.trashed_at IS NULL AND v.id IN (SELECT value FROM json_each(?))
+       ORDER BY a.created_at DESC, a.rowid, v.n`,
     )
-    .all(device, device, device, libraryId, JSON.stringify(ids)) as unknown as Row[];
+    .all(device, device, libraryId, JSON.stringify(ids)) as unknown as Row[];
   const out: Row[] = [];
   for (const r of rows) if (await canSee(viewer, assetRef(libraryId, r.asset_id, r.id))) out.push(r);
   return out;
@@ -239,7 +240,7 @@ export async function confirmPlaces(
   const shared = viewer.role === "owner";
   for (const x of confirmed) {
     const v = rows.get(x.versionId);
-    const tries = v ? placesFor(v, { id: c.id, disks }, v.gone_at ? null : v.own, folders) : [];
+    const tries = v ? placesFor(v, { id: c.id, disks }, v.own, folders) : [];
     // the paths compared as text in NFC (a Mac may have sent one in NFD); x.path is NFC already (the route)
     const listed = [...tries, v?.own ?? ""].some((t) => t.normalize("NFC") === x.path);
     const verified = !!v?.quick && x.quick === v.quick;
@@ -417,7 +418,7 @@ placesApp.get("/:id/places", async (c) => {
   if (ids.length > PLACES_MAX) return c.json({ error: `At most ${PLACES_MAX} versions`, code: "invalid" }, 400);
   const disks = a.dev.report?.machine?.disks ?? [];
   const folders = await foldersOf(a.dev.owner);
-  const cached = new Set(cachedOn(a.dev.id));
+  const cached = new Set(cachedOn(a.dev.id, ids));
   const proxies = new Map(
     (libraryDb()
       .prepare("SELECT v.id, v.source_key, v.bytes, d.bytes AS proxy FROM asset_versions v LEFT JOIN derivatives d ON d.version_id = v.id AND d.kind = 'proxy' AND d.storage_key IS NOT NULL WHERE v.id IN (SELECT value FROM json_each(?))")
@@ -429,7 +430,7 @@ placesApp.get("/:id/places", async (c) => {
     // what /play serves when the original is not here (routes.ts mediaFile): the proxy, else a stored original
     const play = p.proxy ?? (v.mac_path || p.source_key.startsWith("mac:") ? null : p.bytes);
     const answer: VersionPlaces = {
-      tries: placesFor(v, { id: a.dev.id, disks }, v.gone_at ? null : v.own, folders),
+      tries: placesFor(v, { id: a.dev.id, disks }, v.own, folders),
       bytes: v.bytes,
       quick: v.quick || null,
       proxy: play === null ? null : { bytes: play },

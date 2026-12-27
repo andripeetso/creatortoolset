@@ -27,7 +27,7 @@ const { libraryDb, openLibraryDb } = await import("./db");
 const { MIGRATIONS } = await import("./schema");
 const { libraryApp } = await import("./routes");
 const { searchApp } = await import("./search");
-const { placesFor, backfillRoots } = await import("./places");
+const { placesFor, backfillRoots, cachedOn } = await import("./places");
 const { indexOnMac } = await import("./on-mac");
 const { reconnect } = await import("./locate");
 const { markHere } = await import("./query");
@@ -456,3 +456,33 @@ describe("backfillRoots per-report tracking and gone keyset pagination", () => {
   });
 });
 
+it("returns visible versions once in asset and version order, with only this computer's usable proxies", async () => {
+  for (const id of ["first", "second", "newest", "trashed", "hidden"]) add(id, { bytes: 1, quick: null });
+  d.exec(`
+    UPDATE assets SET created_at = 1 WHERE id = 'a_newest';
+    UPDATE assets SET trashed_at = 1 WHERE id = 'a_trashed';
+    UPDATE asset_versions SET n = 2 WHERE id = 'first';
+    INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at)
+    VALUES ('older', 'a_first', 1, 'mac:older', 1, 'x', 'ready', 'ana', 0);
+  `);
+  registerLibrarySlot("test-hidden", { policies: [{ sourceId: LIBRARY_SOURCE, canSee: (_v, a) => a.assetId !== "a_hidden" }] });
+  const proxy = d.prepare("INSERT INTO version_places (version_id, device, kind, path, state, folder_id) VALUES (?, ?, 'proxy', '', ?, ?)");
+  proxy.run("first", anaMac, "gone", "");
+  proxy.run("older", boMac, "verified", "");
+  proxy.run("second", anaMac, "found", "a");
+  proxy.run("second", anaMac, "verified", "b");
+  proxy.run("newest", anaMac, "unchecked", "");
+  proxy.run("hidden", anaMac, "verified", "");
+  const original = d.prepare("INSERT INTO version_places (version_id, device, path, state, folder_id, gone_at) VALUES (?, ?, ?, ?, ?, ?)");
+  original.run("first", anaMac, "/gone.mov", "gone", "a", 100);
+  original.run("first", anaMac, "/copy.mov", "unchecked", "b", null);
+  original.run("older", anaMac, "/older.mov", "gone", "a", 100);
+
+  expect(cachedOn(anaMac, ["second"])).toEqual(["second", "second"]); // one per folder
+  const ids = "second,first,unknown,hidden,older,first,trashed,newest";
+  const { json } = await call<PlacesAnswer>("ana", `/api/library/lib/places?device=${anaMac}&versions=${ids}`);
+  expect(Object.keys(json.versions)).toEqual(["newest", "older", "first", "second"]);
+  expect(Object.keys(json.versions).filter((id) => json.versions[id]!.cached)).toEqual(["second"]);
+  expect(json.versions.first!.tries).toEqual(["/copy.mov"]);
+  expect(json.versions.older!.tries).toEqual([]);
+});
