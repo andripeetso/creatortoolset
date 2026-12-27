@@ -585,6 +585,7 @@ const ROUTES: Record<string, string> = {
   "apps/captions/api/enhance.ts": "OPEN P3d: enhancement runs on the computer",
   "apps/captions/api/work/library-package.ts": "P2: acceptLibraryFile asks mayReceive (an original under all; a proxy with its proof); /hear is P3f",
   "apps/captions/api/work/library.ts": "PASS: reads the server's own held copy, not a client upload",
+  "apps/captions/api/work/computer.ts": "PASS: the computer downloads server-owned edit files for a claimed step",
   "apps/captions/api/work/look.ts": "PASS: the computer streams its claimed shot description input into temporary storage",
   "apps/captions/api/work/result.ts": "OPEN P3b-P3f: work results (serving allowed; processing output text only after P3)",
   "apps/captions/api/work/tasks.ts": "PASS: a computer task's made files for a task it holds (processing output), never a person's original",

@@ -1,5 +1,6 @@
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -192,6 +193,22 @@ describe("the computer worker", () => {
     await reportLeftover(o);
     expect(calls).toEqual([{ at: "fail 7", body: { error: STOPPED_LINE } }]);
     expect(held()).toBe(false);
+  });
+
+  it("on restart removes only partial cache downloads whose worker has exited", async () => {
+    const stopped = execFileSync(process.execPath, ["-p", "process.pid"]).toString().trim();
+    const cache = ownCacheDir();
+    mkdirSync(cache, { recursive: true });
+    const orphan = `.own-${stopped}-${randomUUID()}.tmp`;
+    const keep = [`.own-${process.pid}-${randomUUID()}.tmp`, `.own-${stopped}-other.tmp`, "a".repeat(64)];
+    for (const name of [orphan, ...keep]) writeFileSync(path.join(cache, name), "data");
+    try {
+      expect(await startComputerWorker({ ...o, idleMs: 0 })).toBe("idle");
+      expect(existsSync(path.join(cache, orphan))).toBe(false);
+      for (const name of keep) expect(readFileSync(path.join(cache, name), "utf8")).toBe("data");
+    } finally {
+      for (const name of [orphan, ...keep]) rmSync(path.join(cache, name), { force: true });
+    }
   });
 
   it("stops claiming when the server needs a newer app", async () => {
@@ -486,8 +503,57 @@ describe("the Mac-wide turn (turn.ts, PRD 26)", () => {
     }
   }, 10_000);
 
+  it.each([true, false])("stages a slow preview, cleans up on disconnect and retries from scratch (hashed: %s)", async (hashed) => {
+    const first = Buffer.alloc(64 * 1024, 42);
+    const last = Buffer.from("end");
+    const sha = hashed ? createHash("sha256").update(first).update(last).digest("hex") : "";
+    const p = pkg("critique");
+    p.own = [{ path: "previews/slow.mp4", bytes: first.length + last.length, sha256: sha }];
+    const previews = path.join(editDir(EDIT), "previews");
+    const staging = hashed ? ownCacheDir() : previews;
+    const step = vi.fn(async () => {});
+    STEPS.critique = step;
+
+    const temps = () => readdirSync(staging).filter((name) => name.endsWith(".tmp"));
+    const attempt = (drop: boolean) => runJob(p, {
+      ...o,
+      fetch: async (url, init) => {
+        if (!url.includes("/own?")) return fake.request(url, init);
+        const body = new ReadableStream<Uint8Array>({
+          async start(c) {
+            c.enqueue(first);
+            // Hold back the last chunk until the first has reached disk.
+            await vi.waitFor(() => {
+              const [tmp] = temps();
+              expect(tmp).toMatch(`.own-${process.pid}-`);
+              expect(tmp && statSync(path.join(staging, tmp)).size).toBe(first.length);
+            });
+            expect(readdirSync(previews)).not.toContain("slow.mp4");
+            if (hashed) expect(readdirSync(staging)).not.toContain(sha);
+            expect(step).not.toHaveBeenCalled();
+            if (drop) throw new Error("disconnected");
+            c.enqueue(last);
+            c.close();
+          },
+        });
+        return new Response(body);
+      },
+    });
+
+    expect(await attempt(true)).toBe("failed");
+    expect(calls).toContainEqual({ at: "fail 11", body: { error: "disconnected" } });
+    expect(temps()).toEqual([]);
+    expect(readdirSync(previews)).toEqual([]);
+
+    expect(await attempt(false)).toBe("done");
+    expect(step).toHaveBeenCalledOnce();
+    expect(readFileSync(path.join(previews, "slow.mp4")).equals(Buffer.concat([first, last]))).toBe(true);
+    expect(temps()).toEqual([]);
+  });
+
   it("caches pkg.own files by sha256 across steps, verifies hashes, recovers from corruption, and trims by LRU", async () => {
-    const content = Buffer.from("tinyacrobatics-preview-bytes-v1");
+    // A full verification block followed by a short final read.
+    const content = Buffer.concat([Buffer.alloc(1024 * 1024, 42), Buffer.from("tail")]);
     const sha = createHash("sha256").update(content).digest("hex");
     let ownFetches = 0;
     let bodyToServe: Buffer = content;
@@ -506,37 +572,40 @@ describe("the Mac-wide turn (turn.ts, PRD 26)", () => {
       own: [{ path: "previews/v0.mp4", bytes: content.length, sha256: sha }],
     });
 
-    let seenBytes = "";
+    let seenBytes = false;
     STEPS.preview = async ({ edit }) => {
-      seenBytes = readFileSync(path.join(editDir(edit.id), "previews/v0.mp4"), "utf8");
+      seenBytes = readFileSync(path.join(editDir(edit.id), "previews/v0.mp4")).equals(content);
     };
 
     // First step: cache miss -> fetches once and populates editor/cache/own/<sha>
     expect(await runJob(mkPkg(), cachedOpts)).toBe("done");
     expect(ownFetches).toBe(1);
-    expect(seenBytes).toBe(content.toString("utf8"));
+    expect(seenBytes).toBe(true);
     expect(existsSync(path.join(ownCacheDir(), sha))).toBe(true);
     // diff must never upload cached own files back to the server
     const done1 = calls.find((c) => c.at === "done 11")!.body as WorkResult;
     expect(done1.uploads.some((u) => u.includes("cache/own"))).toBe(false);
 
     // Second step with same sha256: cache hit -> zero fetches
-    seenBytes = "";
+    seenBytes = false;
     expect(await runJob(mkPkg(), cachedOpts)).toBe("done");
     expect(ownFetches).toBe(1);
-    expect(seenBytes).toBe(content.toString("utf8"));
+    expect(seenBytes).toBe(true);
 
     // Corrupted cached file on disk: detected via hash check, deleted, and transparently refetched
-    writeFileSync(path.join(ownCacheDir(), sha), "corrupted-bytes-of-same-len!!!!");
+    const corrupt = Buffer.from(content);
+    corrupt[corrupt.length - 1] = 0;
+    writeFileSync(path.join(ownCacheDir(), sha), corrupt);
     expect(await runJob(mkPkg(), cachedOpts)).toBe("done");
     expect(ownFetches).toBe(2);
-    expect(readFileSync(path.join(ownCacheDir(), sha), "utf8")).toBe(content.toString("utf8"));
+    expect(readFileSync(path.join(ownCacheDir(), sha)).equals(content)).toBe(true);
 
     // Corrupt server download fails hash verification and does not overwrite valid cache
     rmSync(path.join(ownCacheDir(), sha), { force: true });
     bodyToServe = Buffer.from("wrong-payload");
     expect(await runJob(mkPkg(), cachedOpts)).toBe("failed");
     expect(existsSync(path.join(ownCacheDir(), sha))).toBe(false);
+    expect(readdirSync(ownCacheDir()).filter((name) => name.endsWith(".tmp"))).toEqual([]);
     expect((calls.filter((c) => c.at === "fail 11").at(-1)?.body as { error: string }).error).toMatch(/Hash mismatch/);
 
     // Bounded LRU eviction by entry count and total bytes

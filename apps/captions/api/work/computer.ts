@@ -1,11 +1,12 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { copyFile, mkdir, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, open, readdir, rename, rm, utimes, writeFile } from "node:fs/promises";
 // the bundle's banner declares createRequire itself (package.json build), so not a named import
 import nodeModule from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { WORK_V, type ComputerProxy, type WorkClaim, type WorkOffline, type WorkOutcome, type WorkPackage, type WorkResult, type WorkTable } from "../../contracts/work";
 import { Waiting } from "../editor/analyze";
 import { editDir, readEdit } from "../editor/store";
@@ -191,6 +192,7 @@ async function claimLoop(o: WorkerOptions, jobs: Set<Promise<unknown>>): Promise
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
   await reportLeftover(o).catch((e) => console.warn("[work] leftover step:", e));
   if (only) await sweepScratch();
+  else await sweepOwnDownloads();
   const offline = { next: 0 };
   if (looksHere()) await sweepLookScratch();
   let idleSince = Date.now();
@@ -484,7 +486,35 @@ const OWN_CACHE_MAX_BYTES = 2 * 1024 ** 3;
 /** Content-addressed cache of server-owned edit files (`pkg.own`) under `editor/cache/own`, never uploaded by `diff`. */
 export const ownCacheDir = () => path.join(cacheDir(), "own");
 
-const sha256Buf = (buf: Buffer): string => createHash("sha256").update(buf).digest("hex");
+/** Edit folders are rebuilt by layOut. In the persistent cache, reclaim only our stopped workers' partial downloads. */
+async function sweepOwnDownloads(): Promise<void> {
+  const dir = ownCacheDir();
+  for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+    const match = /^\.own-(\d+)-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.tmp$/.exec(entry.name);
+    if (!entry.isFile() || !match) continue;
+    try {
+      process.kill(Number(match[1]), 0);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ESRCH") await rm(path.join(dir, entry.name), { force: true }).catch(() => {});
+    }
+  }
+}
+
+/** Reuse a single block across the whole preview to avoid allocating a new buffer for each read. */
+async function verifyOwnFile(cached: string, sha: string): Promise<boolean> {
+  const file = await open(cached, "r");
+  try {
+    const hash = createHash("sha256");
+    const block = Buffer.alloc(1024 * 1024);
+    for (;;) {
+      const { bytesRead } = await file.read(block);
+      if (!bytesRead) return hash.digest("hex") === sha;
+      hash.update(block.subarray(0, bytesRead));
+    }
+  } finally {
+    await file.close();
+  }
+}
 
 /** Evicts least-recently-used cached `pkg.own` files when count or total bytes exceed bounds. */
 export function trimOwnCache(maxEntries = OWN_CACHE_MAX_ENTRIES, maxBytes = OWN_CACHE_MAX_BYTES): void {
@@ -514,6 +544,30 @@ export function trimOwnCache(maxEntries = OWN_CACHE_MAX_ENTRIES, maxBytes = OWN_
   }
 }
 
+/** Keep partial previews out of both the cache and the edit, even for packages without a digest. */
+async function downloadOwnFile(res: Response, rel: string, dest: string, sha: string | null): Promise<void> {
+  if (!res.ok) throw new Error(`Could not get ${rel} from the server (${res.status})`);
+  const tmp = path.join(path.dirname(dest), `.own-${process.pid}-${randomUUID()}.tmp`);
+  const file = await open(tmp, "wx");
+  try {
+    const hash = sha ? createHash("sha256") : null;
+    const tally = new Transform({
+      transform(chunk: Buffer, _enc, done) {
+        hash?.update(chunk);
+        done(null, chunk);
+      },
+    });
+    await pipeline(res.body ? Readable.fromWeb(res.body) : Readable.from([]), tally, file.createWriteStream());
+    if (hash && hash.digest("hex") !== sha) throw new Error(`Hash mismatch for ${rel}`);
+    await rename(tmp, dest);
+  } catch (e) {
+    // Try both even if close fails, preserving the original transfer error.
+    await file.close().catch(() => {});
+    await rm(tmp, { force: true }).catch(() => {});
+    throw e;
+  }
+}
+
 async function fetchOwnFile(
   f: WorkPackage["own"][number],
   dest: string,
@@ -527,35 +581,24 @@ async function fetchOwnFile(
     if (existsSync(cached)) {
       try {
         const s = statSync(cached);
-        if (s.isFile() && (f.bytes <= 0 || s.size === f.bytes)) {
-          const got = sha256Buf(await readFile(cached));
-          if (got === sha) {
-            const now = new Date();
-            await utimes(cached, now, now).catch(() => {});
-            await copyFile(cached, dest, fsConstants.COPYFILE_FICLONE);
-            return;
-          }
+        if (s.isFile() && (f.bytes <= 0 || s.size === f.bytes) && (await verifyOwnFile(cached, sha))) {
+          const now = new Date();
+          await utimes(cached, now, now).catch(() => {});
+          await copyFile(cached, dest, fsConstants.COPYFILE_FICLONE);
+          return;
         }
       } catch {
         /* corrupt or vanished: re-fetch below */
       }
       await rm(cached, { force: true }).catch(() => {});
     }
-    const res = await own(f.path);
-    if (!res.ok) throw new Error(`Could not get ${f.path} from the server (${res.status})`);
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (sha256Buf(buf) !== sha) throw new Error(`Hash mismatch for ${f.path}`);
     await mkdir(ownCacheDir(), { recursive: true });
-    const tmp = `${cached}.${process.pid}.${Date.now()}.tmp`;
-    await writeFile(tmp, buf);
-    await rename(tmp, cached);
+    await downloadOwnFile(await own(f.path), f.path, cached, sha);
     await copyFile(cached, dest, fsConstants.COPYFILE_FICLONE);
     trimOwnCache(limits?.maxEntries, limits?.maxBytes);
     return;
   }
-  const res = await own(f.path);
-  if (!res.ok) throw new Error(`Could not get ${f.path} from the server (${res.status})`);
-  await writeFile(dest, Buffer.from(await res.arrayBuffer()));
+  await downloadOwnFile(await own(f.path), f.path, dest, null);
 }
 
 /**
