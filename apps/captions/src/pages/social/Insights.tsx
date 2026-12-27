@@ -100,6 +100,7 @@ export function Insights({ account, editable, suggestTimes }: Props) {
         </Button>
       </div>
       <Alert error={report.error} />
+      {data?.savedAt && <p className={muted}>Missing view counts use saved results from {when(data.savedAt)}.</p>}
       {data?.warnings.map((w) => (
         <p key={w} className="text-sm text-amber-700 dark:text-amber-400">
           {w}

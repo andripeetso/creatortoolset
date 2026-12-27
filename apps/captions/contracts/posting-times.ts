@@ -22,6 +22,15 @@ export function validTimes({ timezone, slots, revision }: PostingTimes): boolean
   );
 }
 
+type Booking = { account: string; at: number; id: string; state?: string };
+export function occupiedMinutes(posts: Booking[], account: string, except?: string) {
+  return new Set(
+    posts
+      .filter((p) => p.account === account && p.id !== except && p.state !== "cancelled" && p.state !== "failed")
+      .map((p) => Math.floor(p.at / 60000)),
+  );
+}
+
 const day = 86400000;
 // Walk the account's own calendar. Skip nonexistent wall times and use a repeated hour only once.
 export function slotsBetween({ timezone, slots }: PostingTimes, from: number, until: number): number[] {

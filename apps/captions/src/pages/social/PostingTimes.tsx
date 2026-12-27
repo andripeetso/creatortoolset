@@ -1,9 +1,8 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Clock3, Plus, X } from "lucide-react";
-import { openings, type PostingTimes, type WeeklySlot } from "@contracts/posting-times";
+import { occupiedMinutes, openings, type PostingTimes, type WeeklySlot } from "@contracts/posting-times";
 import { Button } from "@/components/ui/button";
-import { undoable } from "@/lib/undo";
-import { occupiedMinutes } from "./planning";
+import { undoRevision } from "@/lib/undo";
 import { Alert, card, input, muted, social, useAction, type Panel } from "./shared";
 
 const local = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -14,12 +13,20 @@ const saveTimes = (s: PostingTimes) => social<{ revision: string }>("/times", s)
 
 export function PostingEditor({ home, account, editable, refresh, suggestion, clear }: Panel & { suggestion?: WeeklySlot[]; clear: () => void }) {
   const stored = home.schedules?.find((s) => s.account === account) ?? { account, timezone: local, slots: [], revision: "" };
-  const [draft, setDraft] = useState<PostingTimes>(() => (suggestion ? { ...stored, timezone: local, slots: suggestion } : stored));
+  const [edits, setDraft] = useState<PostingTimes | undefined>(() => (suggestion ? { ...stored, timezone: local, slots: suggestion } : undefined));
+  const draft = edits ?? stored;
+  const [tick, advance] = useState(0);
   const [daysToAdd, choose] = useState(week.slice(0, 5));
   const [time, setTime] = useState("09:00");
   const save = useAction();
   const { slots, timezone } = draft;
-  const next = useMemo(() => openings(draft, Date.now() + 1, 6, occupiedMinutes(home.posts, account)), [draft, account, home.posts]);
+  const next = useMemo(() => openings(draft, Date.now() + 1, 6, occupiedMinutes(home.posts, account)), [draft, account, home.posts, tick]);
+  const first = next[0];
+  useEffect(() => {
+    if (!first) return;
+    const timer = setTimeout(() => advance((t) => t + 1), Math.min(2147483647, Math.max(1, first - Date.now())));
+    return () => clearTimeout(timer);
+  }, [first, tick]);
   const additions = daysToAdd.filter((weekday) => !slots.some((s) => s.weekday === weekday && s.time === time)).map((weekday) => ({ weekday, time }));
   const changed = timezone !== stored.timezone || JSON.stringify(slots) !== JSON.stringify(stored.slots);
   function submit() {
@@ -27,12 +34,13 @@ export function PostingEditor({ home, account, editable, refresh, suggestion, cl
     void save.run(
       () => saveTimes(draft),
       ({ revision }) => {
-        setDraft({ ...draft, revision });
+        setDraft(undefined);
         clear();
         refresh();
-        undoable("posting times saved", async () => {
-          await saveTimes({ ...stored, revision });
+        undoRevision("posting times saved", stored.revision, revision, async (expected) => {
+          const restored = await saveTimes({ ...stored, revision: expected });
           refresh();
+          return restored.revision;
         });
       },
     );
@@ -123,15 +131,17 @@ export function PostingEditor({ home, account, editable, refresh, suggestion, cl
             );
           })}
         </div>
-        <Alert error={save.error} />
+        <Alert
+          error={draft.revision !== stored.revision ? "Posting times changed elsewhere. Discard your edits to load the latest schedule." : save.error}
+        />
         {editable && (
           <div className="flex justify-end gap-2">
             <Button
               variant="ghost"
-              disabled={save.busy || (!changed && !suggestion)}
+              disabled={save.busy || (!changed && !suggestion && !edits)}
               onClick={() => {
                 clear();
-                setDraft(stored);
+                setDraft(undefined);
               }}
             >
               Discard

@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { Link } from "react-router";
 import { ChevronLeft, ChevronRight, Clock3, Plus } from "lucide-react";
-import { slotsBetween, type PostingTimes } from "@contracts/posting-times";
+import { occupiedMinutes, slotsBetween, type PostingTimes } from "@contracts/posting-times";
 import { destinationName, type CalendarPost } from "@contracts/social";
 import type { PublishAccount } from "@contracts/publish";
 import { Button } from "@/components/ui/button";
-import { dayKey, needsAttention, occupiedMinutes, postsByDay, status, thumb, time, zone } from "./planning";
+import { dayKey, needsAttention, postsByDay, status, thumb, time, zone } from "./planning";
 import { muted, when } from "./shared";
 
 export const network = (name: string) => (name === "instagram" ? "IG" : name === "facebook" ? "FB" : "YT");

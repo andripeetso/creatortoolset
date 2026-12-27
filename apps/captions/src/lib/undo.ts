@@ -11,6 +11,7 @@ interface Move {
   what: string;
   count: number;
   back: () => unknown;
+  revision?: string;
 }
 
 /** How long the notice stays after the newest move. */
@@ -82,7 +83,24 @@ function forget() {
  * how many things it moved; `back` puts them where they were (a rejected promise is said as "Could not undo").
  */
 export function undoable(what: string, back: () => unknown, count = 1) {
-  live.push({ what, count, back });
+  remember({ what, count, back });
+}
+
+// A successful undo creates a new revision. Only the move it directly reversed can accept that revision.
+export function undoRevision(what: string, before: string, revision: string, back: (expected: string) => Promise<string>) {
+  const previous = before && live.find(m => m.revision === before);
+  const move: Move = {
+    what, count: 1, revision,
+    back: async () => {
+      const restored = await back(move.revision!);
+      if (previous) previous.revision = restored;
+    },
+  };
+  remember(move);
+}
+
+function remember(move: Move) {
+  live.push(move);
   claimed = true;
   clearTimeout(expiry);
   expiry = setTimeout(forget, UNDO_MS);

@@ -125,6 +125,8 @@ it("dispatches a scheduled Short once to the selected channel, with fresh Google
     probe(90, 181);
     expect((await f.send({ accounts: [account] })).status).toBe(400);
     probe(90, 180);
+    expect((await f.send({ accounts: [account], destinations: { [account]: { caption: "", reviewedTitle: "Wrong title" } } })).status).toBe(400);
+    expect((await call("/api/library/social/schedule", { plans: [{ ...plan, reviewedTitle: "Old title" }] })).status).toBe(400);
     expect((await schedule()).status).toBe(200);
     expect(calls).toEqual([]);
     await dispatchDue(plan.at);
@@ -132,6 +134,13 @@ it("dispatches a scheduled Short once to the selected channel, with fresh Google
     expect(await settled(f.at)).toMatchObject([{ state: "done", platform: "youtube", url: "https://www.youtube.com/shorts/short1" }]);
     expect(uploads).toEqual([{ title: "First roll", description: plan.caption }]);
     expect(files).toEqual(["tiny video"]);
+    const blank = await final();
+    const cut = blank.piece.items[0]!;
+    libraryDb().prepare("UPDATE piece_items SET label=NULL WHERE id=?").run(cut.id);
+    libraryDb().prepare("UPDATE asset_versions SET probe=(SELECT probe FROM asset_versions WHERE id=?) WHERE id=?").run(versionId!, cut.versionId!);
+    expect((await blank.send({ accounts: [account], destinations: { [account]: { caption: "", reviewedTitle: "Video" } } })).status).toBe(202);
+    await settled(blank.at);
+    expect(uploads[1]).toEqual({ title: "Video", description: "" });
   } finally {
     vi.unstubAllEnvs();
     removeAccount("ana", account);
@@ -576,6 +585,29 @@ describe("social calendar", () => {
     expect(((await (await call(root, undefined, nico)).json()) as SocialHome).schedules).toEqual([]);
     expect((await save({ revision, slots: [] })).ok).toBe(true);
     expect((await save({ revision })).status).toBe(409);
+  });
+
+  it("reserves a whole minute across different cuts, edits and batches", async () => {
+    const at = Math.ceil(Date.now() / 60000) * 60000 + 7200000;
+    const plans = await Promise.all([0, 59999].map(async offset => {
+      const f = await final();
+      const cut = f.piece.items[0]!;
+      return { itemId: cut.id, versionId: cut.versionId, pieceId: f.piece.id, account, handle: "tinyacrobatics", caption: "Roll", at: at + offset };
+    }));
+    const send = (plans: unknown[]) => call(root + "/schedule", { plans });
+    try {
+      expect((await send(plans)).status).toBe(400);
+      const results = await Promise.all(plans.map(p => send([p])));
+      expect(results.map(r => r.status).sort()).toEqual([200,400]);
+      const other = plans[results.findIndex(r => r.status === 400)]!;
+      const batch = await call(root + "/batch", { plans: [other], confirm: true });
+      expect(await batch.text()).toContain("Another post");
+      const { ids } = await (await send([{ ...other, at: at+60000 }])).json() as {ids:string[]};
+      const pending = (await home()).posts.find(p=>p.id===ids[0])!;
+      expect((await call(root + "/schedule", {id: pending.id, revision: pending.revision, plans: [other]})).status).toBe(400);
+    } finally {
+      for(const p of plans) libraryDb().prepare("DELETE FROM social_schedule WHERE item=?").run(p.itemId);
+    }
   });
 
   it("moves just the reviewed time, preserving trial settings and refusing stale or occupied minutes", async () => {

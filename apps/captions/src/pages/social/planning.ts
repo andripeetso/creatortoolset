@@ -1,3 +1,4 @@
+import { occupiedMinutes } from "@contracts/posting-times";
 import type { CalendarPost, TrialStats } from "@contracts/social";
 
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -34,10 +35,6 @@ export function usualTimes(posts: CalendarPost[], account: string) {
     .slice(0, 2)
     .map(([slot]) => slot)
     .sort();
-}
-
-export function occupiedMinutes(posts: CalendarPost[], account: string) {
-  return new Set(posts.filter((p) => p.account === account && p.state !== "cancelled" && p.state !== "failed").map((p) => Math.floor(p.at / 60000)));
 }
 
 export function fillSlots(start: string, times: string[], count: number, posts: CalendarPost[], account: string, now: number) {

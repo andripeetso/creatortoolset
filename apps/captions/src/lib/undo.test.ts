@@ -12,7 +12,7 @@ vi.mock("sonner", () => {
   return { toast };
 });
 
-import { noticeText, UNDO_MS, undoable, undoKey, undoLatest } from "./undo";
+import { noticeText, UNDO_MS, undoable, undoKey, undoRevision, undoLatest } from "./undo";
 import { SESSION_STATUSES } from "@contracts/workshop-statuses";
 import { SESSION_MOVES } from "../../api/lib/workshop/types";
 import { canMove } from "../../api/lib/transition";
@@ -32,6 +32,16 @@ beforeEach(() => {
 });
 
 describe("undo", () => {
+  it("passes the restored revision back along the same chain only", async () => {
+    const undo = vi.fn(async (expected: string) => expected + "-restored");
+    undoRevision("moved", "a", "b", undo);
+    undoRevision("moved", "x", "y", undo);
+    undoRevision("moved", "b", "c", undo);
+    undoLatest();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(undo.mock.calls).toEqual([["c"], ["y"], ["c-restored"]]);
+  });
+
   it("says one move by its name and several by their count", () => {
     expect(noticeText("cleared", 1)).toBe("Cleared");
     expect(noticeText("moved to trash", 3)).toBe("3 moved to trash");

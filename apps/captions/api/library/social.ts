@@ -7,7 +7,7 @@ import { Hono } from "hono";
 import type { ReviewData, ReviewProgress } from "../../contracts/finals-review";
 import type { BatchPlan, BatchResult, CalendarPost, Plan, ReplyRule, RuleInput, SocialHome, SocialVideo } from "../../contracts/social";
 import { matchesComment } from "../../contracts/social";
-import { postCaption, POST_LIMIT, TRIALS } from "../../contracts/publish";
+import { shortTitle, postCaption, POST_LIMIT, TRIALS } from "../../contracts/publish";
 import { sessionOf, type AuthVars } from "../auth";
 import { adReport, audience, comments, problem, recent, replySender, trialStats } from "../lib/connectors/social";
 import { publishingPermission, readConnectors, type StoredAccount } from "../lib/connectors/store";
@@ -219,6 +219,8 @@ async function target(s: Scope, plan: Plan, checks?: BatchChecks) {
   const file = db().prepare("SELECT source_key, mime, probe FROM delivery_versions WHERE id=?").get(plan.versionId);
   if (!file?.source_key) throw new Invalid("The original video is unavailable.");
   if (account.platform === "youtube") {
+    if (plan.reviewedTitle !== undefined && plan.reviewedTitle !== shortTitle(plan.caption, video.label))
+      throw new Invalid("The YouTube title changed. Review it again.");
     const issue = shortProblem(file.probe, plan.caption);
     if (issue) throw new Invalid(issue);
   }
@@ -246,6 +248,13 @@ function insertSchedule(key: string, s: Scope, p: Plan, video: SocialVideo, acco
   );
 }
 
+// Called inside the same write transaction that reserves the time.
+function occupied(account: string, at: number, except = "") {
+  const start = Math.floor(at / 60000) * 60000;
+  return db().prepare(`SELECT 1 FROM social_schedule WHERE account=? AND at>=? AND at<?
+    AND started IS NULL AND cancelled IS NULL AND id<>? LIMIT 1`).get(account, start, start + 60000, except);
+}
+
 async function schedule(s: Scope, plans: Plan[], id?: string, revision?: string) {
   if (!Array.isArray(plans) || !plans.length || (id && plans.length !== 1)) throw new Invalid("Choose a destination.");
   const jobs = await together(plans, async (p) => ({ p, ...(await target(s, p)) }));
@@ -254,16 +263,11 @@ async function schedule(s: Scope, plans: Plan[], id?: string, revision?: string)
       const problem = timeProblem(p) ?? retryProblem(video.versionId, account.key, p.retry);
       if (problem) throw new Invalid(problem);
       const key = id || randomUUID();
-      if (
-        db()
-          .prepare("SELECT 1 FROM social_schedule WHERE account=? AND version=? AND at=? AND started IS NULL AND cancelled IS NULL AND id<>?")
-          .get(account.key, video.versionId, p.at, key)
-      )
-        throw new Invalid("This version is already scheduled there at that time.");
+      if (occupied(account.key, p.at, key)) throw new Invalid("Another post is scheduled on this account at this time.");
       if (id) {
         const result = db()
           .prepare(
-            `UPDATE social_schedule SET at=?,caption=?,trial=?,late_minutes=?,retry=?,revision=?
+            `UPDATE social_schedule SET at=?,caption=?,trial=?,late_minutes=?,retry=?,label=?,revision=?
         WHERE id=? AND owner=? AND workspace=? AND account=? AND item=? AND version=? AND revision=? AND started IS NULL AND cancelled IS NULL`,
           )
           .run(
@@ -272,6 +276,7 @@ async function schedule(s: Scope, plans: Plan[], id?: string, revision?: string)
             p.trial ?? null,
             p.lateMinutes ?? null,
             p.retry ?? null,
+            video.label,
             randomUUID(),
             id,
             s.owner,
@@ -306,11 +311,9 @@ function batchConflict(p: BatchPlan) {
   if (posted?.state === "running") return "This video is already being published on this account.";
   if (posted) return "A post may already be live. Check this account before trying again.";
 
-  const pending = db().prepare(
-    `SELECT version FROM social_schedule WHERE account=? AND started IS NULL AND cancelled IS NULL AND (version=? OR at=?) LIMIT 1`,
-  ).get(p.account, p.versionId, p.at);
-  if (pending?.version === p.versionId) return "This video is already scheduled on this account.";
-  if (pending) return "Another post is scheduled on this account at this time.";
+  if (db().prepare("SELECT 1 FROM social_schedule WHERE account=? AND version=? AND started IS NULL AND cancelled IS NULL LIMIT 1")
+    .get(p.account, p.versionId)) return "This video is already scheduled on this account.";
+  if (p.at && occupied(p.account, p.at)) return "Another post is scheduled on this account at this time.";
 }
 
 /** Check every destination for one review. A confirmation repeats the checks with fresh data, then reserves
@@ -365,7 +368,7 @@ async function batch(s: Scope, plans: BatchPlan[], confirm: boolean): Promise<Ba
         else seen.set(key, result);
       };
       repeat(JSON.stringify([p.account, p.versionId]), "This video appears twice for the same account.");
-      if (p.at) repeat(JSON.stringify([p.account, p.at]), "Two posts use the same time on this account.");
+      if (p.at) repeat(JSON.stringify([p.account, Math.floor(p.at / 60000)]), "Two posts use the same time on this account.");
     }
     if (!confirm || results.some((r) => r.error)) return false;
     for (const { p, post, account, result } of ready) {
@@ -637,16 +640,13 @@ socialApp.post("/move", async (c) => {
   )
     throw new Invalid("Choose a future posting time.");
   const revision = randomUUID();
-  const start = Math.floor(b.at / 60000) * 60000;
-  const updated = db()
-    .prepare(
-      `UPDATE social_schedule AS q SET at=?,revision=?
-    WHERE id=? AND owner=? AND workspace=? AND revision=? AND started IS NULL AND cancelled IS NULL
-    AND NOT EXISTS (SELECT 1 FROM social_schedule other WHERE other.account=q.account AND other.id<>q.id
-      AND other.started IS NULL AND other.cancelled IS NULL AND other.at>=? AND other.at<?)`,
-    )
-    .run(b.at, revision, b.id, s.owner, s.workspace, b.revision, start, start + 60000);
-  if (!updated.changes) return c.json({ error: "That time is taken or the post changed. Refresh the calendar and choose another opening." }, 409);
+  const updated = writeBatch(() => {
+    const row = db().prepare("SELECT account FROM social_schedule WHERE id=? AND owner=? AND workspace=? AND revision=? AND started IS NULL AND cancelled IS NULL")
+      .get(b.id, s.owner, s.workspace, b.revision);
+    if (!row || occupied(String(row.account), b.at, b.id)) return false;
+    return db().prepare("UPDATE social_schedule SET at=?,revision=? WHERE id=?").run(b.at, revision, b.id).changes;
+  });
+  if (!updated) return c.json({ error: "That time is taken or the post changed. Refresh the calendar and choose another opening." }, 409);
   scheduleChanged(b.id);
   return c.json({ revision });
 });

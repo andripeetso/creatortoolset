@@ -81,6 +81,7 @@ export interface PendingPost {
 }
 
 export interface DestinationOptions {
+  reviewedTitle?: string;
   caption: string;
   trial?: Trial;
   /** A decision about specific pending jobs, invalidated by any change to the queue. */

@@ -12,6 +12,7 @@ export interface ReelTiming {
 export interface SchedulerInsights {
   timezone: string;
   measuredAt?: number;
+  savedAt?: number;
   warnings: string[];
   regular: ReelTiming;
   trials: ReelTiming;

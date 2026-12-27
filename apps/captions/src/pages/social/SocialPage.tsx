@@ -72,7 +72,7 @@ function Social() {
     const until = +new Date(day.getFullYear(), day.getMonth() + 1, 8);
     path += "&from=" + from + "&until=" + until;
   }
-  const { data: home, checked, error, busy, refresh } = useReport<SocialHome>(path, planning || page === "replies" ? 30000 : undefined);
+  const { data: home, checked, error, busy, refresh } = useReport<SocialHome>(path, planning || page === "times" || page === "replies" ? 30000 : undefined);
   const instagram = page === "trials" || page === "insights";
   const accounts =
     home?.accounts.filter((a) => (instagram ? a.platform === "instagram" : planning || page === "times" || a.platform !== "youtube")) ?? [];
@@ -180,7 +180,7 @@ function Social() {
             account && (
               <PostingEditor
                 {...props}
-                key={account + JSON.stringify(home?.schedules?.find((s) => s.account === account)?.revision)}
+                key={account}
                 suggestion={suggestion?.account === account ? suggestion.slots : undefined}
                 clear={() => suggest(undefined)}
               />

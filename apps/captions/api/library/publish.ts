@@ -3,7 +3,7 @@ import { Hono } from "hono";
 import { randomBytes, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import type { AuthVars } from "../auth";
-import { PUBLISH_LABEL, PUBLISH_MOVES, TRIALS, type DestinationOptions, type PendingPost, type Publication, type PublishAccount, type PublishInput, type PublishPlatform, type PublishState, type PublishView, type Trial } from "../../contracts/publish";
+import { shortTitle, PUBLISH_LABEL, PUBLISH_MOVES, TRIALS, type DestinationOptions, type PendingPost, type Publication, type PublishAccount, type PublishInput, type PublishPlatform, type PublishState, type PublishView, type Trial } from "../../contracts/publish";
 import { publishReel, UnconfirmedPost } from "../lib/connectors/publish";
 import { freshToken } from "../lib/connectors/platforms";
 import { serviceRefresh } from "../lib/connectors/signin-service";
@@ -276,6 +276,10 @@ publishApp.post("/:id/pieces/:pid/items/:iid/publish", async (c) => {
   if (v?.kind !== "video") return bad("Only a video can be published as a Reel or Short");
   for (const job of jobs) {
     if (job.account.platform !== "youtube") continue;
+    const options = job.options;
+    if (options?.reviewedTitle !== undefined && options.reviewedTitle !== shortTitle(options.caption, item.label || "Video")
+      && options.reviewedTitle !== shortTitle(options.caption, item.label || v.title || "Video"))
+      return bad("The YouTube title changed. Review it again.");
     const issue = shortProblem(v.probe, job.options?.caption ?? "");
     if (issue) return bad(issue);
   }
@@ -333,7 +337,8 @@ export function startPosts(target: Target, jobs: PostJob[], claim?: () => boolea
     for (const id of cancel) db().prepare("UPDATE social_schedule SET cancelled=? WHERE id=?").run(Date.now(), id);
     if (claim && !claim()) return "Schedule changed";
     for (const { id, account, options } of jobs) {
-      posts.push(reservePublication(id, { ...target, trial: options?.trial ?? target.trial, caption: options?.caption ?? target.caption }, account));
+      const label = account.platform === "youtube" && options?.reviewedTitle && !options.caption ? options.reviewedTitle : target.label;
+      posts.push(reservePublication(id, { ...target, label, trial: options?.trial ?? target.trial, caption: options?.caption ?? target.caption }, account));
     }
   });
   if (!conflict) {

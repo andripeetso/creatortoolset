@@ -440,7 +440,9 @@ export const finalsTools: ToolModule = {
           ...(waiting.length && (action === "keep" || action === "replace") ? { pending: { action, revisions: waiting.map((p) => p.revision).sort() } } : {}),
           ...(last?.state === "unconfirmed" ? { retry: last.id } : {}),
         };
-        const audience = platform === "youtube" ? "Public Short · " + shortTitle(text, item.label || "Video") : options.trial === "auto" ? "Trial reel with automatic sharing to followers if it does well"
+        const title = platform === "youtube" ? shortTitle(text, item.label || "Video") : undefined;
+        if (title) destinations[account]!.reviewedTitle = title;
+        const audience = title ? "Public Short · " + title : options.trial === "auto" ? "Trial reel with automatic sharing to followers if it does well"
           : options.trial === "manual" ? "Trial reel with manual sharing to followers" : "Regular Reel";
         lines.push(`@${handle} (${PUBLISH_LABEL[platform]}) · ${audience}`);
         if (waiting.length) lines.push((action === "keep" ? "Keep" : "Replace") + " scheduled posts at " + dates);
@@ -448,8 +450,8 @@ export const finalsTools: ToolModule = {
       }
       if (a.retry && !Object.values(destinations).some((d) => d.retry === a.retry)) throw new ToolError("The last post changed. Check its status again.");
       if (a.pending && !Object.values(destinations).some((d) => d.pending)) throw new ToolError("The scheduled post changed. Check its status again.");
-      const decision = JSON.stringify(accounts.map((key) => [key, destinations[key]?.pending, destinations[key]?.previous]));
-      if (a.reviewedDestinations !== undefined && a.reviewedDestinations !== decision) throw new ToolError("The schedule or posting history changed. Review it again.");
+      const decision = JSON.stringify(accounts.map((key) => [key, destinations[key]?.pending, destinations[key]?.previous, destinations[key]?.reviewedTitle]));
+      if (a.reviewedDestinations !== undefined && a.reviewedDestinations !== decision) throw new ToolError("The title, schedule or posting history changed. Review it again.");
       // Confirmation replays these arguments. Resolve the file, defaults and handles before asking.
       Object.assign(a, { piece: piece.id, version: item.id, sourceVersion: item.versionId, reviewedDestinations: decision });
       if (separate) a.destinations = picked.map(({key, options}) => ({ ...options, account: key }));

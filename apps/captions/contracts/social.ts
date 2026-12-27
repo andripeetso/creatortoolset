@@ -16,6 +16,7 @@ export interface SocialVideo {
   winner: number;
 }
 export interface Plan {
+  reviewedTitle?: string;
   itemId: string;
   versionId: string;
   account: string;

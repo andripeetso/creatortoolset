@@ -5,16 +5,16 @@ import { destinationName, type CalendarPost, type Plan, type SocialHome } from "
 import type { PendingPost, Publication } from "@contracts/publish";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import type { PostingTimes } from "@contracts/posting-times";
+import { occupiedMinutes, type PostingTimes } from "@contracts/posting-times";
 import { InstagramGrid } from "./InstagramGrid";
 import { network, Week } from "./Week";
 import { PostComposer } from "./PostComposer";
-import { undoable } from "@/lib/undo";
+import { undoable, undoRevision } from "@/lib/undo";
 import { Alert, base, card, input, muted, social, useAction, useReport, when, type Panel } from "./shared";
 
 import { Queue } from "./Queue";
 import { Series } from "./Series";
-import { dayKey, time, zone, status, thumb, postsByDay, needsAttention, occupiedMinutes } from "./planning";
+import { dayKey, time, zone, status, thumb, postsByDay, needsAttention } from "./planning";
 
 const planOf = (p: CalendarPost): Plan => ({
   at: p.at,
@@ -110,12 +110,7 @@ export function Calendar(
       async () => {
         if (at === null || !Number.isFinite(at)) throw new Error("That time doesn't exist. Choose a different time.");
         if (at <= Date.now()) throw new Error("Choose a time in the future.");
-        if (
-          occupiedMinutes(
-            posts.filter((p) => p.id !== post.id),
-            post.account,
-          ).has(Math.floor(at / 60000))
-        )
+        if (occupiedMinutes(posts, post.account, post.id).has(Math.floor(at / 60000)))
           throw new Error("This account already has a post at that time.");
         return social<{ revision: string }>("/move", change);
       },
@@ -124,7 +119,11 @@ export function Calendar(
         if (preview && view === "week") setDay(new Date(change.at));
         setPreview("");
         refresh();
-        undoable("Post moved", () => social("/move", { id: post.id, revision, at: post.at }).then(refresh));
+        undoRevision("Post moved", change.revision, revision, async (expected) => {
+          const restored = await social<{ revision: string }>("/move", { id: post.id, revision: expected, at: post.at });
+          refresh();
+          return restored.revision;
+        });
       },
     );
   }

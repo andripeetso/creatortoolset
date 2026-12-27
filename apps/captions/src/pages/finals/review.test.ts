@@ -190,7 +190,7 @@ it("separates account conflicts, missing text and expired times and finds collis
           itemId: "twoa",
           versionId: "vtwoa",
           state: "scheduled",
-          at: 300,
+          at: 60300,
         },
       ],
     },
@@ -200,7 +200,7 @@ it("separates account conflicts, missing text and expired times and finds collis
   expect(rows[0].warnings).toContain("No post description");
   expect(rows[1].problems[0]).toContain("time already taken");
   expect(rows[2].problems).toEqual([]);
-  expect(reviewRows(entries, { ...home, slots: [{ account: "ig", at: 200 }] }, 100)[2].problems[0]).toContain("time already taken");
+  expect(reviewRows(entries, { ...home, slots: [{ account: "ig", at: 59999 }] }, 100)[2].problems[0]).toContain("time already taken");
   expect(reviewRows(entries, home, 201)[2].problems[0]).toContain("future time");
   expect(reviewRows(entries, { ...home, accounts: [] }, 0)[2].problems[0]).toContain("reconnecting");
 });

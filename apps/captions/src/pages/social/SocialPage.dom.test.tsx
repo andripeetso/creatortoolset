@@ -179,6 +179,28 @@ it("previews a weekly schedule and saves only on request for the selected accoun
   ]);
 });
 
+it("expires openings and refreshes occupied times without losing edits", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const at = +new Date("2090-01-02T09:00");
+  vi.setSystemTime(at - 1000);
+  let posts: CalendarPost[] = [];
+  await show(() => ({ ...home, posts }));
+  await click(document.querySelector<HTMLAnchorElement>('nav a[href*="/scheduler/times"]')!);
+  await press("Add time");
+  const date = () => document.querySelector("aside span")?.textContent;
+  const today = date();
+  expect(today).toBeTruthy();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1000);
+  });
+  const tomorrow = date();
+  expect(tomorrow).not.toBe(today);
+  posts = [{ ...post, account: "ig", at: at + 86400000 }];
+  await refresh();
+  expect(date()).not.toBe(tomorrow);
+  expect(button("Save posting times").disabled).toBe(false);
+});
+
 it("uses the saved week and keeps generated copy separate until accepted", async () => {
   const plans: BatchPlan[] = [];
   const times = { account: "ig", timezone: "UTC", revision: "one", slots: [{ weekday: 2, time: "19:00" }] };
@@ -195,6 +217,9 @@ it("uses the saved week and keeps generated copy separate until accepted", async
   await press("Draft with AI");
   await press("Generate");
   expect(document.querySelector("textarea")?.value).toBe("First");
+  await input(document.querySelector<HTMLInputElement>('input[aria-label="Writing direction"]')!, "Change the tone");
+  expect(button("Use draft")).toBeUndefined();
+  await press("Generate");
   await press("Use draft");
   await select(0, "fb");
   expect(document.querySelector("textarea")?.value).toBe("First");

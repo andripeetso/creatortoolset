@@ -52,7 +52,10 @@ export function DescriptionDraft({ video, account, caption, apply }: Props) {
         placeholder="Optional direction, e.g. open with a question"
         disabled={!!request}
         value={brief}
-        onChange={(e) => setBrief(e.target.value)}
+        onChange={(e) => {
+          setBrief(e.target.value);
+          show("");
+        }}
       />
       {suggestion && <p className="whitespace-pre-wrap break-words text-sm">{suggestion}</p>}
       <Alert error={error} />

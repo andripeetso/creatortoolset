@@ -5,11 +5,12 @@ import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { CalendarPost, SocialHome } from "@contracts/social";
 import type { PostingTimes } from "@contracts/posting-times";
-import { undoable } from "@/lib/undo";
+import { undoRevision } from "@/lib/undo";
+import { PostComposer } from "./PostComposer";
 import { Calendar } from "./Calendar";
 import { weekOf } from "./Week";
 
-vi.mock("@/lib/undo", () => ({ undoable: vi.fn() }));
+vi.mock("@/lib/undo", () => ({ undoable: vi.fn(), undoRevision: vi.fn() }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const monday = new Date(2030, 11, 30, 10, 15);
@@ -102,7 +103,7 @@ it("keeps local time on a day drop and restores the original card after a stale 
   await act(async () => resolve(Response.json({ error: "Post changed" }, { status: 409 })));
   expect(day(monday).contains(card())).toBe(true);
   expect(document.querySelector('[role="alert"]')?.textContent).toContain("Post changed");
-  expect(undoable).not.toHaveBeenCalled();
+  expect(undoRevision).not.toHaveBeenCalled();
 });
 
 it("offers a keyboard move and undoes it with the new revision only", async () => {
@@ -118,7 +119,9 @@ it("offers a keyboard move and undoes it with the new revision only", async () =
   await click(button("Move post"));
   expect(sent).toEqual([{ id: "one", revision: "initial", at: +tuesday }]);
   expect(refresh).toHaveBeenCalledOnce();
-  await vi.mocked(undoable).mock.calls[0]![1]();
+  const [, before, revision, undo] = vi.mocked(undoRevision).mock.calls[0]!;
+  expect(before).toBe("initial");
+  await undo(revision);
   expect(sent[1]).toEqual({ id: "one", revision: "new", at: +monday });
 });
 
@@ -175,6 +178,38 @@ it("opens month for a day link and switches to the requested week", async () => 
   expect(button("Month").getAttribute("aria-pressed")).toBe("true");
   await click(button("Week"));
   expect(day(monday).contains(card())).toBe(true);
+});
+
+it("submits the original instant even when the local clock repeats a minute", async () => {
+  const sent: number[] = [];
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+    sent.push(JSON.parse(String(init.body)).plans[0].at);
+    return Response.json({ ids: ["scheduled"] });
+  });
+  // Both instants display 02:30 in Europe/Berlin. Seconds also survive a minute-only field.
+  for (const stamp of ["2031-10-26T00:30:15Z", "2031-10-26T01:30:15Z"]) {
+    const at = Date.parse(stamp);
+    await act(async () =>
+      root.render(
+        <MemoryRouter key={stamp}>
+          <PostComposer
+            videos={home.videos}
+            accounts={home.accounts}
+            initial={home.videos[0]}
+            account="ig"
+            day={new Date(at)}
+            initialAt={at}
+            pending={[]}
+            history={[]}
+            later
+            close={() => {}}
+          />
+        </MemoryRouter>,
+      ),
+    );
+    await click(button("Schedule post"));
+    expect(sent.at(-1)).toBe(at);
+  }
 });
 
 it("prefills the exact time and account of an open slot when a video is chosen", async () => {

@@ -1,5 +1,5 @@
 import { DescriptionDraft } from "./DescriptionDraft";
-import { openings } from "@contracts/posting-times";
+import { occupiedMinutes, openings } from "@contracts/posting-times";
 import { useMemo, useState } from "react";
 import { ArrowDown, ArrowUp, Plus, X } from "lucide-react";
 import { POST_LIMIT, shortTitle, type Trial } from "@contracts/publish";
@@ -7,7 +7,7 @@ import { destinationName, type BatchPlan, type BatchResult, type SocialHome, typ
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Alert, input, muted, social, useAction, when } from "./shared";
-import { dayKey, fillSlots, occupiedMinutes, thumb, usualTimes, zone } from "./planning";
+import { dayKey, fillSlots, thumb, usualTimes, zone } from "./planning";
 
 type Props = {
   home: SocialHome;
@@ -84,12 +84,13 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
   }
   function submit() {
     if (!target || !valid || save.busy) return;
-    const plans: BatchPlan[] = selected.map(({ itemId, pieceId, versionId, caption }, i) => ({
+    const plans: BatchPlan[] = selected.map(({ itemId, pieceId, versionId, caption, label }, i) => ({
       itemId,
       pieceId,
       versionId,
       caption,
       account: key,
+      reviewedTitle: target.platform === "youtube" ? shortTitle(caption, label) : undefined,
       handle: target.handle,
       at: slots[i]!,
       trial: trial || undefined,

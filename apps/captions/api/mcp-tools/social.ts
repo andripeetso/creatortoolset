@@ -1,4 +1,4 @@
-import { slotsBetween } from "../../contracts/posting-times";
+import { occupiedMinutes, slotsBetween } from "../../contracts/posting-times";
 import { validTimezone } from "../../contracts/automations";
 import { POST_LIMIT, shortTitle, TRIALS } from "../../contracts/publish";
 import { destinationName, type Plan, type RuleInput, type SocialHome } from "../../contracts/social";
@@ -36,9 +36,7 @@ function freeTimes(home: SocialHome, a: Args) {
   const schedule = home.schedules?.find((s) => s.account === a.openings_for);
   if (!schedule?.slots.length) throw new ToolError("Set weekly posting times for this account in Scheduler first.");
   const from = a.starting === undefined ? Date.now() + 1 : futureTime(a.starting);
-  const busy = new Set(
-    home.posts.filter((p) => p.account === a.openings_for && p.state !== "failed" && p.state !== "cancelled").map((p) => Math.floor(p.at / 60000)),
-  );
+  const busy = occupiedMinutes(home.posts, schedule.account);
   return slotsBetween(schedule, from, from + 14 * 86400000).filter((at) => !busy.has(Math.floor(at / 60000)));
 }
 
@@ -175,6 +173,7 @@ export const socialTools: ToolModule = {
           throw new ToolError("Give a caption of up to " + POST_LIMIT + " characters.");
         if (p.trial !== undefined && (account.platform !== "instagram" || !TRIALS.includes(p.trial)))
           throw new ToolError("Choose an Instagram account for a trial.");
+        const reviewedTitle = account.platform === "youtube" ? shortTitle(p.caption, video.label) : undefined;
         lines.push(
           video.title +
             " · " +
@@ -183,11 +182,13 @@ export const socialTools: ToolModule = {
             destinationName(account) +
             " · " +
             new Date(at).toISOString() +
-            (account.platform === "youtube" ? " · Public Short · " + shortTitle(p.caption, video.label) : p.trial ? " · Trial (" + p.trial + ")" : " · Public Reel") +
+            (reviewedTitle ? " · Public Short · " + reviewedTitle : p.trial ? " · Trial (" + p.trial + ")" : " · Public Reel") +
             (p.lateMinutes ? " · Skip after " + p.lateMinutes + " min" : " · Send even if late") +
             "\n" +
             p.caption,
         );
+        if (p.reviewedTitle !== undefined && p.reviewedTitle !== reviewedTitle) throw new ToolError("The YouTube title changed. Review it again.");
+        if (reviewedTitle) p.reviewedTitle = reviewedTitle;
         return { ...p, at };
       });
       await ctx.sure("Schedule these posts?\n" + lines.join("\n"));

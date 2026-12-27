@@ -12,6 +12,7 @@ interface Reel {
   caption: string;
   url?: string;
   views?: number;
+  savedAt?: number;
   trial?: boolean;
   itemId?: string;
   versionId?: string;
@@ -107,6 +108,14 @@ export async function schedulerInsights(a: StoredAccount, posts: CalendarPost[],
     reels = (a.posts ?? []).filter((p) => p.kind === "reel").map((p) => ({ id: p.id, at: p.at, caption: p.text, url: p.url, views: p.views }));
     warnings.push("Could not refresh Instagram. Only saved results for Reels posted through Scheduler can be compared.");
   }
+  if (a.pulledAt && measuredAt === now) {
+    const saved = new Map(a.posts?.filter((p) => p.kind === "reel").map((p) => [p.id, p.views]));
+    for (const reel of reels) {
+      if (reel.views !== undefined || reel.at > a.pulledAt || saved.get(reel.id) === undefined) continue;
+      reel.views = saved.get(reel.id);
+      reel.savedAt = a.pulledAt;
+    }
+  }
   const history = new Map(reels.filter((r) => r.at >= since && r.at <= now).map((r) => [r.id, r]));
   const own = posts.filter((p) => p.account === a.key);
   for (const p of own) {
@@ -118,7 +127,9 @@ export async function schedulerInsights(a: StoredAccount, posts: CalendarPost[],
     history.set(id, { id, at, caption: p.caption, ...reel, trial: !!p.trial, itemId: p.itemId, versionId: p.versionId });
   }
   const all = [...history.values()];
-  const mature = all.filter((r) => measuredAt && measuredAt - r.at >= 2 * day);
+  const savedAt = all.find((r) => r.savedAt)?.savedAt;
+  const age = (r: Reel) => (r.savedAt ?? measuredAt ?? 0) - r.at;
+  const mature = all.filter((r) => age(r) >= 2 * day);
   const measured = mature.filter((r): r is Measured => r.trial !== undefined && r.views !== undefined && Number.isFinite(r.views) && r.views >= 0);
   if (measured.length < mature.length) warnings.push("Some Reels are missing view counts or distribution details and are excluded.");
   const publicReels = measured.filter((r) => !r.trial);
@@ -131,7 +142,7 @@ export async function schedulerInsights(a: StoredAccount, posts: CalendarPost[],
     all.filter((r) => r.trial !== undefined),
     own.filter((p) => p.state === "scheduled"),
   );
-  const older = publicReels.filter((r) => measuredAt && measuredAt - r.at >= 30 * day);
+  const older = publicReels.filter((r) => age(r) >= 30 * day);
   const recycleBaseline = older.length >= 5 ? median(older.map((r) => r.views)) : undefined;
   const recycle = older
     .filter((r) => {
@@ -148,6 +159,7 @@ export async function schedulerInsights(a: StoredAccount, posts: CalendarPost[],
   return {
     timezone,
     measuredAt,
+    savedAt,
     warnings,
     regular,
     trials,

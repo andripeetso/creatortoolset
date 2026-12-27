@@ -89,6 +89,15 @@ it("suggests a strong older Reel, excluding a file that is already scheduled and
   expect(result.recommendations).toEqual([]);
 });
 
+it("fills missing metrics by media ID, keeps live zeroes, and checks the age of each saved reading", async () => {
+  const pulledAt = now - 5 * day;
+  history([{ ...reel(8, 1), insights: undefined }, reel(9, 0), { ...reel(6, 1), insights: undefined }]);
+  const posts = [6, 9, 8].map((age) => ({ id: "r" + age, kind: "reel", text: "", at: now - age * day, views: age }));
+  const result = await schedulerInsights({ ...account, posts, pulledAt }, []);
+  expect(result.savedAt).toBe(pulledAt);
+  expect(result.regular).toMatchObject({ samples: 2, medianViews: 4 });
+});
+
 it("uses the age at the saved reading when disconnected, never guesses the type of an external Reel", async () => {
   history([]);
   const posts = [8, 6, 10].map((age) => ({ id: "r" + age, at: now - age * day, text: "", kind: "reel", views: age }));

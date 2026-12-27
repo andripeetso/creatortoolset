@@ -1,4 +1,4 @@
-import { POST_LIMIT, PUBLISH_LABEL, type PublishAccount, type Trial } from "@contracts/publish";
+import { shortTitle, POST_LIMIT, PUBLISH_LABEL, type PublishAccount, type Trial } from "@contracts/publish";
 import type { BatchPlan, SocialVideo } from "@contracts/social";
 import type { PreparedReview, ReviewData } from "@contracts/finals-review";
 
@@ -222,7 +222,7 @@ export function spread(entries: Entry[], source: Entry, days: number) {
   return result;
 }
 
-const pair = (key: string, other: string | number) => JSON.stringify([key, other]);
+const pair = (key: string, other: string | number) => JSON.stringify([key, typeof other === "number" ? Math.floor(other / 60000) : other]);
 export function reviewRows(entries: Entry[], home: ReviewData, now: number): Row[] {
   const groups = byPiece(home.videos);
   const accounts = new Map(home.accounts.map((a) => [a.key, a]));
@@ -311,6 +311,7 @@ export function plansFor(rows: Row[]): BatchPlan[] {
           itemId: video.itemId,
           trial: d.trial,
           caption: d.caption ?? draft.caption,
+          ...(d.account.startsWith("youtube:") && { reviewedTitle: shortTitle(d.caption ?? draft.caption, video.label) }),
           at: d.at ?? -1,
         }))
       : [],

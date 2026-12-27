@@ -1,5 +1,5 @@
 import { DescriptionDraft } from "./DescriptionDraft";
-import { openings, type PostingTimes } from "@contracts/posting-times";
+import { occupiedMinutes, openings, type PostingTimes } from "@contracts/posting-times";
 import { useRef, useState } from "react";
 import { ChevronDown, Play } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -19,7 +19,7 @@ import { Alert, input, muted, social, useAction, when } from "./shared";
 
 const local = (d: Date) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
 const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-type Draft = DestinationOptions & { selected: boolean; at: string; lateMinutes?: number };
+type Draft = DestinationOptions & { selected: boolean; at: string; instant?: number; lateMinutes?: number };
 type Video = Pick<SocialVideo, "itemId" | "versionId">;
 const keyOf = (v: Video) => JSON.stringify([v.itemId, v.versionId]);
 const blocked = (a: PublishAccount) => a.publishingPermission === "expired" || a.publishingPermission === "missing";
@@ -71,12 +71,12 @@ export function PostComposer({
   function nextOpening(key: string) {
     const saved = schedules?.find((s) => s.account === key);
     if (!saved) return;
-    const occupied = new Set(pending.filter((p) => p.account === key && p.id !== edit?.id).map((p) => Math.floor(p.at / 60000)));
+    const occupied = occupiedMinutes(pending, key, edit?.id);
     return openings(saved, Math.max(Date.now() + 1, +new Date(day).setHours(0, 0, 0, 0)), 1, occupied)[0];
   }
   const base = (v: SocialVideo, key: string): Draft => {
     const at = initialAt ?? nextOpening(key);
-    return { selected: true, at: local(at ? new Date(at) : date), caption: v.caption, previous: latestId(v, key) };
+    return { selected: true, instant: at, at: local(at ? new Date(at) : date), caption: v.caption, previous: latestId(v, key) };
   };
   // Preserve every cut's edits independently, including unchecked destinations.
   const [drafts, setDrafts] = useState<Record<string, Record<string, Draft>>>(() => {
@@ -87,6 +87,7 @@ export function PostComposer({
           [edit.account]: {
             selected: true,
             at: local(new Date(edit.at)),
+            instant: edit.at,
             previous: latestId(video, edit.account),
             ...(!startLater && edit.revision && { pending: { action: "replace" as const, revisions: [edit.revision] } }),
             caption: edit.caption,
@@ -134,20 +135,22 @@ export function PostComposer({
   };
   function submit() {
     if (!video || save.busy || !keys.length) return;
+    const titleFor = (key: string, caption: string) =>
+      choices.find((a) => a.key === key)?.platform === "youtube" ? shortTitle(caption, video.label) : undefined;
     void save.run(
       async () => {
         if (!later) {
           const destinations: Record<string, DestinationOptions> = {};
           for (const key of keys) {
             const { trial, caption, pending, retry, previous } = current[key]!;
-            destinations[key] = { trial, caption, pending, previous, retry };
+            destinations[key] = { trial, caption, pending, previous, retry, reviewedTitle: titleFor(key, caption) };
           }
           const view = await publishItem(video.libraryId, video.pieceId, video.itemId, { accounts: keys, versionId: video.versionId, destinations });
           return { at: Date.now(), view };
         }
         const plans = keys.map((key): Plan => {
           const draft = current[key]!;
-          const at = new Date(draft.at);
+          const at = new Date(draft.instant ?? draft.at);
           if (!Number.isFinite(at.getTime()) || local(at) !== draft.at || at.getTime() <= Date.now())
             throw new Error("Choose a future time in " + zone + ".");
           return {
@@ -155,6 +158,7 @@ export function PostComposer({
             itemId: video.itemId,
             versionId: video.versionId,
             caption: draft.caption,
+            reviewedTitle: titleFor(key, draft.caption),
             trial: draft.trial,
             at: at.getTime(),
             lateMinutes: draft.lateMinutes,
@@ -390,7 +394,7 @@ export function PostComposer({
                           variant="outline"
                           onClick={() => {
                             const at = nextOpening(a.key);
-                            if (at) change(a.key, { at: local(new Date(at)) });
+                            if (at) change(a.key, { at: local(new Date(at)), instant: at });
                           }}
                         >
                           Use next opening
@@ -405,7 +409,7 @@ export function PostComposer({
                               aria-label={"Publish time for " + name}
                               className={input}
                               value={d.at}
-                              onChange={(e) => change(a.key, { at: e.target.value })}
+                              onChange={(e) => change(a.key, { at: e.target.value, instant: undefined })}
                             />
                           </label>
                           <label className="min-w-0">
