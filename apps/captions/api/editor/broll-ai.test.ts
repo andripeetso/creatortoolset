@@ -14,7 +14,7 @@ vi.mock("../ai-complete", async () => {
 });
 
 const { aiFor, completeWithFallback } = await import("../ai-complete");
-const { applyBrollPicks, brollDirectorPrompt, collectWindows, parseBrollPicks, directBroll } = await import("./broll-ai");
+const { applyBrollPicks, brollDirectorPrompt, collectWindows, loadClipCards, parseBrollPicks, directBroll } = await import("./broll-ai");
 const { brollStep } = await import("./broll");
 const { emptyTracks } = await import("./timeline");
 const { createUser } = await import("../users");
@@ -65,6 +65,37 @@ function talkingTimeline(): Timeline {
 describe("AI-directed B-roll (broll-ai)", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("keeps candidate order and duplicates, sharing search text but not stretches across versions", () => {
+    expect(loadClipCards([])).toEqual([]);
+    libraryDb().exec(`
+      INSERT INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES ('cards', 'ws', 'Clips', 'local', 0);
+      INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES
+        ('roll', 'cards', 'video', 'Roll', 'owner', 0),
+        ('jump', 'cards', 'video', 'Jump', 'owner', 0);
+      INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES
+        ('roll1', 'roll', 1, 'a', 1, 'a', 'ready', 'owner', 0),
+        ('roll2', 'roll', 2, 'b', 1, 'b', 'ready', 'owner', 0),
+        ('jump1', 'jump', 1, 'c', 1, 'c', 'ready', 'owner', 0);
+      INSERT INTO search_assets (asset_id, library_id, tags, description) VALUES ('roll', 'cards', ' mat ', ' Floor roll ');
+      INSERT INTO stretches (version_id, seg, source, a, b, motion, action, text, created_at) VALUES
+        ('roll2', 0, 'ai', 1, 3, 0, 2, 'Original', 0),
+        ('roll2', 0, 'user', 1, 3, 0, 4, 'Quick roll', 0),
+        ('jump1', 0, 'ai', 0, 2, 0, 3, 'Jump up', 0);
+    `);
+
+    const cards = loadClipCards([
+      src("roll2", "Second"), src("jump1", "Unindexed"), src("missing", "Missing"), src("roll1", "First"), src("roll2", "Repeat"),
+    ]);
+    const roll = { id: "roll2", tags: "mat", description: "Floor roll", stretches: ["1-3s [a4]: Quick roll"] };
+    expect(cards).toMatchObject([
+      { ...roll, title: "Second" },
+      { id: "jump1", tags: "", description: "", stretches: ["0-2s [a3]: Jump up"] },
+      { id: "missing", tags: "", description: "", stretches: [] },
+      { ...roll, id: "roll1", stretches: [] },
+      { ...roll, title: "Repeat" },
+    ]);
   });
 
   it("prompt surfaces orientation mismatch, animation style headroom, negation guidance, and user feedback", () => {

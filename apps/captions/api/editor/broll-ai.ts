@@ -410,14 +410,21 @@ export function collectWindows(
 }
 
 /** Loads search text + clean stretch summaries (including motion energy a1..a5) for the shortlisted candidate clips from SQLite. */
-function loadClipCards(clips: TimelineSource[], quality?: ReadonlyMap<string, ClipQuality>): ClipCard[] {
+export function loadClipCards(clips: TimelineSource[], quality?: ReadonlyMap<string, ClipQuality>): ClipCard[] {
   if (!clips.length) return [];
   const d = libraryDb();
   const ids = clips.map((c) => c.versionId);
   const ph = ids.map(() => "?").join(",");
   const meta = new Map<string, { tags: string; description: string }>();
+  // FTS5 leaves asset_id unindexed. Filter it once, then join only the matches
+  // to the requested versions. Cards without a match get empty text below.
   const rows = d
-    .prepare(`SELECT v.id, s.tags, s.description FROM asset_versions v LEFT JOIN search_assets s ON s.asset_id = v.asset_id WHERE v.id IN (${ph})`)
+    .prepare(`WITH wanted AS MATERIALIZED (
+      SELECT id, asset_id FROM asset_versions WHERE id IN (${ph})
+    ), matched AS MATERIALIZED (
+      SELECT asset_id, tags, description FROM search_assets WHERE asset_id IN (SELECT asset_id FROM wanted)
+    )
+    SELECT v.id, s.tags, s.description FROM wanted v JOIN matched s ON s.asset_id = v.asset_id`)
     .all(...ids) as { id: string; tags: string | null; description: string | null }[];
   for (const r of rows) meta.set(r.id, { tags: (r.tags ?? "").trim(), description: (r.description ?? "").trim() });
 
