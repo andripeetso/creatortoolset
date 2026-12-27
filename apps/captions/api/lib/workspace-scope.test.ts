@@ -8,7 +8,7 @@ const dataDir = mkdtempSync(path.join(tmpdir(), "ws-scope-"));
 process.env.DATA_DIR = dataDir;
 afterAll(() => rmSync(dataDir, { recursive: true, force: true }));
 
-const { inRequestWorkspace, currentWorkspaceId, inCurrentWorkspace } = await import("./workspace-scope");
+const { inRequestWorkspace, currentWorkspaceId, explicitWorkspaceId, inCurrentWorkspace } = await import("./workspace-scope");
 const { workspaceScope } = await import("./workshop/workspace");
 
 const projects = path.join(dataDir, "workshop", "projects");
@@ -40,4 +40,22 @@ it("keeps each workspace's things to it, by the window's header", async () => {
 it("a chat's own workspace wins over the window's header", async () => {
   const r = await workspaceScope.run({ id: "first" }, () => get({ "x-ct-workspace": "second" }));
   expect(r).toEqual({ ws: "first", here: ["a", "old"] });
+});
+
+it("checks the current owner and embedded id each time a workspace is selected", async () => {
+  const id = "named-workspace";
+  const file = path.join(projects, `${id}.json`);
+  project(id, 3);
+  expect(await explicitWorkspaceId(user, id)).toBe(id);
+  writeFileSync(file, JSON.stringify({ id: "other-workspace", owner: "ana" }));
+  expect(await explicitWorkspaceId(user, id)).toBeUndefined();
+  expect(await explicitWorkspaceId(user, "other-workspace")).toBe("other-workspace");
+  writeFileSync(file, JSON.stringify({ id, owner: "bob" }));
+  expect(await explicitWorkspaceId(user, id)).toBeUndefined();
+  writeFileSync(file, "{");
+  expect(await explicitWorkspaceId(user, id)).toBeUndefined();
+  project(id, 3);
+  expect(await explicitWorkspaceId(user, id)).toBe(id);
+  rmSync(file);
+  expect(await explicitWorkspaceId(user, id)).toBeUndefined();
 });
