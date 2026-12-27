@@ -1,6 +1,6 @@
 import { useState, type RefObject } from "react";
 import { CalendarClock, Copy, NotebookPen, X } from "lucide-react";
-import { POST_LIMIT, type PublishAccount, type Trial } from "@contracts/publish";
+import { POST_LIMIT, shortTitle, type PublishAccount, type Trial } from "@contracts/publish";
 import { destinationName } from "@contracts/social";
 import { Button } from "@/components/ui/button";
 import { input } from "../social/shared";
@@ -161,6 +161,9 @@ export function ReviewDetails({ row, accounts, noteRef, onChange, remaining, onS
                       value={d.at ? localTime(d.at) : ""}
                       onChange={(e) => update({ at: readTime(e.target.value) })}
                     />
+                  )}
+                  {a.platform === "youtube" && (
+                    <p className="text-xs text-muted-foreground">YouTube title · {shortTitle(d.caption ?? draft.caption, video.label)}</p>
                   )}
                   {d.caption === undefined ? (
                     <button className="text-xs text-muted-foreground hover:underline" onClick={() => update({ caption: draft.caption })}>

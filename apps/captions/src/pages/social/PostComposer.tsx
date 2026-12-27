@@ -1,8 +1,18 @@
+import { DescriptionDraft } from "./DescriptionDraft";
+import { openings, type PostingTimes } from "@contracts/posting-times";
 import { useRef, useState } from "react";
 import { ChevronDown, Play } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { POST_LIMIT, type DestinationOptions, type PendingPost, type Publication, type PublishAccount, type PublishView } from "@contracts/publish";
+import {
+  POST_LIMIT,
+  shortTitle,
+  type DestinationOptions,
+  type PendingPost,
+  type Publication,
+  type PublishAccount,
+  type PublishView,
+} from "@contracts/publish";
 import { destinationName, type CalendarPost, type Plan, type SocialVideo } from "@contracts/social";
 import { publishItem } from "@/lib/library";
 import { Alert, input, muted, social, useAction, when } from "./shared";
@@ -20,6 +30,8 @@ type Props = {
   history: Publication[];
   initial?: Video;
   day: Date;
+  initialAt?: number;
+  schedules?: PostingTimes[];
   edit?: CalendarPost;
   fixed?: boolean;
   account?: string;
@@ -28,7 +40,22 @@ type Props = {
   close: (at?: number, view?: PublishView, accounts?: string[]) => void;
 };
 
-export function PostComposer({ videos, accounts, pending, history, initial, day, edit, fixed, account, trial, later: startLater, close }: Props) {
+export function PostComposer({
+  videos,
+  accounts,
+  pending,
+  history,
+  initial,
+  day,
+  initialAt,
+  schedules,
+  edit,
+  fixed,
+  account,
+  trial,
+  later: startLater,
+  close,
+}: Props) {
   const opener = useRef(document.activeElement);
   const [selected, setSelected] = useState(initial ? keyOf(initial) : "");
   const [later, setLater] = useState(startLater);
@@ -41,7 +68,16 @@ export function PostComposer({ videos, accounts, pending, history, initial, day,
   date.setHours(10, 0, 0, 0);
   if (date.getTime() <= Date.now() && day.toDateString() === new Date().toDateString()) date.setHours(new Date().getHours() + 1);
   const latestId = (v: SocialVideo, key: string) => history.find((p) => p.account === key && p.versionId === v.versionId)?.id ?? null;
-  const base = (v: SocialVideo, key: string): Draft => ({ selected: true, at: local(date), caption: v.caption, previous: latestId(v, key) });
+  function nextOpening(key: string) {
+    const saved = schedules?.find((s) => s.account === key);
+    if (!saved) return;
+    const occupied = new Set(pending.filter((p) => p.account === key && p.id !== edit?.id).map((p) => Math.floor(p.at / 60000)));
+    return openings(saved, Math.max(Date.now() + 1, +new Date(day).setHours(0, 0, 0, 0)), 1, occupied)[0];
+  }
+  const base = (v: SocialVideo, key: string): Draft => {
+    const at = initialAt ?? nextOpening(key);
+    return { selected: true, at: local(at ? new Date(at) : date), caption: v.caption, previous: latestId(v, key) };
+  };
   // Preserve every cut's edits independently, including unchecked destinations.
   const [drafts, setDrafts] = useState<Record<string, Record<string, Draft>>>(() => {
     if (!video) return {};
@@ -63,11 +99,13 @@ export function PostComposer({ videos, accounts, pending, history, initial, day,
     const here = available.filter((a) => a.here);
     const chosen = trial
       ? available.find((a) => a.key === account && a.platform === "instagram")
-      : fixed && here.length === 1
-        ? here[0]
-        : fixed && available.length === 1
-          ? available[0]
-          : undefined;
+      : account && !fixed
+        ? available.find((a) => a.key === account)
+        : fixed && here.length === 1
+          ? here[0]
+          : fixed && available.length === 1
+            ? available[0]
+            : undefined;
     return chosen ? { [selected]: { [chosen.key]: { ...base(video, chosen.key), trial: trial ? "manual" : undefined } } } : {};
   });
   const current = drafts[selected] ?? {};
@@ -157,9 +195,9 @@ export function PostComposer({ videos, accounts, pending, history, initial, day,
         }}
       >
         <div className="space-y-1 border-b px-4 py-3 sm:px-5">
-          <DialogTitle>{edit && later ? "Edit schedule" : later ? "Schedule a Reel" : "Publish a Reel"}</DialogTitle>
+          <DialogTitle>{edit && later ? "Edit schedule" : later ? "Schedule a Reel or Short" : "Publish a Reel or Short"}</DialogTitle>
           <DialogDescription>
-            {later ? "Times in " + zone + ". Keep the server running at publish time." : "Each Reel goes live after processing."}
+            {later ? "Times in " + zone + ". Keep the server running at publish time." : "Each video goes live after processing."}
           </DialogDescription>
         </div>
         <div className="min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5">
@@ -335,6 +373,29 @@ export function PostComposer({ videos, accounts, pending, history, initial, day,
                           {d.caption.length} / {POST_LIMIT}
                         </span>
                       </label>
+                      {a.platform === "youtube" && (
+                        <p className={muted}>
+                          <strong>YouTube title · {shortTitle(d.caption, video?.label ?? "")}</strong>
+                          <span className="block">
+                            The first line also becomes the title, up to 100 characters. Use a square or vertical video up to three minutes long.
+                          </span>
+                        </p>
+                      )}
+                      {video && (
+                        <DescriptionDraft video={video} account={a.key} caption={d.caption} apply={(caption) => change(a.key, { caption })} />
+                      )}
+                      {later && schedules?.some((s) => s.account === a.key && s.slots.length > 0) && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            const at = nextOpening(a.key);
+                            if (at) change(a.key, { at: local(new Date(at)) });
+                          }}
+                        >
+                          Use next opening
+                        </Button>
+                      )}
                       {later && (
                         <div className="grid min-w-0 gap-2 text-sm sm:grid-cols-2">
                           <label className="min-w-0">
@@ -427,7 +488,7 @@ export function PostComposer({ videos, accounts, pending, history, initial, day,
             })}
             {!choices.length && (
               <a className="text-sm underline" href="/settings/connectors">
-                Connect an Instagram account or Facebook Page
+                Connect Instagram, Facebook or YouTube
               </a>
             )}
           </fieldset>

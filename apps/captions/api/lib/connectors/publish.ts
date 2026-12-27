@@ -1,10 +1,10 @@
 import { openAsBlob } from "node:fs";
-import type { Trial } from "../../../contracts/publish";
+import { shortTitle, type Trial } from "../../../contracts/publish";
 import { META_VERSION } from "../instagram/graph";
 import type { StoredAccount } from "./store";
 
 /**
- * One video to one Instagram account or Facebook Page as a Reel, through Meta's own API.
+ * One video to one Instagram account or Facebook Page as a Reel, or to YouTube as a Short.
  * Endpoints checked 2026-12-24 (Graph v27.0): Instagram content publishing (container, wait, media_publish) and the
  * Page video_reels phases. The login must carry instagram_content_publish / pages_manage_posts.
  */
@@ -27,6 +27,8 @@ type Published = { mediaId?: string; url?: string; warning?: string };
 export interface ReelJob {
   account: Pick<StoredAccount, "platform" | "platformId" | "handle" | "token">;
   caption: string;
+  label?: string;
+  type?: string;
   trial?: Trial;
   /** An address Meta can fetch the file from, when this server has one. */
   url?: string;
@@ -135,4 +137,59 @@ async function facebook(job: ReelJob): Promise<Published> {
   throw new UnconfirmedPost("Facebook didn't confirm the post. Check the Page before publishing it again.");
 }
 
-export const publishReel = (job: ReelJob): Promise<Published> => (job.account.platform === "facebook" ? facebook(job) : instagram(job));
+// videos.insert uploads to the channel selected at consent. It has no channel-id parameter.
+const GOOGLE = "https://www.googleapis.com";
+async function youtube(job: ReelJob): Promise<Published> {
+  const auth = { Authorization: `Bearer ${job.account.token}` };
+  const channel = await fetch(GOOGLE + "/youtube/v3/channels?part=id&mine=true", {
+    headers: auth, signal: AbortSignal.timeout(60_000), redirect: "error",
+  });
+  const items = rec(await channel.json().catch(() => null)).items;
+  if (!channel.ok || !Array.isArray(items) || items.length !== 1 || rec(items[0]).id !== job.account.platformId)
+    throw new Error("Could not verify this YouTube channel. Sign in again in Settings → Social accounts.");
+
+  // Resumable upload in one stream. Creating a session cannot post anything. Sending its body can.
+  const file = await openAsBlob(await job.file());
+  const type = job.type?.startsWith("video/") ? job.type : "application/octet-stream";
+  const session = await fetch(GOOGLE + "/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status", {
+    method: "POST", signal: AbortSignal.timeout(60_000), redirect: "error",
+    headers: { ...auth, "Content-Type": "application/json", "X-Upload-Content-Length": String(file.size), "X-Upload-Content-Type": type },
+    body: JSON.stringify({
+      snippet: { title: shortTitle(job.caption, job.label ?? ""), description: job.caption },
+      status: { privacyStatus: "public" },
+    }),
+  });
+  if (!session.ok) throw await youtubeError(session);
+  const location = session.headers.get("location");
+  if (!location || !URL.canParse(location) || new URL(location).origin !== GOOGLE)
+    throw new Error("YouTube did not return a valid upload address.");
+
+  job.posting();
+  const uploaded = await fetch(location, {
+    method: "PUT", signal: AbortSignal.timeout(30 * 60_000), redirect: "error",
+    headers: { ...auth, "Content-Type": type }, body: file,
+  }).catch(() => null);
+  if (uploaded && uploaded.status >= 400 && uploaded.status < 500 && uploaded.status !== 408) throw await youtubeError(uploaded);
+  const result = rec(await uploaded?.json().catch(() => null));
+  const mediaId = str(result.id);
+  if (!uploaded?.ok || !mediaId) throw new UnconfirmedPost("YouTube did not confirm the upload. Check YouTube Studio before trying again.");
+  const status = rec(result.status);
+  if (["failed", "rejected", "deleted"].includes(str(status.uploadStatus))) throw new Error("YouTube rejected this upload. Check YouTube Studio.");
+  if (status.privacyStatus !== "public")
+    throw new UnconfirmedPost(`YouTube accepted the upload but did not confirm public visibility. Check https://studio.youtube.com/video/${encodeURIComponent(mediaId)}/edit before trying again.`);
+  return { mediaId, url: "https://www.youtube.com/shorts/" + encodeURIComponent(mediaId) };
+}
+
+async function youtubeError(response: Response) {
+  const errors = rec(rec(await response.json().catch(() => null)).error).errors;
+  const reason = Array.isArray(errors) ? rec(errors[0]).reason : undefined;
+  if (reason === "quotaExceeded" || reason === "uploadLimitExceeded") return new Error("YouTube’s upload limit was reached. Try again later.");
+  if (response.status === 401 || response.status === 403)
+    return new Error("YouTube did not allow this upload. Sign in again in Settings → Social accounts and allow publishing.");
+  return new Error(`YouTube rejected the upload (HTTP ${response.status}).`);
+}
+
+export function publishReel(job: ReelJob): Promise<Published> {
+  if (job.account.platform === "youtube") return youtube(job);
+  return job.account.platform === "facebook" ? facebook(job) : instagram(job);
+}

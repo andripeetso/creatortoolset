@@ -1,21 +1,28 @@
 import type { PublishingPermission, SocialPlatform } from "./connectors";
 import type { Moves } from "./transition";
 
-/** Publishing a Finals video as a Reel to the person's own connected Instagram and Facebook accounts (api/library/publish.ts). */
+/** Publishing a Finals video as a Reel or Short to the person's own connected accounts (api/library/publish.ts). */
 
 export const POST_LIMIT = 2200;
 export function postCaption(own?: string | null, linked?: { text?: string }, fallback?: string) {
   return (own?.trim() ? own : linked?.text) || fallback || "";
 }
 
-export type PublishPlatform = Extract<SocialPlatform, "instagram" | "facebook">;
+export type PublishPlatform = Extract<SocialPlatform, "instagram" | "facebook" | "youtube">;
+export const PUBLISH_LABEL = { instagram: "Instagram", facebook: "Facebook", youtube: "YouTube Shorts" } as const;
+
+// The composer, batch review and uploader must show exactly the same title.
+export function shortTitle(caption: string, label: string) {
+  const first = caption.trim().split(/[\r\n]/, 1)[0];
+  return Array.from((first || label).replace(/[<>]/g, "").trim() || "Short").slice(0, 100).join("").trim();
+}
 
 /** A trial reel is shown first to people who don't follow the account. `manual`: shared with followers by hand in the Instagram app; `auto`: Instagram does it if the reel performs well. */
 export const TRIALS = ["manual", "auto"] as const;
 export type Trial = (typeof TRIALS)[number];
 
 export type PublishState = "running" | "done" | "failed" | "unconfirmed";
-/** A final request may have reached Meta before its answer was lost. A retiring process can still confirm it. */
+/** A final request may have reached the platform before its answer was lost. A retiring process can still confirm it. */
 export const PUBLISH_MOVES: Moves<PublishState> = {
   running: ["done", "failed", "unconfirmed"], unconfirmed: ["done", "failed"], failed: [], done: [],
 };
@@ -49,7 +56,7 @@ export interface Publication {
   trial?: Trial;
   state: PublishState;
   error?: string;
-  /** Confirmed live, but Meta dropped part of the requested post. */
+  /** The platform accepted the upload with a change to the requested post. */
   warning?: string;
   url?: string;
   at: number;

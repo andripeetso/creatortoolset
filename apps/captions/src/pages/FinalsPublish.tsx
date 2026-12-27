@@ -2,15 +2,13 @@ import { PostComposer } from "./social/PostComposer";
 import { when } from "./social/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CalendarDays, Loader2, Send } from "lucide-react";
-import type { PublishView } from "@contracts/publish";
+import { PUBLISH_LABEL as LABEL, type PublishView } from "@contracts/publish";
 import { Button } from "@/components/ui/button";
 import { getPublish } from "@/lib/library";
 import { onTopic, whenVisible } from "@/lib/sync";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
-const LABEL = { instagram: "Instagram", facebook: "Facebook" } as const;
-
-/** Publishes one version as a Reel on the connected accounts, and says how each is going. */
+/** Publishes one version as a Reel or Short on the connected accounts, and says how each is going. */
 export function PublishRow({
   libraryId,
   pieceId,

@@ -19,7 +19,7 @@ const { indexAsset } = await import("./query");
 const { addToFinals } = await import("./finals");
 const { settleStoppedPublishes } = await import("./publish");
 const { dispatchDue, checkReplies } = await import("./social");
-const { saveAccounts, patchAccount } = await import("../lib/connectors/store");
+const { saveAccounts, patchAccount, removeAccount } = await import("../lib/connectors/store");
 const { checkLinkedPages } = await import("../lib/connectors/linked-page");
 const { PACE } = await import("../lib/connectors/publish");
 const { currentSeq } = await import("../lib/sync");
@@ -83,6 +83,59 @@ function meta(say: (url: string, body: Record<string, unknown>) => unknown = () 
 afterEach(() => {
   vi.unstubAllGlobals();
   delete process.env.PUBLIC_ORIGIN;
+});
+
+it("dispatches a scheduled Short once to the selected channel, with fresh Google access and its own caption", async () => {
+  const f = await final();
+  const account = "youtube:UC1";
+  const { id: itemId, versionId } = f.piece.items[0]!;
+  const plan = { itemId, versionId, at: Date.now() + 60_000, account, caption: "First roll\nA short practice" };
+  const schedule = () => call("/api/library/social/schedule", { plans: [plan] });
+  const probe = (rotation: number, duration: number) =>
+    libraryDb().prepare("UPDATE asset_versions SET probe=? WHERE id=?").run(JSON.stringify({ width: 1920, height: 1080, rotation, duration }), versionId!);
+  saveAccounts("ana", [{ platform: "youtube", platformId: "UC1", handle: "tiny", via: "login", token: "old", refresh: "renew", expiresAt: 1, issuer: "service" }]);
+  vi.stubEnv("PLATFORM_SIGNIN_ORIGIN", "https://svc.test");
+  const calls: string[] = [];
+  const location = "https://www.googleapis.com/upload/youtube/v3/videos?upload_id=test";
+  const uploads: { title: string; description: string }[] = [];
+  const files: string[] = [];
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    calls.push(url);
+    if (url === "https://svc.test/api/platform-signin/refresh") return Response.json({ access_token: "renewed" });
+    if (new Headers(init.headers).get("Authorization") !== "Bearer renewed") throw new Error("Wrong token");
+    if (url.includes("/channels?")) return Response.json({ items: [{ id: "UC1" }] });
+    if (init.method === "POST" && url.includes("uploadType=resumable")) {
+      const body = JSON.parse(String(init.body));
+      if (body.status.privacyStatus !== "public") throw new Error("Wrong privacy");
+      uploads.push(body.snippet);
+      return new Response(null, { headers: { location } });
+    }
+    if (init.method !== "PUT" || url !== location) throw new Error("Unexpected upload");
+    files.push(await (init.body as Blob).text());
+    return Response.json({ id: "short1", status: { privacyStatus: "public" } });
+  });
+  try {
+    probe(90, 180);
+    expect((await schedule()).status).toBe(400); // Legacy analytics-only sign-in.
+    patchAccount("ana", account, { publishingPermission: "granted" });
+    expect((await f.send({ accounts: [account], trial: "manual" })).status).toBe(400);
+    expect((await call("/api/library/social/posts?account=" + account)).status).toBe(400);
+    probe(0, 30);
+    expect((await schedule()).status).toBe(400);
+    probe(90, 181);
+    expect((await f.send({ accounts: [account] })).status).toBe(400);
+    probe(90, 180);
+    expect((await schedule()).status).toBe(200);
+    expect(calls).toEqual([]);
+    await dispatchDue(plan.at);
+    await dispatchDue(plan.at);
+    expect(await settled(f.at)).toMatchObject([{ state: "done", platform: "youtube", url: "https://www.youtube.com/shorts/short1" }]);
+    expect(uploads).toEqual([{ title: "First roll", description: plan.caption }]);
+    expect(files).toEqual(["tiny video"]);
+  } finally {
+    vi.unstubAllEnvs();
+    removeAccount("ana", account);
+  }
 });
 
 describe("publishing a Finals video", () => {
@@ -512,6 +565,61 @@ describe("social calendar", () => {
   const root = "/api/library/social";
   const home = async () => (await (await call(root)).json()) as SocialHome;
   const account = "instagram:ig1";
+  it("saves scoped weekly openings without letting stale edits overwrite them", async () => {
+    const times = { account, timezone: "UTC", slots: [{ weekday: 2, time: "18:20" }], revision: "" };
+    const save = (changes = {}) => call(root + "/times", { ...times, ...changes });
+    expect((await save({ timezone: "bad/time" })).status).toBe(400);
+    expect((await save({ slots: times.slots.concat(times.slots) })).status).toBe(400);
+    const { revision } = (await (await save()).json()) as { revision: string };
+    expect((await save()).status).toBe(409);
+    expect((await home()).schedules).toContainEqual({ ...times, revision });
+    expect(((await (await call(root, undefined, nico)).json()) as SocialHome).schedules).toEqual([]);
+    expect((await save({ revision, slots: [] })).ok).toBe(true);
+    expect((await save({ revision })).status).toBe(409);
+  });
+
+  it("moves just the reviewed time, preserving trial settings and refusing stale or occupied minutes", async () => {
+    const { id: itemId, versionId } = (await final()).piece.items[0]!;
+    process.env.PUBLIC_ORIGIN = "https://studio.example.com";
+    const at = Math.ceil(Date.now() / 60000) * 60000 + 600000;
+    const plan = { itemId, versionId, account, at, trial: "manual", lateMinutes: 15, caption: "Hook" };
+    try {
+      const { ids } = (await (await call(root + "/schedule", { plans: [plan, { ...plan, at: at + 60000 }] })).json()) as { ids: string[] };
+      const id = ids[0];
+      const current = async () => (await home()).posts.find((p) => p.id === id)!;
+      const { revision } = await current();
+      const move = (time: number, headers = auth) => call(root + "/move", { id, revision, at: time }, headers);
+      expect((await move(1)).status).toBe(400);
+      expect((await move(at + 61000)).status).toBe(409);
+      expect((await move(at + 120000, nico)).status).toBe(409);
+      const moved = (await (await move(at + 120000)).json()) as { revision: string };
+      expect(moved.revision).not.toBe(revision);
+      expect(await current()).toMatchObject({ ...plan, at: at + 120000, revision: moved.revision });
+      expect((await move(at)).status).toBe(409);
+    } finally {
+      libraryDb().prepare("DELETE FROM social_schedule WHERE item=?").run(itemId);
+    }
+  });
+
+  it("only drafts for the chosen account and current cut, without scheduling", async () => {
+    const { id: itemId, versionId } = (await final()).piece.items[0]!;
+    const draft = { account, itemId, versionId, caption: "First hook", brief: "Keep it short" };
+    const ai = await import("../ai-complete");
+    const complete = vi.spyOn(ai, "completeWithFallback").mockResolvedValue("New hook");
+    vi.spyOn(ai, "aiFor").mockReturnValue({});
+    try {
+      expect((await call(root + "/draft", { ...draft, versionId: "old" })).status).toBe(400);
+      expect((await call(root + "/draft", draft, nico)).status).toBe(400);
+      expect(complete).not.toHaveBeenCalled();
+      expect(await (await call(root + "/draft", draft)).json()).toEqual({ caption: "New hook" });
+      expect(complete.mock.calls[0]![0]).toContain("instagram");
+      expect(JSON.parse(complete.mock.calls[0]![1])).toMatchObject({ draft: draft.caption, brief: draft.brief });
+      expect((await home()).posts.some((p) => p.itemId === itemId)).toBe(false);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it("uses the Workshop caption and excludes a whole piece when a sibling is hidden", async () => {
     const { registerLibrarySlot, resetLibrarySlots } = await import("./sources");
     const first = await final();

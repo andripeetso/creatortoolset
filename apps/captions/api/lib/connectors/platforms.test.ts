@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { accountsFromGrant, pullAccount, YT_REPORTS, ytReportParams, type YtReport, type YtReportId } from "./platforms";
+import { accountsFromGrant, exchangeCode, loginUrl, pullAccount, YT_REPORTS, ytReportParams, type YtReport, type YtReportId } from "./platforms";
 import type { StoredAccount } from "./store";
 
 // The YouTube pull on a fake channel: Data API and Analytics API answered from fixtures, no network.
@@ -36,6 +36,22 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   vi.useRealTimers();
+});
+
+it("asks Google for offline uploads and only enables Shorts when upload consent was granted", async () => {
+  vi.stubEnv("GOOGLE_CLIENT_ID", "client");
+  vi.stubEnv("GOOGLE_CLIENT_SECRET", "secret");
+  const back = "https://example.test/callback";
+  const login = new URL(loginUrl("google", back, "state").url);
+  const upload = "https://www.googleapis.com/auth/youtube.upload";
+  expect(login.searchParams.get("access_type")).toBe("offline");
+  expect(login.searchParams.get("scope")?.split(" ")).toContain(upload);
+  vi.stubGlobal("fetch", async () => Response.json({ access_token: "grant", scope: upload }));
+  const grant = await exchangeCode("google", "code", back);
+  fakeChannel();
+  expect(await accountsFromGrant("google", grant)).toMatchObject([{ platformId: "UC1", publishingPermission: "granted" }]);
+  expect(await accountsFromGrant("google", { ...grant, scope: "https://www.googleapis.com/auth/youtube.readonly" }))
+    .toMatchObject([{ publishingPermission: "missing" }]);
 });
 
 describe("Meta publishing permissions", () => {

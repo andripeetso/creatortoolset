@@ -1,6 +1,19 @@
-import { useRef, useState } from "react";
-import { Link, useParams, useSearchParams } from "react-router";
-import { ListVideo, CalendarDays, ChartNoAxesCombined, MessagesSquare, MessageSquareReply, FlaskConical, RefreshCw } from "lucide-react";
+import { PostingEditor } from "./PostingTimes";
+import { Insights } from "./Insights";
+import type { WeeklySlot } from "@contracts/posting-times";
+import { useEffect, useRef, useState } from "react";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router";
+import {
+  Clock3,
+  Lightbulb,
+  ListVideo,
+  CalendarDays,
+  ChartNoAxesCombined,
+  MessagesSquare,
+  MessageSquareReply,
+  FlaskConical,
+  RefreshCw,
+} from "lucide-react";
 import { destinationName, type SocialHome } from "@contracts/social";
 import { AppBar } from "@/components/AppBar";
 import { Button } from "@/components/ui/button";
@@ -14,6 +27,8 @@ import { Reports } from "./Reports";
 const tabs = [
   ["queue", "Queue", ListVideo],
   ["calendar", "Calendar", CalendarDays],
+  ["times", "Posting times", Clock3],
+  ["insights", "Insights", Lightbulb],
   ["trials", "Trial reels", FlaskConical],
   ["replies", "Auto replies", MessageSquareReply],
   ["audience", "Audience", MessagesSquare],
@@ -28,6 +43,8 @@ export default function SocialPage() {
 function Social() {
   const { tab } = useParams();
   const [query, setQuery] = useSearchParams();
+  const navigate = useNavigate();
+  const [suggestion, suggest] = useState<{ account: string; slots: WeeklySlot[] }>();
   const selected = query.get("account") ?? "";
   function setSelected(key: string) {
     const next = new URLSearchParams(query);
@@ -44,6 +61,10 @@ function Social() {
     const at = Number(query.get("day"));
     return at && Number.isFinite(new Date(at).getTime()) ? new Date(at) : new Date();
   });
+  const linkedDay = query.get("day");
+  useEffect(() => {
+    if (linkedDay && Number.isFinite(+new Date(Number(linkedDay)))) setDay(new Date(Number(linkedDay)));
+  }, [linkedDay]);
   const planning = page === "calendar" || page === "queue";
   let path = "?tab=" + page;
   if (page === "calendar") {
@@ -52,7 +73,9 @@ function Social() {
     path += "&from=" + from + "&until=" + until;
   }
   const { data: home, checked, error, busy, refresh } = useReport<SocialHome>(path, planning || page === "replies" ? 30000 : undefined);
-  const accounts = home?.accounts.filter((a) => page !== "trials" || a.platform === "instagram") ?? [];
+  const instagram = page === "trials" || page === "insights";
+  const accounts =
+    home?.accounts.filter((a) => (instagram ? a.platform === "instagram" : planning || page === "times" || a.platform !== "youtube")) ?? [];
   const linkedTrial = page === "trials" && !!selected;
   const account =
     accounts.find((a) => a.key === selected)?.key ??
@@ -63,14 +86,14 @@ function Social() {
     <div className="flex min-h-dvh flex-col">
       <AppBar tool="Scheduler" to="/scheduler" workspace />
       <main className="mx-auto w-full max-w-7xl min-w-0 space-y-5 px-4 py-5 sm:px-6">
-        <nav aria-label="Scheduler" className="grid grid-cols-3 gap-1 border-b sm:flex sm:flex-wrap">
+        <nav aria-label="Scheduler" className="grid grid-cols-2 gap-1 border-b min-[440px]:grid-cols-4 lg:flex lg:flex-wrap">
           {tabs.map(([key, label, Icon]) => (
             <Link
               key={key}
               to={
                 base +
                 key +
-                (account && (key !== "trials" || accounts.some((a) => a.key === account && a.platform === "instagram"))
+                (account && ((key !== "trials" && key !== "insights") || accounts.some((a) => a.key === account && a.platform === "instagram"))
                   ? "?account=" + encodeURIComponent(account)
                   : "")
               }
@@ -106,7 +129,7 @@ function Social() {
               {!accounts.length && !planning && <option value="">No connected accounts</option>}
             </select>
           )}
-          {(planning || page === "replies") && (
+          {(planning || page === "times" || page === "replies") && (
             <Button variant="outline" size="icon" aria-label="Refresh" disabled={busy} onClick={refresh}>
               <RefreshCw />
             </Button>
@@ -128,7 +151,11 @@ function Social() {
         )}
         {home && !accounts.length && (
           <p className="rounded-lg border p-4 text-sm">
-            {page === "trials" ? "Connect Instagram to compare trials. " : "Connect an Instagram account or Facebook Page for this workspace. "}
+            {instagram
+              ? "Connect Instagram to see results. "
+              : planning || page === "times"
+                ? "Connect Instagram, a Facebook Page or YouTube for this workspace. "
+                : "Connect an Instagram account or Facebook Page for this workspace. "}
             {editable && (
               <Link className="underline" to="/settings/connectors">
                 Social accounts
@@ -140,6 +167,7 @@ function Social() {
           (planning ? (
             <Calendar
               key={page}
+              schedules={home?.schedules}
               queue={page === "queue"}
               checked={checked}
               {...props}
@@ -148,6 +176,30 @@ function Social() {
               showAgenda={showAgenda}
               clearFilter={() => setSelected("")}
             />
+          ) : page === "times" ? (
+            account && (
+              <PostingEditor
+                {...props}
+                key={account + JSON.stringify(home?.schedules?.find((s) => s.account === account)?.revision)}
+                suggestion={suggestion?.account === account ? suggestion.slots : undefined}
+                clear={() => suggest(undefined)}
+              />
+            )
+          ) : page === "insights" ? (
+            account && (
+              <Insights
+                {...props}
+                key={account}
+                suggestTimes={
+                  editable
+                    ? (slots) => {
+                        suggest({ account, slots });
+                        navigate(base + "times?account=" + encodeURIComponent(account));
+                      }
+                    : undefined
+                }
+              />
+            )
           ) : page === "replies" ? (
             <Replies {...props} key={account} />
           ) : (

@@ -4,13 +4,17 @@ import { ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import { destinationName, type CalendarPost, type Plan, type SocialHome } from "@contracts/social";
 import type { PendingPost, Publication } from "@contracts/publish";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import type { PostingTimes } from "@contracts/posting-times";
+import { InstagramGrid } from "./InstagramGrid";
+import { network, Week } from "./Week";
 import { PostComposer } from "./PostComposer";
 import { undoable } from "@/lib/undo";
-import { Alert, base, card, muted, social, useAction, useReport, when, type Panel } from "./shared";
+import { Alert, base, card, input, muted, social, useAction, useReport, when, type Panel } from "./shared";
 
 import { Queue } from "./Queue";
 import { Series } from "./Series";
-import { dayKey, time, zone, status, thumb, postsByDay, needsAttention } from "./planning";
+import { dayKey, time, zone, status, thumb, postsByDay, needsAttention, occupiedMinutes } from "./planning";
 
 const planOf = (p: CalendarPost): Plan => ({
   at: p.at,
@@ -23,11 +27,13 @@ const planOf = (p: CalendarPost): Plan => ({
 });
 const identify = (p: CalendarPost) => ({ id: p.id, revision: p.revision });
 
-type DialogAction = { kind: "new" | "series" } | { kind: "edit" | "publish"; post: CalendarPost };
+type DialogAction =
+  { kind: "new"; day?: Date; account?: string; at?: number } | { kind: "series" } | { kind: "edit" | "publish"; post: CalendarPost };
 
 export function Calendar(
   props: Panel & {
     queue?: boolean;
+    schedules?: PostingTimes[];
     checked?: number;
     day?: Date;
     setDay?: (date: Date) => void;
@@ -37,6 +43,10 @@ export function Calendar(
 ) {
   const { home, account, editable, refresh } = props;
   const [query, setQuery] = useSearchParams();
+  const requestedView = query.get("view");
+  const view =
+    requestedView === "week" || requestedView === "month" || requestedView === "grid" ? requestedView : query.has("day") ? "month" : "week";
+  const [preview, setPreview] = useState("");
   const [localDay, setLocalDay] = useState(() => new Date());
   const day = props.day ?? localDay;
   const setDay = props.setDay ?? setLocalDay;
@@ -55,9 +65,9 @@ export function Calendar(
     });
     return () => cancelAnimationFrame(frame);
   }, [day, reveal]);
-  const [action, setAction] = useState<DialogAction | null>(query.has("item") ? { kind: "new" } : null);
+  const [action, setAction] = useState<DialogAction | null>(editable && query.has("item") ? { kind: "new" } : null);
   const [showHistory, setShowHistory] = useState(false);
-  const history = useReport<SocialHome>(props.queue && showHistory ? "?tab=calendar" : null);
+  const history = useReport<SocialHome>((props.queue ? showHistory : view === "grid") ? "?tab=calendar" : null);
   const [queueDay, setQueueDay] = useState("");
   const [queueVersion, setQueueVersion] = useState(0);
   const postingDay = props.queue ? (queueDay ? new Date(queueDay + "T12:00") : new Date()) : day;
@@ -65,7 +75,9 @@ export function Calendar(
   const data = props.day ? picker.data : home;
   const edit = action && "post" in action ? action.post : undefined;
   const cancel = useAction();
-  const disabled = !!action || cancel.busy;
+  const move = useAction();
+  const [proposal, setProposal] = useState<{ id: string; revision: string; at: number; confirmed?: string }>();
+  const disabled = !!action || cancel.busy || move.busy;
   const requested = query.get("item");
   const initial =
     edit ??
@@ -74,18 +86,64 @@ export function Calendar(
       : undefined);
   // The live feed owns every pending post and warning. Only merge older completed rows on demand.
   const liveIds = new Set(home.posts.map((p) => p.id));
-  const older = history.data?.posts.filter((p) => p.state === "done" && !p.error && !liveIds.has(p.id)) ?? [];
+  const older = history.data?.posts.filter((p) => p.state === "done" && (!props.queue || !p.error) && !liveIds.has(p.id)) ?? [];
   const posts = [...older, ...home.posts].filter((p) => (!account || p.account === account) && p.state !== "cancelled");
+  const visible =
+    proposal && !move.error
+      ? posts.map((p) =>
+          p.id === proposal.id && p.revision === proposal.revision && p.state === "scheduled"
+            ? { ...p, at: proposal.at, revision: proposal.confirmed ?? proposal.revision }
+            : p,
+        )
+      : posts;
+  const selected = visible.find((p) => p.id === preview);
+  const destinations = home.accounts.filter((a) => !account || a.key === account);
+  function reschedule(post: CalendarPost, at: number | null) {
+    if (!editable || disabled || !post.revision || post.state !== "scheduled") return;
+    if (at === post.at) {
+      setPreview("");
+      return;
+    }
+    const change = { id: post.id, revision: post.revision, at: at ?? 0 };
+    setProposal(at === null ? undefined : change);
+    void move.run(
+      async () => {
+        if (at === null || !Number.isFinite(at)) throw new Error("That time doesn't exist. Choose a different time.");
+        if (at <= Date.now()) throw new Error("Choose a time in the future.");
+        if (
+          occupiedMinutes(
+            posts.filter((p) => p.id !== post.id),
+            post.account,
+          ).has(Math.floor(at / 60000))
+        )
+          throw new Error("This account already has a post at that time.");
+        return social<{ revision: string }>("/move", change);
+      },
+      ({ revision }) => {
+        setProposal({ ...change, confirmed: revision });
+        if (preview && view === "week") setDay(new Date(change.at));
+        setPreview("");
+        refresh();
+        undoable("Post moved", () => social("/move", { id: post.id, revision, at: post.at }).then(refresh));
+      },
+    );
+  }
   function close(at?: number, _view?: unknown, accounts?: string[]) {
     setAction(null);
-    if (query.has("item")) setQuery({}, { replace: true });
+    setPreview("");
+    if (query.has("item")) {
+      const next = new URLSearchParams(query);
+      for (const key of ["item", "version", "trial"]) next.delete(key);
+      setQuery(next, { replace: true });
+    }
     if (at) {
       if (account && accounts?.some((key) => key !== account)) props.clearFilter?.();
       if (props.queue) {
         setQueueDay("");
         setQueueVersion((v) => v + 1);
         setDay(new Date(at));
-      } else select(new Date(at));
+      } else if (view === "month") select(new Date(at));
+      else setDay(new Date(at));
       refresh();
     }
   }
@@ -94,6 +152,7 @@ export function Calendar(
       () => social("/cancel", identify(post)),
       () => {
         refresh();
+        setPreview("");
         undoable("Schedule cancelled", () => social("/schedule", { plans: [planOf(post)] }).then(refresh));
       },
     );
@@ -185,7 +244,51 @@ export function Calendar(
   );
   return (
     <>
-      <Alert error={cancel.error} />
+      {!selected && <Alert error={cancel.error || move.error} />}
+      {selected && !action && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setPreview("");
+          }}
+        >
+          <DialogContent className="max-h-[90dvh] overflow-y-auto">
+            <DialogTitle>Post details</DialogTitle>
+            <DialogDescription>
+              {when(selected.at)} · {zone}
+            </DialogDescription>
+            <Alert error={cancel.error || move.error} />
+            {editable && selected.state === "scheduled" && selected.revision && (
+              <form
+                key={selected.revision}
+                className="flex flex-wrap items-end gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const value = String(new FormData(e.currentTarget).get("at"));
+                  const target = new Date(value);
+                  reschedule(selected, dayKey(target) + "T" + time(target) === value ? +target : null);
+                }}
+              >
+                <label className="flex-1 space-y-1 text-sm">
+                  Move to
+                  <input
+                    name="at"
+                    type="datetime-local"
+                    required
+                    disabled={disabled}
+                    className={input}
+                    defaultValue={dayKey(new Date(selected.at)) + "T" + time(new Date(selected.at))}
+                  />
+                </label>
+                <Button variant="outline" disabled={disabled}>
+                  Move post
+                </Button>
+              </form>
+            )}
+            {detailsFor(selected)}
+          </DialogContent>
+        </Dialog>
+      )}
       {history.error && (
         <div>
           <Alert error={history.error} />
@@ -215,7 +318,46 @@ export function Calendar(
           actions={actions}
         />
       ) : (
-        <Month {...{ day, setDay, select, posts, actions, details, detailsFor }} />
+        <>
+          <div role="group" aria-label="Calendar view" className="inline-flex rounded-lg bg-muted p-1">
+            {(["week", "month", "grid"] as const).map((key) => (
+              <Button
+                key={key}
+                size="sm"
+                variant={view === key ? "outline" : "ghost"}
+                aria-pressed={view === key}
+                disabled={disabled}
+                onClick={() => {
+                  const next = new URLSearchParams(query);
+                  next.set("view", key);
+                  setQuery(next, { replace: true });
+                }}
+              >
+                {key === "week" ? "Week" : key === "month" ? "Month" : "Instagram grid"}
+              </Button>
+            ))}
+          </div>
+          {view === "month" ? (
+            <Month {...{ day, setDay, select, posts: visible, actions, details, detailsFor }} />
+          ) : view === "grid" ? (
+            <InstagramGrid
+              posts={visible}
+              accounts={destinations}
+              actions={actions}
+              loading={history.busy}
+              onSelect={(post) => setPreview(post.id)}
+            />
+          ) : (
+            <Week
+              {...{ day, setDay, posts: visible, editable, disabled, actions }}
+              schedules={props.schedules ?? []}
+              accounts={destinations}
+              onSelect={(post) => setPreview(post.id)}
+              onMove={reschedule}
+              onNew={(day, slot) => setAction({ kind: "new", day, account: slot?.account.key, at: slot?.at })}
+            />
+          )}
+        </>
       )}
       {editable && action?.kind === "series" && data && (
         <Series
@@ -233,10 +375,12 @@ export function Calendar(
         <PostComposer
           videos={data.videos}
           accounts={home.accounts}
-          account={account}
+          account={action.kind === "new" ? (action.account ?? account) : account}
+          initialAt={action.kind === "new" ? action.at : undefined}
+          schedules={props.schedules}
           trial={!!query.get("trial")}
           initial={initial}
-          day={postingDay}
+          day={action.kind === "new" ? (action.day ?? postingDay) : postingDay}
           later={action.kind !== "publish"}
           edit={edit}
           close={close}
@@ -335,10 +479,16 @@ function Month({
                     key={p.id}
                     className={
                       "hidden w-full truncate rounded px-1 py-0.5 text-left sm:block " +
-                      (needsAttention(p, +today) ? "bg-red-500/15" : p.platform === "instagram" ? "bg-fuchsia-500/15" : "bg-blue-500/15")
+                      (needsAttention(p, +today)
+                        ? "bg-red-500/15"
+                        : p.platform === "instagram"
+                          ? "bg-fuchsia-500/15"
+                          : p.platform === "youtube"
+                            ? "bg-red-500/15"
+                            : "bg-blue-500/15")
                     }
                   >
-                    {p.platform === "instagram" ? "IG" : "FB"} {time(new Date(p.at))} · {p.trial ? "Trial · " : ""}
+                    {network(p.platform)} {time(new Date(p.at))} · {p.trial ? "Trial · " : ""}
                     {p.label || p.title}
                   </span>
                 ))}
@@ -353,6 +503,9 @@ function Month({
           </span>
           <span>
             <span className="text-blue-500">●</span> Facebook
+          </span>
+          <span>
+            <span className="text-red-500">●</span> YouTube Shorts
           </span>
           <span className="ml-auto">{zone}</span>
         </div>

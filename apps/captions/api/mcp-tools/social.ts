@@ -1,4 +1,6 @@
-import { POST_LIMIT, TRIALS } from "../../contracts/publish";
+import { slotsBetween } from "../../contracts/posting-times";
+import { validTimezone } from "../../contracts/automations";
+import { POST_LIMIT, shortTitle, TRIALS } from "../../contracts/publish";
 import { destinationName, type Plan, type RuleInput, type SocialHome } from "../../contracts/social";
 import { ToolError, type Args, type ToolModule } from "./types";
 
@@ -30,15 +32,27 @@ function futureTime(value: unknown) {
   throw new ToolError("Give a future date and time with a time zone offset.");
 }
 
+function freeTimes(home: SocialHome, a: Args) {
+  const schedule = home.schedules?.find((s) => s.account === a.openings_for);
+  if (!schedule?.slots.length) throw new ToolError("Set weekly posting times for this account in Scheduler first.");
+  const from = a.starting === undefined ? Date.now() + 1 : futureTime(a.starting);
+  const busy = new Set(
+    home.posts.filter((p) => p.account === a.openings_for && p.state !== "failed" && p.state !== "cancelled").map((p) => Math.floor(p.at / 60000)),
+  );
+  return slotsBetween(schedule, from, from + 14 * 86400000).filter((at) => !busy.has(Math.floor(at / 60000)));
+}
+
 export const socialTools: ToolModule = {
   defs: [
     {
       name: "finals_calendar",
       description:
-        "List the workspace’s Finals videos, connected publishing accounts, calendar and comment reply rules. Use the exact itemId, versionId, account key and revision in edits. Times are ISO UTC.",
+        "List the workspace’s Finals videos, connected publishing accounts, calendar and comment reply rules. Use the exact itemId, versionId, account key and revision in edits. Calendar timestamps are ISO UTC. Saved weekly posting times use the account time zone and Sunday is weekday 0.",
       inputSchema: {
         type: "object",
         properties: {
+          openings_for: { ...str, description: "Account key to list two weeks of unoccupied posting times." },
+          starting: { ...str, description: "Optional future ISO date and time with offset for openings." },
           piece: { ...str, description: "Only videos and posts for this Finals piece." },
           offset: { type: "integer", minimum: 0 },
           limit: { type: "integer", minimum: 1, description: "Page through video choices. Posts and rules are returned independently." },
@@ -86,7 +100,7 @@ export const socialTools: ToolModule = {
     {
       name: "finals_schedule",
       description:
-        "Schedule one or more public Reels, with a caption and future time per account. Only Instagram supports trial. Edit a pending schedule with id, revision and one plan. To cancel supply cancel=true, id and revision. Never deletes a published post.",
+        "Schedule public Reels or YouTube Shorts with a caption and future time per account. Shorts must be square or vertical and up to three minutes long. The first caption line also becomes the YouTube title, up to 100 characters. Only Instagram supports trial. Edit a pending schedule with id, revision and one plan. To cancel supply cancel=true, id and revision. Never deletes a published post.",
       inputSchema: { type: "object", properties: { ...revision, cancel: { type: "boolean" }, plans: { type: "array", items: plan } } },
     },
     {
@@ -102,10 +116,11 @@ export const socialTools: ToolModule = {
     {
       name: "finals_social_report",
       description:
-        "Read recent posts for a reply rule, audience questions and ideas from comments and messages, Instagram trial metrics by media ID, or 30 days of attributed ad purchases. Use an account key from finals_calendar.",
+        "Read recent posts for a reply rule, audience questions and ideas from comments and messages, Instagram trial metrics by media ID, Instagram insights (best times, repeats and reuse ideas), or 30 days of attributed ad purchases. Use an account key from finals_calendar.",
       inputSchema: {
         type: "object",
-        properties: { account: str, report: { type: "string", enum: ["posts", "audience", "trials", "ads"] } },
+        properties: { account: str, report: { type: "string", enum: ["posts", "audience", "trials", "ads", "insights"] },
+          timezone: { ...str, description: "IANA time zone for insights. Defaults to UTC." } },
         required: ["account", "report"],
       },
     },
@@ -125,7 +140,8 @@ export const socialTools: ToolModule = {
         posts: home.posts
           .filter((p) => !a.piece || items.has(p.itemId))
           .map((p) => ({ ...p, at: iso(p.at), startedAt: iso(p.startedAt), attemptAt: iso(p.attemptAt), finishedAt: iso(p.finishedAt) })),
-        link: ctx.origin + "/finals/social/calendar",
+        ...(a.openings_for ? { openings: freeTimes(home, a).map(iso) } : {}),
+        link: ctx.origin + "/scheduler/calendar",
       };
     },
     finals_prepare_review: async (a, ctx) => {
@@ -167,7 +183,7 @@ export const socialTools: ToolModule = {
             destinationName(account) +
             " · " +
             new Date(at).toISOString() +
-            (p.trial ? " · Trial (" + p.trial + ")" : " · Public Reel") +
+            (account.platform === "youtube" ? " · Public Short · " + shortTitle(p.caption, video.label) : p.trial ? " · Trial (" + p.trial + ")" : " · Public Reel") +
             (p.lateMinutes ? " · Skip after " + p.lateMinutes + " min" : " · Send even if late") +
             "\n" +
             p.caption,
@@ -205,8 +221,13 @@ export const socialTools: ToolModule = {
       return ctx.json(path + "/rules", "POST", { id, revision, rule });
     },
     finals_social_report: async (a, ctx) => {
-      if (!["posts", "audience", "trials", "ads"].includes(String(a.report))) throw new ToolError("Choose posts, audience, trials or ads.");
-      return ctx.json(path + "/" + a.report + "?account=" + encodeURIComponent(String(a.account)));
+      if (!["posts", "audience", "trials", "ads", "insights"].includes(String(a.report))) throw new ToolError("Choose posts, audience, trials, insights or ads.");
+      const query = new URLSearchParams({ account: String(a.account) });
+      if (a.report === "insights" && a.timezone !== undefined) {
+        if (typeof a.timezone !== "string" || !validTimezone(a.timezone)) throw new ToolError("Choose a time zone for the report.");
+        query.set("timezone", a.timezone);
+      }
+      return ctx.json(path + "/" + a.report + "?" + query);
     },
   },
   work: (name, _a, result) => {

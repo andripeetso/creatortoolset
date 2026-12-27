@@ -1,5 +1,5 @@
 import { PIECE_KINDS, type Collection, type Piece, type PieceItem, type PieceKind } from "../../contracts/library";
-import { postCaption, POST_LIMIT, TRIALS, type PublishView, type DestinationOptions } from "../../contracts/publish";
+import { PUBLISH_LABEL, shortTitle, postCaption, POST_LIMIT, TRIALS, type PublishView, type DestinationOptions } from "../../contracts/publish";
 import { ToolError, str, when, type Args, type ToolContext, type ToolModule } from "./types";
 
 // Finals for the assistant: the finished pieces a person keeps (reels, carousels with image/video slides, ads, and
@@ -137,7 +137,7 @@ export const finalsTools: ToolModule = {
     {
       name: "finals_publish",
       description:
-        "Publish a Finals video as a Reel on the user's connected Instagram accounts or Facebook Pages (piece: its id). Call it with no accounts first: it lists the ones it can go to and what was published before. accounts takes their handles or keys. For different captions or audiences use destinations instead, each with account key, caption, and optional trial, pending or retry. Choose a version explicitly when several have no winner. If already scheduled, pass pending with replace or keep only after checking the user's intent. retry takes the unconfirmed attempt ID after checking the account. caption is the post text (default: the version's post description). trial makes an Instagram trial reel, shown to non-followers first: \"manual\" (the user shares it with followers in the Instagram app) or \"auto\" (Instagram does if it performs well). It is public at once and can't be undone here, so publish only when the user asked for it. Call again with no accounts to check the result. An unconfirmed post may be live. Check the account before retrying.",
+        "Publish a Finals video as a Reel on Instagram or Facebook or as a YouTube Short (piece: its id). Shorts must be square or vertical and up to three minutes long. The first caption line also becomes the YouTube title, up to 100 characters. Call it with no accounts first: it lists the ones it can go to and what was published before. accounts takes their handles or keys. For different captions or audiences use destinations instead, each with account key, caption, and optional trial, pending or retry. Choose a version explicitly when several have no winner. If already scheduled, pass pending with replace or keep only after checking the user's intent. retry takes the unconfirmed attempt ID after checking the account. caption is the post text (default: the version's post description). trial makes an Instagram trial reel, shown to non-followers first: \"manual\" (the user shares it with followers in the Instagram app) or \"auto\" (Instagram does if it performs well). It is public at once and can't be undone here, so publish only when the user asked for it. Call again with no accounts to check the result. An unconfirmed post may be live. Check the account before retrying.",
       inputSchema: {
         type: "object", required: ["piece"],
         properties: {
@@ -395,7 +395,7 @@ export const finalsTools: ToolModule = {
       if (separate && (!Array.isArray(a.destinations) || !a.destinations.length || ["accounts", ...Object.keys(postOptions)].some((k) => given(a, k))))
         throw new ToolError("Use either accounts and shared settings or destinations with each account’s own settings.");
       const asked: Args[] = separate ? a.destinations as Args[] : Array.isArray(a.accounts) ? a.accounts.map((account) => ({ ...a, account })) : [];
-      if (!asked.length) return { ...said(view), ...(view.accounts.length ? {} : { note: "Add an Instagram account or Facebook Page in Settings → Social accounts." }) };
+      if (!asked.length) return { ...said(view), ...(view.accounts.length ? {} : { note: "Add an Instagram account, Facebook Page or YouTube channel in Settings → Social accounts." }) };
       const picked = asked.map((options) => {
         if (!options || typeof options.account !== "string" || (separate && typeof options.caption !== "string"))
           throw new ToolError("Give each destination an account and caption.");
@@ -440,9 +440,9 @@ export const finalsTools: ToolModule = {
           ...(waiting.length && (action === "keep" || action === "replace") ? { pending: { action, revisions: waiting.map((p) => p.revision).sort() } } : {}),
           ...(last?.state === "unconfirmed" ? { retry: last.id } : {}),
         };
-        const audience = options.trial === "auto" ? "Trial reel with automatic sharing to followers if it does well"
+        const audience = platform === "youtube" ? "Public Short · " + shortTitle(text, item.label || "Video") : options.trial === "auto" ? "Trial reel with automatic sharing to followers if it does well"
           : options.trial === "manual" ? "Trial reel with manual sharing to followers" : "Regular Reel";
-        lines.push(`@${handle} (${platform === "instagram" ? "Instagram" : "Facebook"}) · ${audience}`);
+        lines.push(`@${handle} (${PUBLISH_LABEL[platform]}) · ${audience}`);
         if (waiting.length) lines.push((action === "keep" ? "Keep" : "Replace") + " scheduled posts at " + dates);
         lines.push(text || "No post description.");
       }

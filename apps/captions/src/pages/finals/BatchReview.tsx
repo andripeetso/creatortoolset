@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Check, Clock, Flag, List, MonitorPlay, Undo2, X } from "lucide-react";
 import type { AssetCard } from "@contracts/library";
+import { PUBLISH_LABEL } from "@contracts/publish";
 import type { BatchPlan, SocialVideo } from "@contracts/social";
 import type { PreparedReview, ReviewData, ReviewProgress } from "@contracts/finals-review";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
@@ -468,7 +469,7 @@ function Session({ start, storageKey, cards, close, initial, home, plan, setPlan
                       {accepted.map(({ id, account, result }) => (
                         <div key={id} className="space-y-1 text-sm">
                           <p>
-                            {result?.platform === "instagram" ? "Instagram · " : result?.platform === "facebook" ? "Facebook · " : ""}@
+                            {result?.platform ? PUBLISH_LABEL[result.platform] + " · " : ""}@
                             {result?.handle ??
                               [...draft.destinations, ...(draft.unchecked ?? [])].find((d) => d.account === account)?.handle}
                           </p>

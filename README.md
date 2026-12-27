@@ -98,12 +98,19 @@ In the desktop app, filter Finals or open a folder and choose **Review videos**.
 ← and → to compare cuts, Space to play or pause, H to replay the first three seconds and C to leave a timed note.
 Press R for Ready, F to flag a change, L for Later or Z to undo. **Resume review** restores your place and notes on this computer.
 
-Choose Instagram or Facebook, set the audience and time, then apply those settings to other unchecked videos.
+Choose Instagram, Facebook or YouTube, set the audience and time, then apply those settings to other unchecked videos.
 **Check plan** shows the ready cuts and checks each destination. Confirm there to publish or schedule.
 You can also ask an assistant to prepare a batch with `finals_prepare_review`. Its link opens a draft for you to check.
 
-Open **Scheduler** beside **Finals** to see upcoming and published Reels, check failed posts or edit a schedule.
-**Plan series** fills open times on one Instagram account or Facebook Page in the order you choose.
+Open **Scheduler** beside **Finals** to check the queue, drag a scheduled post to another day or preview the Instagram grid.
+Set **Posting times** for each account in its own time zone. The composer and **Plan series** can skip occupied slots.
+Changing a weekly schedule leaves posts already in the queue in place. **Draft with AI** uses the current cut’s description
+and available transcript to suggest copy for a destination. Review the suggestion before choosing **Use draft**.
+**Insights** compares posting hours by median views, separates public and trial Reels, and points out repeated openings
+and older posts worth revisiting. Review suggested times before saving them to the weekly schedule.
+**Plan series** fills open times on one account in the order you choose. To publish Shorts, sign back in to YouTube
+with upload access. Choose a square or vertical video up to three minutes long. The first line of the post
+description becomes the title. Scheduler sends the video to YouTube at the scheduled time and requests public visibility.
 Review the dates and post descriptions before scheduling. For Instagram trials, choose **Manual trial** to decide
 yourself when to share with followers. **Trial reels** compares results, including saves and shares per 1,000 accounts reached.
 

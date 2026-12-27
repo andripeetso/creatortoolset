@@ -3,8 +3,10 @@ import { Hono } from "hono";
 import { randomBytes, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import type { AuthVars } from "../auth";
-import { PUBLISH_MOVES, TRIALS, type DestinationOptions, type PendingPost, type Publication, type PublishAccount, type PublishInput, type PublishPlatform, type PublishState, type PublishView, type Trial } from "../../contracts/publish";
+import { PUBLISH_LABEL, PUBLISH_MOVES, TRIALS, type DestinationOptions, type PendingPost, type Publication, type PublishAccount, type PublishInput, type PublishPlatform, type PublishState, type PublishView, type Trial } from "../../contracts/publish";
 import { publishReel, UnconfirmedPost } from "../lib/connectors/publish";
+import { freshToken } from "../lib/connectors/platforms";
+import { serviceRefresh } from "../lib/connectors/signin-service";
 import { publishingAccounts, readyToPublish } from "../lib/connectors/linked-page";
 import { publishingPermission, type StoredAccount } from "../lib/connectors/store";
 import { canMove } from "../lib/transition";
@@ -18,7 +20,7 @@ import { withPinnedCache } from "./storage/cache";
 import { mayServe } from "./upload-gate";
 
 /**
- * Publish a Finals video as a Reel on the person's own Instagram and Facebook accounts (Settings → Social accounts).
+ * Publish a Finals video as a Reel or Short on the person's own connected accounts (Settings → Social accounts).
  * Each account is one `publications` row, run in the background; a finished one leaves its link on the version as a posting.
  */
 
@@ -58,7 +60,7 @@ const shown = (r: Row): Publication => ({
   ...(r.trial ? { trial: r.trial } : {}), ...(r.error ? (r.state === "done" ? { warning: r.error } : { error: r.error }) : {}), ...(r.url ? { url: r.url } : {}),
 });
 
-export const publishable = (a: StoredAccount): boolean => (a.platform === "instagram" || a.platform === "facebook") && a.via === "login" && !!a.token && a.loginStatus !== "needs_reconnect";
+export const publishable = (a: StoredAccount): boolean => (a.platform === "instagram" || a.platform === "facebook" || a.platform === "youtube") && a.via === "login" && !!a.token && a.loginStatus !== "needs_reconnect";
 
 export async function destinations(username: string, workspace?: string): Promise<PublishAccount[]> {
   const name = workspace && (await ownedProjects(username)).find((p) => p.id === workspace)?.name;
@@ -118,6 +120,16 @@ export async function originalAvailable(key: string): Promise<boolean> {
   return !!at && !!(at.kind === "url" ? await blobs.stat(key).catch(() => null) : (await stat(at.path).catch(() => null))?.isFile());
 }
 
+/** YouTube assigns Shorts automatically from the duration and displayed aspect ratio of the original. */
+export function shortProblem(probe: unknown, caption: string) {
+  if (/[<>]/.test(caption)) return "Remove angle brackets from the YouTube description.";
+  if (Buffer.byteLength(caption) > 5000) return "Shorten the YouTube description to 5,000 bytes or less.";
+  const { width, height, rotation, duration } = JSON.parse(String(probe ?? "null")) ?? {};
+  if (!width || !height || !duration) return "Wait for Media Library to read the video dimensions and duration before publishing a YouTube Short.";
+  if (duration > 180 || (rotation % 180 ? height > width : width > height))
+    return "YouTube Shorts must be square or vertical and no longer than three minutes.";
+}
+
 export async function deliveryProblem(key: string, trial: boolean, available = originalAvailable(key)) {
   if (!await available) return NOT_HERE;
   if (trial && !publicOrigin()) {
@@ -165,11 +177,17 @@ async function run(id: string, o: Target, account: StoredAccount): Promise<void>
   let at: Awaited<ReturnType<typeof addressOf>> | undefined;
   try {
     if (account.platform === "instagram") at = await addressOf(o.key, o.type);
+    let token = account.instagramPublishing?.token ?? account.token;
+    if (account.platform === "youtube") {
+      const fresh = await freshToken(account, account.issuer === "service" ? serviceRefresh : undefined).catch(() => null);
+      if (!fresh?.token) throw new Error("Could not renew YouTube access. Sign in again in Settings → Social accounts.");
+      token = fresh.token;
+    }
     if (!currentPublication(o, account)) throw new Error(CHANGED);
     const { url, warning, mediaId } = await withPinnedCache(o.key, () =>
       publishReel({
-        account: { ...account, token: account.instagramPublishing?.token ?? account.token },
-        caption: o.caption, trial: o.trial, url: at?.url,
+        account: { ...account, token },
+        caption: o.caption, label: o.label, type: o.type, trial: o.trial, url: at?.url,
         file: () => blobs.localCopy(o.key),
         posting: () => {
           const active = writeBatch(() => currentPublication(o, account) && db().prepare(
@@ -240,7 +258,7 @@ publishApp.post("/:id/pieces/:pid/items/:iid/publish", async (c) => {
   for (const a of accounts) {
     const permission = publishingPermission(a);
     if (permission === "missing" || permission === "expired") {
-      const platform = a.platform === "instagram" ? "Instagram" : "Facebook";
+      const platform = PUBLISH_LABEL[a.platform as PublishPlatform];
       return bad(`Publishing permission for @${a.handle} on ${platform} ${permission === "expired" ? "expired" : "is missing"}. Sign in again in Settings → Social accounts and allow publishing.`);
     }
   }
@@ -253,9 +271,14 @@ publishApp.post("/:id/pieces/:pid/items/:iid/publish", async (c) => {
     jobs.push({ account, id: "pub_" + randomUUID().replace(/-/g, ""), options: { ...options, caption: options.caption.trim() } });
   }
 
-  const v = db().prepare("SELECT v.source_key, v.mime, a.kind, a.title, a.library_id FROM delivery_versions v JOIN delivery_items a ON a.id = v.asset_id WHERE v.id = ? AND a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL")
-    .get(item.version_id, libraryId) as { source_key: string; mime: string | null; title: string; kind: string; library_id: string } | undefined;
-  if (v?.kind !== "video") return bad("Only a video can be published as a Reel");
+  const v = db().prepare("SELECT v.source_key, v.mime, v.probe, a.kind, a.title, a.library_id FROM delivery_versions v JOIN delivery_items a ON a.id = v.asset_id WHERE v.id = ? AND a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL")
+    .get(item.version_id, libraryId) as { source_key: string; probe: string | null; mime: string | null; title: string; kind: string; library_id: string } | undefined;
+  if (v?.kind !== "video") return bad("Only a video can be published as a Reel or Short");
+  for (const job of jobs) {
+    if (job.account.platform !== "youtube") continue;
+    const issue = shortProblem(v.probe, job.options?.caption ?? "");
+    if (issue) return bad(issue);
+  }
   const gate = await mayServe({ id: v.library_id, versionId: item.version_id }, "original");
   if (!gate.ok) return c.json(gate.body, gate.status);
   const problem = await deliveryProblem(v.source_key, jobs.some((j) => !!j.options?.trial));

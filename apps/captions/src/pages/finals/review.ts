@@ -1,4 +1,4 @@
-import { POST_LIMIT, type PublishAccount, type Trial } from "@contracts/publish";
+import { POST_LIMIT, PUBLISH_LABEL, type PublishAccount, type Trial } from "@contracts/publish";
 import type { BatchPlan, SocialVideo } from "@contracts/social";
 import type { PreparedReview, ReviewData } from "@contracts/finals-review";
 
@@ -274,7 +274,7 @@ export function reviewRows(entries: Entry[], home: ReviewData, now: number): Row
       for (const d of draft.destinations) {
         const a = accounts.get(d.account);
         const label =
-          (a ? (a.platform === "instagram" ? "Instagram · " : "Facebook · ") : "") + "@" + (d.handle || a?.handle || "disconnected");
+          (a ? PUBLISH_LABEL[a.platform] + " · " : "") + "@" + (d.handle || a?.handle || "disconnected");
         if (!a || blocked(a) || a.handle !== d.handle) problems.push(label + " needs reconnecting or reselecting");
         const caption = d.caption ?? draft.caption;
         if (caption.length > POST_LIMIT) problems.push(label + " description is too long");
@@ -318,7 +318,7 @@ export function plansFor(rows: Row[]): BatchPlan[] {
 }
 
 export const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-export const audience = (trial?: Trial) => (trial === "auto" ? "Automatic trial" : trial === "manual" ? "Manual trial" : "Regular Reel");
+export const audience = (trial?: Trial) => (trial === "auto" ? "Automatic trial" : trial === "manual" ? "Manual trial" : "Public");
 
 export type Filter = "all" | "issues" | "unchecked" | "flag" | "later" | "ready" | "sent";
 export function matches(row: Row, filter: Filter) {

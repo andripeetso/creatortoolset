@@ -526,6 +526,10 @@ it("schedules and cancels through chat and asks before enabling automatic replie
   expect((await tool(anaKey, "finals_calendar", {piece: pid})).value.videos).toEqual([video]);
   expect((await tool(anaKey, "finals_calendar", {limit: 1})).value).toMatchObject({next_offset: 1});
   const account = "instagram:garden";
+  libraryDb().prepare("INSERT INTO social_posting_times VALUES(?,?,?,?,?,?)")
+    .run("ana","",account,"UTC",JSON.stringify([{weekday:1,time:"14:15"}]),"first");
+  const open = await tool(anaKey,"finals_calendar",{openings_for:account,starting:"2090-01-01T00:00:00Z"});
+  expect(open.value.openings).toEqual(["2090-01-02T14:15:00.000Z","2090-01-09T14:15:00.000Z"]);
   const { itemId, versionId } = video;
   const at = new Date(Date.now() + 600000).toISOString();
   const plans = [{ itemId, versionId, account, at, trial: "manual", caption: "Roll!" }];

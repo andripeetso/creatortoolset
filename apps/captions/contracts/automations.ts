@@ -107,7 +107,7 @@ export function validTimezone(tz: string): boolean {
 }
 
 /** The wall clock of instant t in zone tz, read as if it were UTC (ms). */
-function wallOf(t: number, tz: string): number {
+export function wallOf(t: number, tz: string): number {
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone: tz,
     hourCycle: "h23",
@@ -129,7 +129,7 @@ const offsetAt = (t: number, tz: string) => wallOf(t, tz) - Math.floor(t / 1000)
  * it gives the instant after the jump; a repeated time gives its later occurrence (the standard-time one). Either way
  * the day after is back on time.
  */
-function instantOf(wall: number, tz: string): number {
+export function instantOf(wall: number, tz: string): number {
   const o1 = offsetAt(wall, tz);
   const t1 = wall - o1;
   const o2 = offsetAt(t1, tz);

@@ -143,6 +143,10 @@ export function workspaceInstagramLogin(user: string, projectId?: string): { tok
 }
 
 export function publishingPermission(a: StoredAccount): ConnectedAccount["publishingPermission"] {
+  if (a.platform === "youtube" && a.via === "login") {
+    if (!a.refresh && a.expiresAt !== undefined && a.expiresAt <= Date.now()) return "expired";
+    return a.publishingPermission ?? "missing"; // Previous Google sign-ins only requested analytics.
+  }
   const until = a.instagramPublishing?.expiresAt;
   return until !== undefined && until <= Date.now() ? "expired" : a.publishingPermission;
 }

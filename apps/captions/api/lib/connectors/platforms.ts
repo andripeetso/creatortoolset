@@ -63,7 +63,8 @@ const form = (params: Record<string, string>): RequestInit => ({
 const META_SCOPES = ["pages_show_list", "pages_read_engagement", "pages_read_user_content", "read_insights", "business_management", "instagram_basic", "instagram_manage_insights", "instagram_manage_comments"];
 /** Asked for only with META_PUBLISH=1: Meta refuses the whole sign-in when its app doesn't have them. */
 const META_PUBLISH_SCOPES = ["instagram_content_publish", "pages_manage_posts"];
-const GOOGLE_SCOPES = ["https://www.googleapis.com/auth/youtube.readonly", "https://www.googleapis.com/auth/yt-analytics.readonly"];
+const YOUTUBE_UPLOAD = "https://www.googleapis.com/auth/youtube.upload";
+const GOOGLE_SCOPES = [YOUTUBE_UPLOAD, "https://www.googleapis.com/auth/youtube.readonly", "https://www.googleapis.com/auth/yt-analytics.readonly"];
 const TIKTOK_SCOPES = ["user.info.basic", "user.info.profile", "user.info.stats", "video.list"];
 
 /** The login page to send the user to, and the PKCE verifier to keep with the state (TikTok). */
@@ -101,6 +102,7 @@ type NewAccount = Omit<StoredAccount, "key" | "connectedAt">;
 /** A platform's token answer, the fields the accounts are made from. Meta's is already the long-lived user token. */
 export interface Grant {
   access_token: string;
+  scope?: string;
   refresh_token?: string;
   expires_in?: number;
   /** TikTok's id for the user. */
@@ -109,6 +111,7 @@ export interface Grant {
 
 const grantOf = (t: Rec): Grant => ({
   access_token: str(t.access_token),
+  ...(str(t.scope) ? { scope: str(t.scope) } : {}),
   ...(str(t.refresh_token) ? { refresh_token: str(t.refresh_token) } : {}),
   ...(num(t.expires_in) !== undefined ? { expires_in: num(t.expires_in) } : {}),
   ...(str(t.open_id) ? { open_id: str(t.open_id) } : {}),
@@ -276,6 +279,7 @@ export async function accountsFromGrant(kind: LoginKind, t: Grant): Promise<NewA
     const ch = await getJson("https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&mine=true", { headers: { Authorization: `Bearer ${token}` } });
     const items = Array.isArray(ch.items) ? ch.items.filter(isRec) : [];
     if (!items.length) throw new Error("The Google account has no YouTube channel");
+    const uploading = t.scope?.split(/\s+/).includes(YOUTUBE_UPLOAD);
     return items.map((c) => {
       const sn = isRec(c.snippet) ? c.snippet : {};
       return {
@@ -286,6 +290,7 @@ export async function accountsFromGrant(kind: LoginKind, t: Grant): Promise<NewA
         avatar: isRec(sn.thumbnails) && isRec(sn.thumbnails.default) ? str(sn.thumbnails.default.url) : undefined,
         via: "login" as const,
         token,
+        publishingPermission: uploading ? ("granted" as const) : ("missing" as const),
         refresh: t.refresh_token,
         expiresAt: Date.now() + (t.expires_in ?? 3600) * 1000,
       };

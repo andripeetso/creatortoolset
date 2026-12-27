@@ -450,7 +450,7 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
         }
       >
         {card}
-        <p className="text-xs text-muted-foreground">Publishing supports Instagram and Facebook. Unavailable for publishing · {unavailableDestinations.join(", ")}.</p>
+        <p className="text-xs text-muted-foreground">Publishing supports Instagram, Facebook and YouTube Shorts. Unavailable for publishing · {unavailableDestinations.join(", ")}.</p>
       </Section>
     </>
   );
@@ -502,7 +502,7 @@ function AccountRow({ id, row, a, back, tag, items, signIn, copy }: { id?: Searc
         <>
           {!status && <InUse>{a.publishingPermission === "granted" ? "Publishing permission granted" : "Signed in"}</InUse>}
           {publicOnly && !needsSignIn && signIn}
-          {(needsSignIn || meta) && reconnect && copy && (
+          {(needsSignIn || meta || (!publicOnly && login === "google" && a.publishingPermission !== "granted")) && reconnect && copy && (
             <>
               {meta ? (
                 <MetaSignInButton key={reconnect} platform={a.platform} label="Sign in again" account={at(a.handle)} href={reconnect} />

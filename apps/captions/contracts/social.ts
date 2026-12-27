@@ -1,9 +1,9 @@
-import type { Publication, PublishAccount, Trial } from "./publish";
+import { PUBLISH_LABEL, type Publication, type PublishAccount, type Trial } from "./publish";
 
 /** Listed in Settings so a read-only connection is distinguishable from a publishing destination. */
-export const unavailableDestinations = ["TikTok", "YouTube Shorts", "Threads", "LinkedIn", "Pinterest", "X"] as const;
+export const unavailableDestinations = ["TikTok", "Threads", "LinkedIn", "Pinterest", "X"] as const;
 export const destinationName = (a: Pick<PublishAccount, "platform" | "handle">) =>
-  (a.platform === "instagram" ? "Instagram" : "Facebook") + " · @" + a.handle;
+  PUBLISH_LABEL[a.platform] + " · @" + a.handle;
 
 export interface SocialVideo {
   libraryId: string;
@@ -67,6 +67,7 @@ export interface ReplyRule extends Omit<RuleInput, "enabled"> {
 export interface SocialHome {
   moreHistory?: boolean;
   accounts: PublishAccount[];
+  schedules?: import("./posting-times").PostingTimes[];
   videos: SocialVideo[];
   posts: CalendarPost[];
   rules: ReplyRule[];

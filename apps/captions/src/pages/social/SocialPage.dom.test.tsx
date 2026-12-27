@@ -154,6 +154,58 @@ it("keeps audiences separate across accounts and never sends a trial to Facebook
   ]);
 });
 
+it("previews a weekly schedule and saves only on request for the selected account", async () => {
+  const writes: unknown[] = [];
+  await show((url, body) => {
+    if (url.endsWith("/times")) {
+      writes.push(JSON.parse(body!));
+      return { revision: "saved" };
+    }
+    return home;
+  });
+  await click(document.querySelector<HTMLAnchorElement>('nav a[href*="/scheduler/times"]')!);
+  await press("Every day");
+  await press("Add time");
+  expect(document.body.textContent).toContain("Skips times");
+  expect(writes).toHaveLength(0);
+  await press("Save posting times");
+  expect(writes).toEqual([
+    {
+      account: "ig",
+      revision: "",
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      slots: [1, 2, 3, 4, 5, 6, 0].map((weekday) => ({ weekday, time: "09:00" })),
+    },
+  ]);
+});
+
+it("uses the saved week and keeps generated copy separate until accepted", async () => {
+  const plans: BatchPlan[] = [];
+  const times = { account: "ig", timezone: "UTC", revision: "one", slots: [{ weekday: 2, time: "19:00" }] };
+  await show((url, body) => {
+    if (url.endsWith("/draft")) return { caption: "A different opening" };
+    if (url.endsWith("/batch")) {
+      plans.push(...JSON.parse(body!).plans);
+      return { results: [{ id: "one" }, { id: "two" }] };
+    }
+    return { ...home, schedules: [times] };
+  });
+  await press("Plan series");
+  await press("Add available");
+  await press("Draft with AI");
+  await press("Generate");
+  expect(document.querySelector("textarea")?.value).toBe("First");
+  await press("Use draft");
+  await select(0, "fb");
+  expect(document.querySelector("textarea")?.value).toBe("First");
+  await select(0, "ig");
+  await press("Schedule 2 posts");
+  expect(plans.map((p) => p.caption)).toEqual(["A different opening", "Second"]);
+  expect(new Date(plans[0]!.at).getUTCDay()).toBe(2);
+  expect(new Date(plans[0]!.at).getUTCHours()).toBe(19);
+  expect(plans[1]!.at - plans[0]!.at).toBe(7 * 86400000);
+});
+
 it("holds reviewed times through a clock change and moves them only on request", async () => {
   const first = +new Date("2090-02-01T09:00");
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -220,4 +272,25 @@ it("surfaces partial publication and searches older posts without polling histor
   await refresh();
   expect(calls.filter((url) => url.endsWith("tab=calendar"))).toHaveLength(1);
   expect(calls.at(-1)).toContain("tab=queue");
+});
+
+it("previews the first caption line as a Short title and schedules the full text without trial options", async () => {
+  const plans: BatchPlan[] = [];
+  await show((url, body) => {
+    if (url.endsWith("/batch")) {
+      plans.push(...JSON.parse(body!).plans);
+      return { results: [{ id: "short" }, { id: "another" }] };
+    }
+    return { ...home, accounts: [{ key: "yt", handle: "tiny", platform: "youtube", here: true, publishingPermission: "granted" }] };
+  });
+  await press("Plan series");
+  await press("Add available");
+  const caption = "First roll\nTry it again";
+  await input(document.querySelector<HTMLTextAreaElement>('[aria-label="Post description for A"]')!, caption);
+  const dialog = document.querySelector('[role="dialog"]')!;
+  expect(dialog.textContent).toContain("YouTube title · First roll");
+  expect(dialog.textContent).not.toContain("Manual trial");
+  await press("Schedule 2 posts");
+  expect(plans[0]).toMatchObject({ account: "yt", caption });
+  expect(plans[0]?.trial).toBeUndefined();
 });

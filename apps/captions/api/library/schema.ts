@@ -1058,4 +1058,9 @@ export const MIGRATIONS: string[] = [
   `CREATE TABLE finals_reviews (
      id TEXT PRIMARY KEY, owner TEXT NOT NULL, workspace TEXT NOT NULL, videos TEXT NOT NULL
    );`,
+  `CREATE TABLE social_posting_times (
+     owner TEXT NOT NULL, workspace TEXT NOT NULL, account TEXT NOT NULL,
+     timezone TEXT NOT NULL, slots TEXT NOT NULL, revision TEXT NOT NULL,
+     PRIMARY KEY(owner,workspace,account)
+   );`,
 ];

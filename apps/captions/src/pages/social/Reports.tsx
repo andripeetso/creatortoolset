@@ -1,8 +1,8 @@
-import { trialRates } from "./planning";
+import { thumb, trialRates } from "./planning";
 import { useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { RefreshCw, Star } from "lucide-react";
-import type { AdReport, AdResult, Audience, SocialVideo, Topic, TrialStats } from "@contracts/social";
+import type { AdReport, AdResult, Audience, CalendarPost, SocialVideo, Topic, TrialStats } from "@contracts/social";
 import { Button } from "@/components/ui/button";
 import { canChange, useMe } from "@/lib/auth";
 import { patchPieceItem } from "@/lib/library";
@@ -19,7 +19,7 @@ const explain = {
 
 export function Reports(props: Panel & { page: keyof typeof explain; initialPiece?: string | null }) {
   const { page, account } = props;
-  const [piece, setPiece] = useState(() => props.home.videos.find(v=>v.pieceId===props.initialPiece)?.pieceId ?? "");
+  const [piece, setPiece] = useState(() => props.home.videos.find((v) => v.pieceId === props.initialPiece)?.pieceId ?? "");
   const [limit, setLimit] = useState(5);
   const byVersion = new Map(props.home.videos.map((v) => [v.versionId, v.pieceId]));
   const tested = [
@@ -141,9 +141,45 @@ function Ideas({ report }: { report: Audience }) {
   );
 }
 
-const metrics = { views: "Views", reach: "Reach", watchMs: "Avg. watch", saved: "Saves", shares: "Shares", saveRate: "Saves per 1,000 reached", shareRate: "Shares per 1,000 reached" };
+const metrics = {
+  views: "Views",
+  reach: "Reach",
+  watchMs: "Avg. watch",
+  saved: "Saves",
+  shares: "Shares",
+  saveRate: "Saves per 1,000 reached",
+  shareRate: "Shares per 1,000 reached",
+};
 type Metric = keyof typeof metrics;
 const number = (n?: number) => (n === undefined ? "—" : n.toLocaleString());
+type TrialRow = { v: SocialVideo; p?: CalendarPost; stats?: ReturnType<typeof trialRates> };
+
+// Compare complete tests only. A re-post of one cut is a different exposure, not another opening.
+function trialComparison(rows: TrialRow[], metric: Metric) {
+  const trials = rows.filter((row) => row.p && row.p.state !== "failed");
+  if (!trials.length) return;
+  if (trials.length < 2) return "Schedule another cut to compare openings.";
+  if (trials.some((row) => row.p!.state !== "done")) return "Compare openings after all trials finish publishing.";
+  if (new Set(trials.map((row) => row.v.versionId)).size !== trials.length) return "A cut ran more than once. Compare the individual results below.";
+  if (new Set(trials.map((row) => row.p!.trial)).size > 1)
+    return "These trials used different sharing settings. Compare the individual results below.";
+  const ages: number[] = [];
+  for (const { p, stats } of trials) {
+    if (!stats?.checkedAt || stats.error || stats[metric] === undefined) return "Waiting for complete results for this metric.";
+    ages.push(stats.checkedAt - (p!.finishedAt ?? p!.at));
+  }
+  if (Math.min(...ages) < 48 * 3600000) return "Give each opening at least 48 hours before comparing results.";
+  if (Math.max(...ages) > Math.min(...ages) * 1.1)
+    return "These trials differ in age by more than 10%. Older cuts have had more time to collect views.";
+  const [first, second] = trials;
+  if (first!.stats![metric] === second!.stats![metric]) return "The top cuts are tied on " + metrics[metric].toLowerCase() + ".";
+  return (
+    <>
+      <strong>{first!.v.label}</strong> leads {trials.length} cuts on {metrics[metric].toLowerCase()}. Preview the openings before choosing a winner.
+    </>
+  );
+}
+
 function Trials({
   account,
   home,
@@ -211,19 +247,14 @@ function Trials({
             }));
           })
           .sort((a, b) => (b.stats?.[metric] ?? -1) - (a.stats?.[metric] ?? -1));
-        const top = rows[0]?.stats?.[metric];
-        const ages = rows.flatMap(({ p, stats }) =>
-          p?.state === "done" && stats?.checkedAt && !stats.error ? [Math.max(0, stats.checkedAt - (p.finishedAt ?? p.at))] : [],
-        );
-        const comparable =
-          ages.length === rows.filter(({ p }) => p?.state === "done").length && ages.length > 1 && Math.max(...ages) <= Math.min(...ages) * 1.1;
-        const runnerUp = rows.find((r) => r.v.itemId !== rows[0]?.v.itemId)?.stats?.[metric];
+        const comparison = trialComparison(rows, metric);
         return (
           <section className={card} key={id}>
             <Link to={"/finals/" + id} className="font-semibold hover:underline">
               {title}
             </Link>
-            {rows.map(({ v, p, stats }, i) => (
+            {comparison && <p className="rounded-lg bg-muted px-3 py-2 text-sm">{comparison}</p>}
+            {rows.map(({ v, p, stats }) => (
               <div key={p?.id ?? v.itemId} className="flex flex-wrap items-center gap-4 border-t pt-3">
                 <div className="min-w-40 flex-1 space-y-1">
                   <h3 className="font-medium">
@@ -239,9 +270,18 @@ function Trials({
                     </p>
                   )}
                   {p?.state === "done" && p.trial === "manual" && <p className={muted}>Share with followers in Instagram.</p>}
-                  {i === 0 && comparable && top !== undefined && runnerUp !== undefined && top > runnerUp && (
-                    <p className="text-sm text-emerald-600">Leading on {metrics[metric].toLowerCase()}</p>
-                  )}
+                  <details>
+                    <summary className="cursor-pointer text-sm">Preview first 5 seconds</summary>
+                    <video
+                      controls
+                      playsInline
+                      preload="none"
+                      poster={thumb(v.versionId)}
+                      aria-label={"Opening of " + v.label}
+                      className="mt-2 max-h-80 w-full rounded-lg bg-black"
+                      src={"/api/library/media/" + encodeURIComponent(v.versionId) + "/play#t=0,5"}
+                    />
+                  </details>
                   {p && (
                     <p className={muted}>
                       {p.url ? (
@@ -279,6 +319,29 @@ function Trials({
                     </Link>
                   </Button>
                 )}
+                {editable &&
+                  !!v.winner &&
+                  p?.state === "done" &&
+                  home.accounts
+                    .filter((a) => a.platform === "youtube")
+                    .map((a) => {
+                      const existing = home.posts.find(
+                        (post) => post.account === a.key && post.versionId === v.versionId && post.state !== "cancelled" && post.state !== "failed",
+                      );
+                      return (
+                        <Button key={a.key} asChild size="sm" variant="outline">
+                          <Link
+                            to={
+                              existing
+                                ? base + "queue?" + new URLSearchParams({ account: a.key })
+                                : base + "calendar?" + new URLSearchParams({ item: v.itemId, version: v.versionId, account: a.key })
+                            }
+                          >
+                            {existing ? "Check YouTube queue" : "Schedule Short"} · @{a.handle}
+                          </Link>
+                        </Button>
+                      );
+                    })}
                 {editable && !v.winner && p?.state === "done" && (
                   <Button size="sm" variant="outline" disabled={mark.busy} onClick={() => winner(v)}>
                     <Star /> Mark Finals winner

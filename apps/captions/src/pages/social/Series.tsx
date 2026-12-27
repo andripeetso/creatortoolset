@@ -1,6 +1,8 @@
-import { useState } from "react";
+import { DescriptionDraft } from "./DescriptionDraft";
+import { openings } from "@contracts/posting-times";
+import { useMemo, useState } from "react";
 import { ArrowDown, ArrowUp, Plus, X } from "lucide-react";
-import { POST_LIMIT, type Trial } from "@contracts/publish";
+import { POST_LIMIT, shortTitle, type Trial } from "@contracts/publish";
 import { destinationName, type BatchPlan, type BatchResult, type SocialHome, type SocialVideo } from "@contracts/social";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
@@ -28,8 +30,16 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
   const [basis, setBasis] = useState(() => ({ posts: home.posts, now: Date.now() }));
   const [issues, setIssues] = useState(new Map<string, string>());
   const [search, setSearch] = useState("");
-  const [selected, setSelected] = useState<SocialVideo[]>([]);
+  const [cuts, setSelected] = useState<SocialVideo[]>([]);
+  const [copy, setCopy] = useState<Record<string, Record<string, string>>>({});
+  const selected = cuts.map((v) => ({ ...v, caption: copy[key]?.[v.versionId] ?? v.caption }));
+  function editCaption(v: SocialVideo, caption: string) {
+    setCopy((prev) => ({ ...prev, [key]: { ...prev[key], [v.versionId]: caption } }));
+  }
   const [start, setStart] = useState(dayKey(+day < Date.now() ? new Date() : day));
+  const schedule = home.schedules?.find((s) => s.account === key && s.slots.length);
+  const [daily, setDaily] = useState(false);
+  const weekly = !daily && schedule;
   const suggested = usualTimes(home.posts, key);
   const [times, setTimes] = useState<string[]>(suggested.length ? suggested : ["09:00", "18:00"]);
   const save = useAction();
@@ -43,7 +53,13 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
       .map((p) => p.versionId),
   );
   const picked = new Set(selected.map((v) => v.versionId));
-  const slots = fillSlots(start, times, Math.max(1, selected.length), basis.posts, key, basis.now);
+  const slots = useMemo(
+    () =>
+      weekly
+        ? openings(weekly, Math.max(+new Date(start + "T00:00"), basis.now + 1), Math.max(1, selected.length), occupiedMinutes(basis.posts, key))
+        : fillSlots(start, times, Math.max(1, selected.length), basis.posts, key, basis.now),
+    [weekly, start, times, selected.length, basis, key],
+  );
   const conflicts = slots.map((at) =>
     at <= now ? "This time has passed." : occupied.has(Math.floor(at / 60000)) ? "This time is taken." : undefined,
   );
@@ -59,10 +75,10 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
     !conflicts.some(Boolean) &&
     slots.length === selected.length &&
     selected.length > 0 &&
-    new Set(times).size === times.length &&
+    (!!weekly || new Set(times).size === times.length) &&
     selected.every((v) => !used.has(v.versionId) && v.caption.length <= POST_LIMIT);
   function move(index: number, by: number) {
-    const next = selected.slice();
+    const next = cuts.slice();
     next.splice(index + by, 0, ...next.splice(index, 1));
     setSelected(next);
   }
@@ -158,44 +174,52 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
                   : "Instagram can share successful trials with followers automatically."}
               </p>
             )}
-            <div className="flex flex-wrap items-center gap-2">
-              <span>Daily times</span>
-              {times.map((t, i) => (
-                <div className="flex items-center" key={i}>
-                  <input
-                    type="time"
-                    aria-label={"Time " + (i + 1)}
-                    className={input + " w-auto"}
-                    value={t}
-                    onChange={(e) => setTimes(times.map((time, n) => (n === i ? e.target.value : time)))}
-                  />
-                  {times.length > 1 && (
-                    <Button
-                      size="icon-sm"
-                      variant="ghost"
-                      aria-label={"Remove time " + (i + 1)}
-                      onClick={() => setTimes(times.filter((_, n) => n !== i))}
-                    >
-                      <X />
-                    </Button>
-                  )}
-                </div>
-              ))}
-              <Button variant="outline" size="sm" onClick={() => setTimes([...times, ""])}>
-                <Plus /> Add time
-              </Button>
-              {!!suggested.length && (
-                <Button variant="ghost" size="sm" onClick={() => setTimes(suggested)}>
-                  Usual times · {suggested.join(", ")}
+            {schedule && (
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={!!weekly} onChange={(e) => setDaily(!e.target.checked)} />
+                Use weekly posting times · {schedule.timezone.replaceAll("_", " ")}
+              </label>
+            )}
+            {!weekly && (
+              <div className="flex flex-wrap items-center gap-2">
+                <span>Daily times</span>
+                {times.map((t, i) => (
+                  <div className="flex items-center" key={i}>
+                    <input
+                      type="time"
+                      aria-label={"Time " + (i + 1)}
+                      className={input + " w-auto"}
+                      value={t}
+                      onChange={(e) => setTimes(times.map((time, n) => (n === i ? e.target.value : time)))}
+                    />
+                    {times.length > 1 && (
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label={"Remove time " + (i + 1)}
+                        onClick={() => setTimes(times.filter((_, n) => n !== i))}
+                      >
+                        <X />
+                      </Button>
+                    )}
+                  </div>
+                ))}
+                <Button variant="outline" size="sm" onClick={() => setTimes([...times, ""])}>
+                  <Plus /> Add time
                 </Button>
-              )}
-            </div>
+                {!!suggested.length && (
+                  <Button variant="ghost" size="sm" onClick={() => setTimes(suggested)}>
+                    Usual times · {suggested.join(", ")}
+                  </Button>
+                )}
+              </div>
+            )}
             {slots[0] && target && !selected.length && (
               <p className={muted}>
                 Next opening on @{target.handle} · {when(slots[0])}
               </p>
             )}
-            {new Set(times).size !== times.length && <Alert error="Choose a different time for each post." />}
+            {!weekly && new Set(times).size !== times.length && <Alert error="Choose a different time for each post." />}
             <div className="grid min-w-0 gap-4 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
               <div className="min-w-0 space-y-2">
                 <div className="flex items-center justify-between">
@@ -205,7 +229,7 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
                     variant="ghost"
                     disabled={!matches.some((v) => !picked.has(v.versionId) && !used.has(v.versionId))}
                     onClick={() => {
-                      const next = new Map(selected.map((v) => [v.versionId, v]));
+                      const next = new Map(cuts.map((v) => [v.versionId, v]));
                       for (const v of matches) if (!next.has(v.versionId) && !used.has(v.versionId)) next.set(v.versionId, v);
                       setSelected([...next.values()]);
                     }}
@@ -227,7 +251,7 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
                     <button
                       key={v.itemId}
                       disabled={used.has(v.versionId) || picked.has(v.versionId)}
-                      onClick={() => setSelected([...selected, v])}
+                      onClick={() => setSelected([...cuts, v])}
                       className="flex w-full items-center gap-2 p-2 text-left hover:bg-muted disabled:opacity-50"
                     >
                       <img src={thumb(v.versionId)} loading="lazy" alt="" className="h-12 w-9 shrink-0 rounded bg-muted object-cover" />
@@ -269,7 +293,7 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
                         variant="ghost"
                         size="icon-sm"
                         aria-label={"Remove " + v.label}
-                        onClick={() => setSelected(selected.filter((_, n) => n !== i))}
+                        onClick={() => setSelected(cuts.filter((_, n) => n !== i))}
                       >
                         <X />
                       </Button>
@@ -278,6 +302,7 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
                       error={issues.get(v.versionId) ?? (used.has(v.versionId) ? "Already in the queue or history for this account." : undefined)}
                     />
                     <Alert error={conflicts[i]} />
+                    {target?.platform === "youtube" && <p className={muted}>YouTube title · {shortTitle(v.caption, v.label)}</p>}
                     <details>
                       <summary className="cursor-pointer text-xs text-muted-foreground">
                         Post description · {v.caption.length}/{POST_LIMIT}
@@ -286,8 +311,9 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
                         className={input + " mt-2 h-28"}
                         aria-label={"Post description for " + v.label}
                         value={v.caption}
-                        onChange={(e) => setSelected(selected.map((item, n) => (n === i ? { ...item, caption: e.target.value } : item)))}
+                        onChange={(e) => editCaption(v, e.target.value)}
                       />
+                      <DescriptionDraft video={v} account={key} caption={v.caption} apply={(caption) => editCaption(v, caption)} />
                     </details>
                   </div>
                 ))}
@@ -319,7 +345,14 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
           <div className="flex flex-wrap items-center justify-end gap-2">
             {target && (
               <span className="mr-auto text-sm">
-                @{target.handle} · {trial === "manual" ? "Manual trial" : trial === "auto" ? "Automatic trial" : "Regular Reel"}
+                @{target.handle} ·{" "}
+                {target.platform === "youtube"
+                  ? "YouTube Shorts"
+                  : trial === "manual"
+                    ? "Manual trial"
+                    : trial === "auto"
+                      ? "Automatic trial"
+                      : "Regular Reel"}
               </span>
             )}
             <Button variant="outline" disabled={save.busy} onClick={() => close()}>

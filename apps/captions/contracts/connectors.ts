@@ -18,7 +18,7 @@ export const PLATFORMS: Array<{ id: SocialPlatform; label: string; login?: Login
 
 export const LOGINS: Array<{ id: LoginKind; label: string; gives: string }> = [
   { id: "meta", label: "Instagram and Facebook", gives: "Insights, reach, saves, shares and comments of Instagram professional accounts and Facebook Pages" },
-  { id: "google", label: "YouTube", gives: "Subscribers, views, watch time per day and each upload's numbers" },
+  { id: "google", label: "YouTube", gives: "Shorts publishing, subscribers, views, daily watch time and upload statistics" },
   { id: "tiktok", label: "TikTok", gives: "Followers, likes and each video's views, likes, comments and shares" },
 ];
 
@@ -67,7 +67,7 @@ export interface SocialVideo {
 
 /** A login's state. Written only by the pull (api/connectors.ts `pullOne`); missing on rows from before it existed = connected. */
 export type LoginStatus = "connected" | "needs_reconnect" | "error";
-/** Publishing permission at the last Meta sign-in. Older connections have no result. */
+/** Publishing permission at the last sign-in. Older connections have no result. */
 export type PublishingPermission = "granted" | "missing" | "expired";
 
 export interface ConnectedAccount {

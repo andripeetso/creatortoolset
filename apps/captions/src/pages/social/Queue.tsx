@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { ChevronDown, CircleAlert, CircleCheck, Clock3, ExternalLink, FlaskConical, Search } from "lucide-react";
-import type { CalendarPost } from "@contracts/social";
+import { destinationName, type CalendarPost } from "@contracts/social";
 import { Button } from "@/components/ui/button";
 import { dayKey, needsAttention, postsByDay, status, thumb, time, zone } from "./planning";
 import { input, muted } from "./shared";
@@ -172,7 +172,7 @@ export function Queue({ posts, details, actions, day, setDay, older, loading }: 
                             </span>
                             <span className="block truncate font-semibold">{p.label.replace(/\.(mov|mp4|m4v)$/i, "") || p.title}</span>
                             <span className="block truncate text-xs text-muted-foreground">
-                              {p.platform === "instagram" ? "Instagram" : "Facebook"} · @{p.handle} · {p.title}
+                              {destinationName(p)} · {p.title}
                             </span>
                             <span className="flex flex-wrap items-center gap-2 text-xs">
                               {p.trial && (
