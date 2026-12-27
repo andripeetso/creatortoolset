@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it, vi } from "vitest";
 import { ffmpegCommand } from "../../ffmpeg-runtime";
 
 // Clips probed before the country was kept get it once, from their location tag (probe.ts placeUnplaced).
@@ -83,4 +83,28 @@ it("a photo's country comes from its EXIF, and its coordinates are not kept", as
   db.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, probe, created_by, created_at) VALUES ('v_photo', 'photo', 1, ?, 1, 'p', 'ready', '{\"duration\":0}', 'o', 0)").run(key);
   expect(await placeUnplaced(db)).toBe(1);
   expect(JSON.parse((db.prepare("SELECT probe FROM asset_versions WHERE id = 'v_photo'").get() as { probe: string }).probe).country).toBe("EE");
+});
+
+it("skips blob lookups only for lowercase mac: keys and places the file after upload", async ({ onTestFinished }) => {
+  const db = libraryDb();
+  db.exec(`
+    INSERT INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES ('uploads', 'ws', 'Uploads', 'local', 0);
+    INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at)
+      VALUES ('indexed', 'uploads', 'image', 'Indexed', 'v_indexed', 'o', 0), ('other', 'uploads', 'image', 'Other', 'v_other', 'o', 0);
+    INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, probe, created_by, created_at)
+      VALUES ('v_indexed', 'indexed', 1, 'mac:v_indexed', 1, 'i', 'ready', '{}', 'o', 0), ('v_other', 'other', 1, 'Mac:v_other', 1, 'o', 'ready', '{}', 'o', 0);
+  `);
+  const copy = vi.spyOn(blobs, "localCopy");
+  onTestFinished(() => copy.mockRestore());
+  expect(await placeUnplaced(db)).toBe(0);
+  expect(copy).not.toHaveBeenCalledWith("mac:v_indexed");
+  expect(copy).toHaveBeenCalledWith("Mac:v_other");
+
+  const key = "libraries/uploads/v/v_indexed/source.jpg";
+  const file = path.join(dir, "indexed.jpg");
+  photoAt(file);
+  await blobs.put(key, file);
+  db.prepare("UPDATE asset_versions SET source_key = ? WHERE id = 'v_indexed'").run(key);
+  expect(await placeUnplaced(db)).toBe(1);
+  expect(db.prepare("SELECT json_extract(probe, '$.country') AS country FROM asset_versions WHERE id = 'v_indexed'").get()).toEqual({ country: "EE" });
 });
