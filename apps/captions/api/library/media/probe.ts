@@ -648,7 +648,8 @@ export async function countryAt(lat: number, lon: number): Promise<string> {
 
 /**
  * Clips probed before the country was kept get it once, from their location tag (a photo's EXIF) alone. Only files on this server's
- * own disk (a bucket's would be downloaded whole); a file that is gone is left for the next start.
+ * own disk (a bucket's would be downloaded whole). A mac: key has no blob until upload replaces the key (on-mac.ts).
+ * A missing file is left for the next start.
  */
 export async function placeUnplaced(db = libraryDb()): Promise<number> {
   let n = 0;
@@ -659,7 +660,8 @@ export async function placeUnplaced(db = libraryDb()): Promise<number> {
       const rows = db
         .prepare(
           `SELECT v.id, v.source_key, a.library_id FROM asset_versions v JOIN assets a ON a.current_version_id = v.id JOIN libraries l ON l.id = a.library_id
-           WHERE l.storage_kind = 'local' AND a.kind IN ('video', 'image') AND v.probe IS NOT NULL AND json_type(v.probe, '$.country') IS NULL
+           WHERE l.storage_kind = 'local' AND a.kind IN ('video', 'image') AND v.source_key NOT GLOB 'mac:*'
+           AND v.probe IS NOT NULL AND json_type(v.probe, '$.country') IS NULL
            AND v.id > ? ORDER BY v.id LIMIT 100`,
         )
         .all(after) as { id: string; source_key: string; library_id: string }[];
