@@ -1,4 +1,4 @@
-import { isValidElement, useRef, type ReactNode } from "react";
+import { isValidElement, memo, useRef, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import { useInRouterContext, useNavigate } from "react-router";
 import remarkGfm from "remark-gfm";
@@ -159,10 +159,11 @@ export function LinkedText({
   );
 }
 
-export function ReplyText({ text }: { text: string }) {
+// Typing in the composer shouldn't reparse Markdown for every previous reply.
+export const ReplyText = memo(function ReplyText({ text }: { text: string }) {
   return (
     <ReactMarkdown remarkPlugins={[remarkGfm]} components={REPLY}>
       {text}
     </ReactMarkdown>
   );
-}
+});
