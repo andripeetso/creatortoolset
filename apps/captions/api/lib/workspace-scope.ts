@@ -2,7 +2,7 @@ import type { MiddlewareHandler } from "hono";
 import type { SessionUser } from "../users";
 import { allSharedProjects, inProjectOf } from "./project-of";
 import { workspacesOf } from "./workspaces";
-import { getWorkspace, ownedProjects, workspaceScope } from "./workshop/workspace";
+import { getWorkspace, matchesOwnedProject, ownedProjects, workspaceScope } from "./workshop/workspace";
 
 export { workspaceScope };
 
@@ -22,6 +22,7 @@ export const inRequestWorkspace: MiddlewareHandler = (c, next) => {
 
 /** Checks whether `id` is a valid workspace (owned project, shared project across any team, or team workspace) for `user`. */
 async function canAccessWorkspace(user: SessionUser, id: string): Promise<boolean> {
+  if (await matchesOwnedProject(id, user)) return true;
   const [own, shared] = await Promise.all([ownedProjects(user.username), allSharedProjects(user.username)]);
   if (own.some((p) => p.id === id) || shared.some((p) => p.id === id)) return true;
   return workspacesOf(user.username).some((w) => w.id === id);

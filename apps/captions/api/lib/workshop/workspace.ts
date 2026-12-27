@@ -166,6 +166,13 @@ export async function ownedProject(id: string, user: SessionUser): Promise<Proje
   return p && p.owner === user.username ? p : null;
 }
 
+/** A direct match for ownedProjects(). Leave known foreign files to the shared workspace lookup. */
+export async function matchesOwnedProject(id: string, user: SessionUser): Promise<boolean> {
+  const owner = owners.get(`${id}.json`);
+  if (owner && owner !== user.username) return false;
+  return (await ownedProject(id, user))?.id === id;
+}
+
 /**
  * The team owner's workspaces this account was given (Settings → Team → Access; sharedWith, lib/workspaces.ts), read
  * fresh each time, so taking one away holds at once. A deleted one drops out. They are the owner's: never edited here.
