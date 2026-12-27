@@ -34,7 +34,21 @@ jobs:
         run: curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.24.2/gitleaks_8.24.2_linux_x64.tar.gz | sudo tar -xz -C /usr/local/bin gitleaks
       - run: scripts/check-public.sh
       - run: pnpm install --frozen-lockfile
+      # tsc -b validates the previous project's file hashes and rechecks affected files.
+      # Keep a single writer on main so PRs can reuse the index without filling the cache.
+      - uses: actions/cache/restore@v4
+        id: types
+        with:
+          path: apps/captions/node_modules/.tmp/*.tsbuildinfo
+          key: types-${{ hashFiles('pnpm-lock.yaml', 'apps/captions/tsconfig*.json') }}-${{ github.sha }}
+          restore-keys: |
+            types-${{ hashFiles('pnpm-lock.yaml', 'apps/captions/tsconfig*.json') }}-
       - run: pnpm check
+      - uses: actions/cache/save@v4
+        if: github.event_name == 'push' && steps.types.outputs.cache-hit != 'true'
+        with:
+          path: apps/captions/node_modules/.tmp/*.tsbuildinfo
+          key: ${{ steps.types.outputs.cache-primary-key }}
       - run: pnpm --filter @creator-toolset/relay test
 
   test:
