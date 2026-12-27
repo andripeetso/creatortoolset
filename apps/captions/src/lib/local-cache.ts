@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore } from "react";
+import type { AssetCard, AssetPage } from "@contracts/library";
 import { currentWorkspace, onWorkspaceChange, workspaceFor } from "./current-workspace";
 import { useAuth } from "./auth";
 import { openStore } from "./idb";
@@ -79,6 +80,7 @@ function persist(k: string) {
   flushTimer ??= setTimeout(() => void flush(), 250);
 }
 async function flush() {
+  if (flushTimer !== null) clearTimeout(flushTimer);
   flushTimer = null;
   const keys = [...dirty];
   dirty.clear();
@@ -91,6 +93,7 @@ async function flush() {
       if (mem.has(k) && mem.get(k) !== null) st.put({ v: mem.get(k), m: meta.get(k) ?? null, t: written.get(k) ?? Date.now() }, k);
       else st.delete(k);
     }
+    tx.commit?.();
   } catch {
     /* disk full or closed: this session keeps it in memory */
   }
@@ -106,12 +109,28 @@ function pastSearch(k: string) {
   return /^\/api\/library\/[^/]+\/assets\?view=/.test(url) && url.includes(SEARCH_FIELD) && !url.includes("&cursor=");
 }
 
-type Pending = { reading?: Promise<void>; edits?: ((value: unknown) => unknown)[] };
+// A single, workspace-scoped copy of confirmed card changes survives a reload before idle reads finish.
+// Use the same write batch as the saved pages, including its pagehide flush.
+const CARD_EDITS = "/assets?card-edits";
+type CardEdits = Record<string, { card: AssetCard; at: number }>;
+type Pending = { reading?: Promise<void> };
+// Keep the account prefix and workspace suffix. Derive this only when reading or editing a page.
+const cardEditsKey = (k: string) => k.replace(/\/assets\?view=[^#]*/, CARD_EDITS);
+
+function patchPage(page: AssetPage, changes: CardEdits, savedAt: number) {
+  if (!Array.isArray(page?.items)) return page;
+  const replace = (card: AssetCard) => {
+    const edit = changes[card.id];
+    return edit && edit.at >= savedAt ? edit.card : card;
+  };
+  return page.items.some((a) => replace(a) !== a) ? { ...page, items: page.items.map(replace) } : page;
+}
+
 const pending = new Map<string, Pending>();
 let idleReads = Promise.resolve();
 
 /** A disk read never advances the version: an overlapping server refresh must still replace it. */
-function restore(store: IDBObjectStore, k: string, entry: Pending) {
+function restore(store: IDBObjectStore, k: string, entry: Pending, editsKey?: string) {
   const req = store.get(k);
   req.onsuccess = () => {
     if (pending.get(k) !== entry) return; // written, forgotten or cleared since the request
@@ -122,11 +141,11 @@ function restore(store: IDBObjectStore, k: string, entry: Pending) {
     const age = ageOf(rec.t, now);
     if (age === "drop") return void store.delete(k);
     if (rec.m) meta.set(k, rec.m);
-    const value = entry.edits?.reduce((v, edit) => edit(v), rec.v) ?? rec.v;
-    if (value !== rec.v) return write(k, value);
+    const edits = editsKey && read<CardEdits>(editsKey);
+    const value = edits ? patchPage(rec.v as AssetPage, edits, rec.t ?? 0) : rec.v;
     mem.set(k, value);
-    written.set(k, rec.t ?? now);
-    if (age === "stamp") persist(k);
+    written.set(k, value !== rec.v ? now : rec.t ?? now);
+    if (age === "stamp" || value !== rec.v) persist(k);
     for (const l of watchers.get(k) ?? []) l();
   };
 }
@@ -146,8 +165,8 @@ function transaction(d: IDBDatabase, run: (store: IDBObjectStore) => void): Prom
 function readSearch(k: string, entry: Pending) {
   return entry.reading ??= db().then(async (d) => {
     if (!d || pending.get(k) !== entry) return;
-    await transaction(d, (store) => restore(store, k, entry));
-    if (pending.get(k) === entry) pending.delete(k); // failed read
+    await transaction(d, (store) => restore(store, k, entry, cardEditsKey(k)));
+    entry.reading = undefined; // an aborted request stays pending for the next visit or Clear
   });
 }
 
@@ -163,6 +182,10 @@ async function readAtIdle() {
       await new Promise<void>((resolve) => requestIdleCallback(() => resolve(), { timeout: 2000 }));
     }
     await readSearch(k, entry);
+  }
+  // Retire the changes in the same batch as the last changed pages. Keep them on a failed read.
+  if (!pending.size) {
+    for (const k of mem.keys()) if (urlOf(k).endsWith(CARD_EDITS)) drop(k);
   }
 }
 
@@ -232,13 +255,14 @@ function write(k: string, v: unknown, at?: Meta) {
   for (const l of watchers.get(k) ?? []) l();
 }
 
-function drop(k: string) {
+function drop(k: string, deleteOnDisk = true) {
   pending.delete(k);
   mem.delete(k);
   meta.delete(k);
   written.delete(k);
   touch(k);
-  persist(k);
+  if (deleteOnDisk) persist(k);
+  else dirty.delete(k);
   for (const l of watchers.get(k) ?? []) l();
 }
 
@@ -426,13 +450,14 @@ export function useCachedList<T>(url: string | null, load: () => Promise<T[]>, o
 }
 
 /** How much this account keeps here: its saved lists and their size (characters, about bytes). For Settings → General → This computer. */
-export function cachedUsage(user: string | null | undefined): { bytes: number; items: number } {
+export function cachedUsage(user: string | null | undefined): { bytes: number; items: number; partial?: boolean } {
   const base = user ? `${PREFIX}${encodeURIComponent(user)}|` : null;
   let bytes = 0;
   let items = 0;
-  if (base) for (const k of pending.keys()) if (k.startsWith(base)) items++;
+  if (base) for (const k of pending.keys()) if (k.startsWith(base) && !urlOf(k).endsWith(CARD_EDITS)) items++;
+  const partial = items > 0;
   for (const [k, v] of base ? mem : []) {
-    if (!k.startsWith(base!) || v === null) continue;
+    if (!k.startsWith(base!) || v === null || urlOf(k).endsWith(CARD_EDITS)) continue;
     items++;
     try {
       bytes += JSON.stringify(v).length;
@@ -440,28 +465,40 @@ export function cachedUsage(user: string | null | undefined): { bytes: number; i
       /* not JSON: not counted */
     }
   }
-  return { bytes, items };
+  return partial ? { bytes, items, partial } : { bytes, items };
 }
 
 /** The saved keys of this account (their URLs). */
 export function cachedUrls(user: string | null | undefined): string[] {
   const base = user ? `${PREFIX}${encodeURIComponent(user)}|` : null;
-  return base ? [...mem.keys(), ...pending.keys()].filter((k) => k.startsWith(base)).map(urlOf) : [];
+  return base ? [...mem.keys(), ...pending.keys()].filter((k) => k.startsWith(base) && !urlOf(k).endsWith(CARD_EDITS)).map(urlOf) : [];
 }
 
-/** Apply a change to an existing list, including a saved search still waiting on disk. */
-export function updateCached<T>(user: string | undefined, url: string, edit: (value: T) => T) {
-  if (!user) return;
-  const k = keyOf(user, url);
-  const entry = pending.get(k);
-  if (entry) {
-    (entry.edits ??= []).push((v) => edit(v as T));
-    return;
+/** Replace edited cards in this library's saved views, including searches still on disk. */
+export function replaceCachedCards(user: string | undefined, library: string | undefined, cards: AssetCard[], shown: string | null) {
+  if (!user || !library) return;
+  const prefix = `/api/library/${library}`;
+  const editsKey = keyOf(user, prefix + CARD_EDITS);
+  const at = Date.now();
+  const edits: CardEdits = Object.fromEntries(cards.map((card) => [card.id, { card, at }]));
+  let deferred = false;
+  const pages = baseOf(user, prefix + "/assets?view=");
+  for (const k of pending.keys()) {
+    if (!k.startsWith(pages) || cardEditsKey(k) !== editsKey) continue;
+    if (inflight.has(k)) touch(k); // a refresh started before the edit cannot overwrite it
+    deferred = true;
   }
-  const value = read<T>(k);
-  if (value === null) return;
-  const next = edit(value);
-  if (next !== value) write(k, next);
+  for (const [k, value] of mem) {
+    if (!value || !k.startsWith(pages)) continue;
+    const url = urlOf(k);
+    if (url === shown || keyOf(user, url) !== k) continue;
+    const next = patchPage(value as AssetPage, edits, 0);
+    if (next !== value) write(k, next);
+  }
+  if (deferred) {
+    write(editsKey, { ...read<CardEdits>(editsKey), ...edits });
+    void flush();
+  }
 }
 
 /** Drops what this account has saved under keys starting with `prefix` (a deleted item's page, say). */
@@ -480,8 +517,25 @@ export function clearAccountCache(user: string | null | undefined) {
   if (!user) return;
   clearPhotoCache();
   epoch++;
-  const base = `${PREFIX}${encodeURIComponent(user)}|`;
-  for (const k of [...mem.keys(), ...pending.keys()]) if (k.startsWith(base)) drop(k);
+  const base = baseOf(user, "");
+  for (const k of [...mem.keys(), ...pending.keys()]) if (k.startsWith(base)) drop(k, false);
+  removeLocalCopies(base);
+  // Include keys not yet enumerated (or unreadable). Queue the range delete before a reload.
+  void db().then((d) => d && transaction(d, (store) => {
+    store.delete(IDBKeyRange.bound(base, base + "\uffff"));
+    store.transaction.commit?.();
+  }));
+}
+
+function removeLocalCopies(prefix: string) {
+  for (const k of localKeys()) {
+    if (!k.startsWith(prefix)) continue;
+    try {
+      localStorage.removeItem(k);
+    } catch {
+      /* storage off: nothing saved */
+    }
+  }
 }
 
 /** Sign-out (and the crash screen's Reload): every account's saved lists go, and a fetch still in flight can't save into the cleared store. */
@@ -490,28 +544,10 @@ export function clearLocalCache(): Promise<void> {
   epoch++;
   versions.clear();
   pending.clear();
-  for (const k of [...mem.keys()]) drop(k);
+  for (const k of [...mem.keys()]) drop(k, false);
   mem.clear();
   meta.clear();
-  for (const k of localKeys()) {
-    try {
-      localStorage.removeItem(k);
-    } catch {
-      /* storage off: nothing saved */
-    }
-  }
-  // resolves once the disk copy is gone too, so a reload right after reads nothing back
-  return db().then(
-    (d) =>
-      new Promise<void>((resolve) => {
-        try {
-          if (!d) return resolve();
-          const tx = d.transaction(STORE, "readwrite");
-          tx.objectStore(STORE).clear();
-          tx.oncomplete = tx.onerror = tx.onabort = () => resolve();
-        } catch {
-          resolve(); // closed: nothing to clear
-        }
-      }),
-  );
+  removeLocalCopies(PREFIX);
+  // Resolve after the disk transaction, so a reload after sign-out reads nothing back.
+  return db().then((d) => d ? transaction(d, (store) => store.clear()) : undefined);
 }

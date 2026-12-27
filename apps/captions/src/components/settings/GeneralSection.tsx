@@ -268,7 +268,7 @@ export function ThisComputer({ version }: { version?: string }) {
           id="saved-lists"
           title="Cache"
           description={hasThisMac() ? "Saved lists help screens open faster." : "Lists saved on this computer so screens open at once."}
-          status={size(usage.bytes)}
+          status={usage.partial ? `At least ${size(usage.bytes)}` : size(usage.bytes)}
           control={
             <Button size="sm" variant="outline" onClick={clear} disabled={usage.items === 0}>
               Clear
