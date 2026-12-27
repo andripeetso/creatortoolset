@@ -68,10 +68,14 @@ function jaccard(sa: Set<string>, sb: Set<string>): number {
   return inter / (sa.size + sb.size - inter);
 }
 
+function exactOnly(kind?: PostKind): boolean {
+  return !kind || kind === "reel";
+}
+
 /** Reels recycle similar hooks; only identical captions count. Mixed kinds are a Reel version of the same post, not a repost. */
 export function pairMode(a?: PostKind, b?: PostKind): "skip" | "exact" | "fuzzy" {
   if (a && b && a !== b) return "skip";
-  if (!a || !b || a === "reel" || b === "reel") return "exact";
+  if (exactOnly(a) || exactOnly(b)) return "exact";
   return "fuzzy";
 }
 
@@ -102,18 +106,47 @@ function roundScore(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
+/** Keep input order within each bucket: both cluster scores and tied library hits depend on it. */
+function candidatesFor<T>(rows: T[], caption: (row: T) => string, memo: Memo) {
+  let byCaption: Map<string, T[]> | undefined;
+  return (member: DupMember): T[] => {
+    if (!exactOnly(member.kind)) return rows;
+    const text = prepared(captionOf(member), memo).text;
+    if (text.length < EXACT_MIN) return [];
+    if (!byCaption) {
+      byCaption = new Map();
+      for (const row of rows) {
+        const key = prepared(caption(row), memo).text;
+        if (key.length < EXACT_MIN) continue;
+        const bucket = byCaption.get(key);
+        if (bucket) bucket.push(row);
+        else byCaption.set(key, [row]);
+      }
+    }
+    return byCaption.get(text) ?? [];
+  };
+}
+
+type LibraryPost = { id: string; shortcode: string; caption: string; username: string; kind?: PostKind };
+
 function libraryHitsFor(
   members: DupMember[],
-  library: Array<{ id: string; shortcode: string; caption: string; username: string; kind?: PostKind }>,
-  catalogCodes: Set<string>,
+  candidates: (member: DupMember) => LibraryPost[],
   memo: Memo,
 ): LibraryDupHit[] {
   const hits: LibraryDupHit[] = [];
   const seen = new Set<string>();
+  // An exact-only cluster shares one caption. After its first member, only a missing kind
+  // can add hits (it can also match posts and carousels).
+  if (members.length > 1 && members.every((m) => exactOnly(m.kind))) {
+    const first = members[0]!;
+    const unknown = members.find((m) => !m.kind);
+    members = first.kind && unknown ? [first, unknown] : [first];
+  }
   for (const m of members) {
     const caption = captionOf(m);
-    for (const p of library) {
-      if (!p.caption || catalogCodes.has(p.shortcode) || seen.has(p.id)) continue;
+    for (const p of candidates(m)) {
+      if (seen.has(p.id)) continue;
       const mode = pairMode(m.kind, p.kind);
       if (mode === "skip") continue;
       const { score, kind } = pairScore(caption, p.caption, mode, memo);
@@ -132,20 +165,24 @@ function libraryHitsFor(
   return hits.slice(0, 6);
 }
 
-export function detectReposts(
-  catalog: DupMember[],
-  library: Array<{ id: string; shortcode: string; caption: string; username: string; kind?: PostKind }>,
-): DupCluster[] {
+export function detectReposts(catalog: DupMember[], library: LibraryPost[]): DupCluster[] {
+  if (!catalog.length) return [];
   const memo: Memo = new Map();
-  const parent = catalog.map((_, i) => i);
+  const indices = catalog.map((_, i) => i);
+  const catalogCandidates = candidatesFor(indices, (i) => captionOf(catalog[i]!), memo);
+  const parent = indices.slice();
   const find = (i: number): number => {
     if (parent[i] !== i) parent[i] = find(parent[i]!);
     return parent[i]!;
   };
   const rootMeta = new Map<number, { score: number; kind: DupKind }>();
+  const allExact = catalog.every((m) => exactOnly(m.kind));
   for (let i = 0; i < catalog.length; i++) {
+    // With no fuzzy pairs the first member already joined its entire caption bucket.
+    if (allExact && parent[i] !== i) continue;
     const a = catalog[i]!;
-    for (let j = i + 1; j < catalog.length; j++) {
+    for (const j of catalogCandidates(a)) {
+      if (j <= i) continue;
       const b = catalog[j]!;
       const mode = pairMode(a.kind, b.kind);
       if (mode === "skip") continue;
@@ -171,6 +208,11 @@ export function detectReposts(
   }
 
   const catalogCodes = new Set(catalog.map((c) => c.shortcode));
+  const libraryCandidates = candidatesFor(
+    library.filter((p) => p.caption && !catalogCodes.has(p.shortcode)),
+    (p) => p.caption,
+    memo,
+  );
   const clustered = new Set<string>();
   const clusters: DupCluster[] = [];
 
@@ -183,13 +225,13 @@ export function detectReposts(
       kind: meta.kind,
       score: roundScore(meta.score),
       members,
-      libraryHits: libraryHitsFor(members, library, catalogCodes, memo),
+      libraryHits: libraryHitsFor(members, libraryCandidates, memo),
     });
   }
 
   for (const m of catalog) {
     if (clustered.has(m.shortcode)) continue;
-    const hits = libraryHitsFor([m], library, catalogCodes, memo);
+    const hits = libraryHitsFor([m], libraryCandidates, memo);
     if (!hits.length) continue;
     const top = hits[0]!;
     clusters.push({ kind: top.kind, score: top.score, members: [m], libraryHits: hits });
