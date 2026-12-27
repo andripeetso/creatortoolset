@@ -59,7 +59,7 @@ import { cn } from "@/lib/utils";
 import { BrowseBar, NewFolderButton } from "@/components/browse/Bar";
 import { FolderCard, FolderRow, type Cover, type FolderProps } from "@/components/browse/Folder";
 import { askFolderName, askRename } from "@/components/browse/browse";
-import { matches, persistSort, storedSort, useBrowseView } from "@/components/browse/views";
+import { compareNames, matches, persistSort, storedSort, useBrowseView } from "@/components/browse/views";
 import { SortPick } from "./library/SortControls";
 
 /**
@@ -79,6 +79,8 @@ export interface FinalsTile {
   cover?: string;
   posted: boolean;
 }
+
+const byPieceLabel = (a: FinalsTile, b: FinalsTile) => compareNames(a.piece.label, b.piece.label);
 
 export const KIND_LABEL: Record<FinalsKind, string> = { reel: "Reel", youtube: "YouTube", carousel: "Carousel", ad: "Ad", other: "Other" };
 /** The Type menu's choices: Automatic (from the files) or one set by hand. */
@@ -204,9 +206,7 @@ export function FinalsView({
     const kept = here.filter(
       (t) => (!kind || t.kind === kind) && matches(find, t.piece.label) && (open || filtering || !folderIds.has(t.piece.folderId ?? "")),
     );
-    const ordered = byName
-      ? [...kept].sort((a, b) => a.piece.label.localeCompare(b.piece.label, undefined, { numeric: true, sensitivity: "base" }))
-      : kept;
+    const ordered = byName ? [...kept].sort(byPieceLabel) : kept;
     return sort === "newest" || sort === "name-za" ? [...ordered].reverse() : ordered;
   }, [here, kind, find, byName, sort, open, filtering, folderIds]);
 
@@ -390,7 +390,7 @@ export function FinalsView({
       {stackInto && stack && (
         <StackPicker
           into={stackInto}
-          pieces={[...all].sort((a, b) => a.piece.label.localeCompare(b.piece.label, undefined, { numeric: true, sensitivity: "base" }))}
+          pieces={[...all].sort(byPieceLabel)}
           onPick={(from) => stack(stackInto, [from])}
           onClose={() => setStackInto(null)}
         />

@@ -99,8 +99,9 @@ export function persistSort(key: string, v: string) {
   }
 }
 
-/** A to Z, numbers in order ("Take 2" before "Take 10"). */
-export const byName = (x: { name: string }, y: { name: string }) => x.name.localeCompare(y.name, undefined, { numeric: true, sensitivity: "base" });
+/** A to Z, numbers in order ("Take 2" before "Take 10"). Reuse the collator across comparisons. */
+export const compareNames = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" }).compare;
+export const byName = (x: { name: string }, y: { name: string }) => compareNames(x.name, y.name);
 /** The search box's words found in any of `texts`. */
 export const matches = (q: string, ...texts: (string | undefined)[]) => {
   const needle = q.trim().toLowerCase();
