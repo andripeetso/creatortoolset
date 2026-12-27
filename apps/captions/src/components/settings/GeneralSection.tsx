@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useAuth } from "@/lib/auth";
-import { cachedUsage, clearAccountCache } from "@/lib/local-cache";
+import { cachedUsage, clearAccountCache, whenCacheReady } from "@/lib/local-cache";
 import { persistConfirmDeletes, persistStatusBars, storedConfirmDeletes, storedStatusBars } from "@/lib/settings";
 import { canRecordScreen } from "@/lib/mac-record";
 import { useNavigate } from "react-router";
@@ -242,7 +242,12 @@ export function ThisComputer({ version }: { version?: string }) {
   const me = useAuth((s) => s.me);
   const [usage, setUsage] = useState(() => cachedUsage(me?.username));
   const measure = useCallback(() => setUsage(cachedUsage(useAuth.getState().me?.username)), []);
-  useEffect(() => measure(), [measure, me]);
+  useEffect(() => {
+    measure();
+    let active = true;
+    void whenCacheReady()?.then(() => { if (active) measure(); });
+    return () => { active = false; };
+  }, [measure, me]);
 
   // no Refresh: the app fills these lists itself after sign-in (App.tsx warmScreens), so a person never needs to
   const clear = () => {
@@ -263,7 +268,7 @@ export function ThisComputer({ version }: { version?: string }) {
           id="saved-lists"
           title="Cache"
           description={hasThisMac() ? "Saved lists help screens open faster." : "Lists saved on this computer so screens open at once."}
-          status={size(usage.bytes)}
+          status={usage.partial ? `At least ${size(usage.bytes)}` : size(usage.bytes)}
           control={
             <Button size="sm" variant="outline" onClick={clear} disabled={usage.items === 0}>
               Clear

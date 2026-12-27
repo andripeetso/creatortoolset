@@ -40,7 +40,7 @@ async function bootstrap() {
   if (pairing) return void createRoot(document.getElementById("root")!).render(<PairingLanding token={pairing} />);
   initPersistence();
   tagWrites();
-  // every screen's saved copy into memory before the first render (lib/local-cache.ts), then live while signed in
+  // the saved opening views into memory before the first render (lib/local-cache.ts), then live while signed in
   // and the page halves of the plug-ins switched on in the Mac app (lib/folder-plugins.tsx), so every screen has them
   await Promise.all([initLocalRecovery(), hydrateLocalCache(), loadFolderPlugins()]);
   // the shell's own saved copies into their stores, so the top bar and Home's marks are there on the first frame

@@ -50,7 +50,7 @@ import {
   retryClips,
   updateAsset,
 } from "@/lib/library";
-import { cachedUrls, putCached, readCached, useCachedLoad, warmCached } from "@/lib/local-cache";
+import { readCached, replaceCachedCards, useCachedLoad, warmCached } from "@/lib/local-cache";
 import { warmPhoto } from "@/lib/photo-cache";
 import { currentWorkspace } from "@/lib/current-workspace";
 import { thisMacBridge } from "@/lib/thisMac";
@@ -683,12 +683,7 @@ export default function LibraryPage() {
     changeCards((items) => items.map(replace));
     setPreview((old) => old && replace(old));
     setFound((s) => s && { ...s, hits: s.hits.map((h) => ({ ...h, asset: replace(h.asset) })) });
-    const user = me?.username;
-    for (const url of cachedUrls(user)) {
-      if (url === pageKey || !url.startsWith(`/api/library/${libId}/assets?view=`)) continue;
-      const page = readCached<AssetPage>(user, url);
-      if (page?.items.some((a) => changed.has(a.id))) putCached(user, url, { ...page, items: page.items.map(replace) });
-    }
+    replaceCachedCards(me?.username, libId, cards, pageKey);
   };
   /** `ids` off the view now; the returned call puts them back in their places (in this view's own list, wherever the
    *  page is by then) */
