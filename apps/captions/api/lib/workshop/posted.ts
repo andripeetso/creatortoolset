@@ -173,16 +173,23 @@ export function tfidf(corpus: string[]) {
 
 /** Each candidate's post when the match is clear, newest sessions first so a remake doesn't take its original's post. */
 export function matchPosted(candidates: Candidate[], posts: OwnPost[], taken = new Set<string>()): Map<string, OwnPost> {
+  // All posts contribute to IDF, but only eligible posts need a vector.
   const words = posts.map(postWords);
   const { vec, cos } = tfidf(words);
-  const pv = words.map(vec);
+  const vectors: Map<string, number>[] = [];
   const out = new Map<string, OwnPost>();
   for (const c of [...candidates].sort((a, b) => b.meta.createdAt - a.meta.createdAt)) {
     const v = vec(c.text);
-    const scored = posts
-      .map((p, i) => ({ p, s: cos(v, pv[i]!) }))
-      .filter(({ p }) => p.item.takenAt >= c.meta.createdAt - DAY && !taken.has(p.item.shortcode) && !c.meta.postedNot?.includes(p.item.shortcode))
-      .sort((a, b) => b.s - a.s);
+    const scored = [];
+    for (let i = 0; i < posts.length; i++) {
+      const p = posts[i]!;
+      const { takenAt, shortcode } = p.item;
+      if (takenAt >= c.meta.createdAt - DAY && !taken.has(shortcode) && !c.meta.postedNot?.includes(shortcode)) {
+        const vector = vectors[i] ??= vec(words[i]!);
+        scored.push({ p, s: cos(v, vector) });
+      }
+    }
+    scored.sort((a, b) => b.s - a.s);
     const [best, next] = scored;
     if (best && best.s >= MATCH && (!next || best.s - next.s >= MARGIN)) {
       out.set(c.meta.id, best.p);
@@ -198,6 +205,9 @@ export function matchPosted(candidates: Candidate[], posts: OwnPost[], taken = n
  */
 export function likelyPosts(text: string, posts: OwnPost[], taken: string[] = [], max = 4): Array<{ post: OwnPost; match: boolean }> {
   const open = posts.filter((p) => !taken.some((u) => u.includes(p.item.shortcode)));
+  if (!tokenizeWords(text).length) {
+    return open.sort((a, b) => b.item.takenAt - a.item.takenAt).slice(0, max).map((post) => ({ post, match: false }));
+  }
   const words = open.map(postWords);
   const { vec, cos } = tfidf(words);
   const tv = vec(text);
