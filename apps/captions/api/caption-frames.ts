@@ -68,6 +68,7 @@ export function installExportBrowser(): Promise<void> {
 
 export interface CaptionFrameRenderer {
   capacity: number;
+  /** One PNG per timestamp, in order. Identical frames can share a buffer, so treat it as read-only. */
   render(times: number[]): Promise<Buffer[]>;
   close(): Promise<void>;
 }
@@ -138,6 +139,22 @@ export async function createCaptionFrameRenderer(
     throw error;
   }
 
+  // setSpec fixes the style and waits for fonts. Without animations or other
+  // layers, only CaptionVisual's first matching cue can change the pixels.
+  const staticCues =
+    spec.style.animation === "none" && spec.posSegments.length === 0 && spec.texts.length === 0;
+  let last: { index: number; png: Promise<Buffer> } | undefined;
+
+  async function capture(time: number, i: number) {
+    const page = pages[i];
+    await page.evaluate(
+      (at) =>
+        (globalThis as unknown as RendererWindow).captionRenderer.renderAt(at),
+      time
+    );
+    return page.screenshot({ type: "png", omitBackground: true });
+  }
+
   return {
     capacity: pages.length,
     async render(times) {
@@ -145,24 +162,26 @@ export async function createCaptionFrameRenderer(
       if (times.length > pages.length) {
         throw new Error("Caption frame batch exceeds renderer capacity");
       }
-      return Promise.all(
-        times.map(async (time, i) => {
-          const page = pages[i];
-          await page.evaluate(
-            (at) =>
-              (globalThis as unknown as RendererWindow).captionRenderer.renderAt(at),
-            time
-          );
-          return page.screenshot({
-            type: "png",
-            omitBackground: true,
-          });
+      if (!staticCues) return Promise.all(times.map(capture));
+
+      // Share in-flight captures within a batch. Only keep the final PNG
+      // after success. Index -1 is a transparent gap, including before cue 0.
+      let previous = last;
+      const frames = await Promise.all(
+        times.map((time, i) => {
+          const at = Math.max(0, time);
+          const index = spec.cues.findIndex((cue) => at >= cue.start && at < cue.end);
+          if (previous?.index !== index) previous = { index, png: capture(time, i) };
+          return previous.png;
         })
       );
+      last = previous;
+      return frames;
     },
     async close() {
       const active = browser;
       browser = null;
+      last = undefined;
       if (active) await active.close().catch(() => {});
     },
   };
