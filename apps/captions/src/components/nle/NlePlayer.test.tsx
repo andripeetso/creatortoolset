@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { withKeys, type NleTimeline } from "@/lib/nle/model";
 import { NleClock, nleAudio } from "@/lib/nle/audio";
-import { NlePlayer, playedPieces, whyNot, type NleFile } from "./NlePlayer";
+import { NlePlayer, piecesNear, playedPieces, whyNot, type NleFile, type Piece } from "./NlePlayer";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -135,6 +135,19 @@ describe("a shot whose file doesn't play here", () => {
 });
 
 describe("the sound of a clip from a video file", () => {
+  it("keeps overlapping clips in track order, then cues the next distinct run on each track", () => {
+    const piece = (track: string, key: string, at: number, owner = key): Piece =>
+      ({ track, key, owner, at, dur: 2, src: "cam", url: "/tiny/cam.mp4", offset: 0, speed: 1, gain: 1 });
+    const pieces = [
+      piece("A2", "first", 1), piece("A1", "other", 2), piece("A2", "overlap", 2),
+      piece("A2", "continued", 3, "first"), piece("A2", "boundary", 4),
+      piece("A1", "later", 3.5), piece("A1", "next", 3), piece("A3", "too far", 4.1),
+    ];
+    expect(piecesNear(pieces, 2).map(({ p, now }) => [p.key, now])).toEqual([
+      ["first", true], ["overlap", true], ["other", true], ["boundary", false], ["next", false],
+    ]);
+  });
+
   it("plays from the file's own element through the engine, never fetching the whole file; a sound file is still read", async () => {
     const fetched: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (u: string) => {
