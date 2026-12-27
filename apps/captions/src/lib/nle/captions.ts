@@ -83,6 +83,26 @@ export interface CaptionData {
 
 const r4 = (n: number) => Math.round(n * 1e4) / 1e4;
 
+// Search old frames without changing new-cut order. Keep the furthest end seen so far so
+// a short piece nested inside a longer one cannot hide the longer match.
+function indexPieces(pieces: Piece[]) {
+  const index = pieces.map(({ a, b }, pi) => ({ a, b, pi, maxEnd: b })).sort((x, y) => x.a - y.a);
+  for (let i = 1; i < index.length; i++) index[i]!.maxEnd = Math.max(index[i]!.b, index[i - 1]!.maxEnd);
+  return (frame: number) => {
+    let lo = 0, hi = index.length;
+    while (lo < hi) {
+      const m = Math.floor((lo + hi) / 2);
+      if (frame >= index[m]!.maxEnd - 1e-6) lo = m + 1;
+      else hi = m;
+    }
+    const matches: number[] = [];
+    for (let i = lo; i < index.length && frame >= index[i]!.a - 1e-6; i++) {
+      if (frame < index[i]!.b - 1e-6) matches.push(index[i]!.pi);
+    }
+    return matches;
+  };
+}
+
 /**
  * Update Captions: a clip's captions moved from the cut `from` to the cut `to` (fps: the timeline's). A word is kept
  * where its middle is in old material, shifted with it and kept inside it; else it was cut out. A line stays one line
@@ -93,13 +113,27 @@ const r4 = (n: number) => Math.round(n * 1e4) / 1e4;
 export function remapCaptions(data: CaptionData, from: From[], to: From[], fps: number, rate?: (src: string) => number): { data: CaptionData; fill: Range[] } {
   const { pieces, fill } = moves(from, to, rate);
   const sec = (f: number) => f / fps;
-  const has = (p: Piece, t: number) => t * fps >= p.a - 1e-6 && t * fps < p.b - 1e-6;
   const shift = (t: number, p: Piece) => r4(Math.min(sec(p.b + p.delta), Math.max(sec(p.a + p.delta), t + sec(p.delta))));
-  const mid = (w: { start: number; end: number }) => (w.start + w.end) / 2;
+  const piecesAt = indexPieces(pieces);
+  // Preserve input word order within each piece, and new-cut order for ties after shifting.
+  const byPiece = (list: Word[]) => {
+    const groups = new Map<number, Word[]>();
+    for (const w of list) {
+      for (const pi of piecesAt((w.start + w.end) / 2 * fps)) {
+        const group = groups.get(pi);
+        if (group) group.push(w);
+        else groups.set(pi, [w]);
+      }
+    }
+    return [...groups].sort(([a], [b]) => a - b);
+  };
   // each word once per piece it is in (material used twice: its words twice), numbered again in the new order
   const mapWords = (list: Word[] = []) => {
     const ids = new Map<string, number>();
-    const out = pieces.flatMap((p, pi) => list.filter((w) => has(p, mid(w))).map((w) => ({ w, pi, start: shift(w.start, p), end: shift(w.end, p) })))
+    const out = byPiece(list).flatMap(([pi, ws]) => {
+      const p = pieces[pi]!;
+      return ws.map((w) => ({ w, pi, start: shift(w.start, p), end: shift(w.end, p) }));
+    })
       .sort((x, y) => x.start - y.start)
       .map(({ w, pi, start, end }, i) => {
         ids.set(`${pi}:${w.id}`, i + 1);
@@ -109,7 +143,8 @@ export function remapCaptions(data: CaptionData, from: From[], to: From[], fps: 
   };
   const words = mapWords(data.words);
   const cues = (data.cues ?? []).flatMap((c) =>
-    pieces.map((p, pi) => ({ p, pi, ws: c.words.filter((w) => has(p, mid(w))) })).filter((g) => g.ws.length).map(({ p, pi, ws }) => {
+    byPiece(c.words).map(([pi, ws]) => {
+      const p = pieces[pi]!;
       const moved = ws.map((w) => ({ ...w, id: words.ids.get(`${pi}:${w.id}`) ?? w.id, start: shift(w.start, p), end: shift(w.end, p) }));
       const { lines, ...rest } = c;
       return ws.length === c.words.length
@@ -119,8 +154,11 @@ export function remapCaptions(data: CaptionData, from: From[], to: From[], fps: 
   ).sort((x, y) => x.start - y.start).map((c, i) => ({ ...c, id: i + 1 }));
   const byStart = <T extends { start: number; end: number; id: number }>(xs: T[] = []) =>
     xs.flatMap((x) => {
-      const p = pieces.find((q) => has(q, x.start));
-      return p ? [{ ...x, start: shift(x.start, p), end: r4(x.end + sec(p.delta)) }] : [];
+      // Unlike words, overlays follow only the first use in the new cut.
+      const [first] = piecesAt(x.start * fps).sort((a, b) => a - b);
+      if (first === undefined) return [];
+      const p = pieces[first]!;
+      return [{ ...x, start: shift(x.start, p), end: r4(x.end + sec(p.delta)) }];
     }).sort((x, y) => x.start - y.start).map((x, i) => ({ ...x, id: i + 1 }));
   // the waveform is of the old cut's sound: Caption Studio draws it again from the new one
   const { peaks: _peaks, ...rest } = data;

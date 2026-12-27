@@ -30,6 +30,47 @@ describe("captions from an older cut", () => {
 
 describe("Update Captions moves his captions by source frames", () => {
 
+  it("matches a full scan for unsorted words and repeated, overlapping source ranges", () => {
+    let seed = 42;
+    const random = (n: number) => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return Math.floor(seed / 2 ** 32 * n);
+    };
+    const word = (id: number) => {
+      const t = random(40);
+      return w(id, String(id), t, t + 1);
+    };
+    for (let run = 0; run < 50; run++) {
+      const words = Array.from({ length: 16 }, (_, i) => word(i + 1));
+      const originalWords = words.map((x) => word(x.id));
+      // Whole-second words and cuts at 1 fps need no rounding or clipping.
+      const cuts = Array.from({ length: 8 }, (_, i): From => [i * 20, 1 + random(16), "s1", random(24)]);
+      const scan = (list: Word[]) => cuts.map(([rec, len, , inn]) => list
+        .filter((x) => x.start >= inn && x.start < inn + len)
+        .map((x) => ({ ...x, start: x.start + rec - inn, end: x.end + rec - inn })));
+      const numbered = (groups: Word[][]) => {
+        const sorted = groups.flat().sort((a, b) => a.start - b.start);
+        sorted.forEach((x, i) => { x.id = i + 1; });
+        return sorted;
+      };
+      const groups = scan(words);
+      const expected = numbered(groups);
+      const { data } = remapCaptions({ words, originalWords, cues: [cue(1, words)] }, [[0, 40, "s1", 0]], [...cuts].reverse(), 1);
+      expect(data.words).toEqual(expected);
+      expect(data.originalWords).toEqual(numbered(scan(originalWords)));
+      expect(data.cues!.map((c) => c.words)).toEqual(groups.filter((g) => g.length));
+    }
+  });
+
+  it("uses half-open midpoint boundaries and moves positions with the first use only", () => {
+    const words = [w(1, "left", 4, 6 - 4e-6), w(2, "edge", 4, 6 - 1e-6), w(3, "end", 6, 8)];
+    const posSegments = [{ id: 1, start: 6, end: 7, x: null, y: null }];
+    const cuts: From[] = [[0, 2, "s1", 5], [10, 10, "s1", 0]];
+    const { data } = remapCaptions({ words, posSegments }, [[0, 10, "s1", 0]], cuts, 1);
+    expect(data.words!.map((x) => x.text)).toEqual(["edge", "left", "edge", "end"]);
+    expect(data.posSegments).toEqual([{ ...posSegments[0], start: 1, end: 2 }]);
+  });
+
   it("new material: only what no old clip had is heard, and his word fixes stay", () => {
     const fixed = { ...DATA, words: DATA.words.map((x) => (x.id === 1 ? { ...x, text: "Tinyy" } : x)), cues: [{ ...DATA.cues[0]!, words: [{ ...WORDS[0]!, text: "Tinyy" }] }, ...DATA.cues.slice(1)] };
     // the second part runs 1 s longer, and a new recording "s2" is put at the end
