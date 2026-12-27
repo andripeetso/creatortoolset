@@ -241,6 +241,22 @@ describe("history", () => {
 });
 
 describe("the chats kept", () => {
+  it("finds a reply's computer in the open chat first, then in the first matching earlier chat", async () => {
+    const { computerOfTurn } = await import("./assistant");
+    const dir = path.join(process.env.DATA_DIR!, "assistant");
+    mkdirSync(dir, { recursive: true });
+    const reply = (id: string, computer: string) => ({ id, role: "assistant", status: "done", text: "Done", at: 1, runner: { computer, url: "" } });
+    const past = [
+      { id: "newer", messages: [reply("shared", "second"), reply("archived", "first")] },
+      { id: "older", messages: [reply("archived", "later"), { ...reply("old", "original"), status: "error", interrupted: true }] },
+    ];
+    writeFileSync(path.join(dir, "lookup.json"), JSON.stringify({ messages: [reply("shared", "current")], past }));
+    expect(computerOfTurn("lookup", "shared")).toBe("current");
+    expect(computerOfTurn("lookup", "archived")).toBe("first");
+    expect(computerOfTurn("lookup", "old")).toBe("original");
+    expect(computerOfTurn("lookup", "missing")).toBeUndefined();
+  });
+
   it("a chat pushed past the ones kept goes with its pictures; the kept ones keep theirs", async () => {
     const { PAST_KEPT } = await import("./assistant");
     createUser("lea", "password1");
