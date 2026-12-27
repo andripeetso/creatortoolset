@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
-import { useStudio } from "@/lib/store";
+import { clearEditHistory, useStudio } from "@/lib/store";
 import type { Cue } from "@/lib/types";
 import { TranscriptPanel } from "./TranscriptPanel";
 
@@ -128,6 +128,50 @@ it("follows replacement lines during live edits and resets timings on rebuild", 
   expect(highlighted(".word-active")).toEqual(["First"]);
   act(() => useStudio.setState({ currentTime: 10 }));
   expect(highlighted(".word-active")).toEqual(["all"]);
+  await act(async () => root.unmount());
+});
+
+it("sees same-tick replacements and later timing changes even without an input event", async () => {
+  const { root, editor, highlighted } = await renderTranscript(cues, 0.5);
+  const old = editor.children[0];
+  const copy = old.cloneNode(true) as HTMLElement;
+  old.replaceWith(copy);
+  act(() => useStudio.setState({ currentTime: 1.5 }));
+  expect(highlighted(".word-active")).toEqual(["line"]);
+  expect(old.querySelector(".word-active")?.textContent).toBe("First");
+
+  copy.dataset.end = "1";
+  await Promise.resolve(); // allow the mutation observer to run before the next tick
+  act(() => useStudio.setState({ currentTime: 1.6 }));
+  expect(highlighted(".cue-line-active, .word-active")).toEqual([]);
+  copy.dataset.end = "2";
+  act(() => useStudio.setState({ currentTime: 1.7 }));
+  expect(highlighted(".word-active")).toEqual(["line"]);
+  await act(async () => root.unmount());
+});
+
+it("highlights the rebuilt lines after undoing and redoing a live edit", async () => {
+  const { root, editor, highlighted } = await renderTranscript(cues, 0.5);
+  editor.focus();
+  const rebuild = vi.spyOn(editor, "replaceChildren");
+  const historyKey = (shiftKey: boolean) => {
+    act(() => {
+      editor.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "z", ctrlKey: true, shiftKey, bubbles: true, cancelable: true,
+      }));
+    });
+  };
+  editor.querySelector(".word-active")!.textContent = "Edited";
+  editor.dispatchEvent(new Event("input", { bubbles: true }));
+  historyKey(false);
+  expect(rebuild).toHaveBeenCalledTimes(1);
+  expect(useStudio.getState().cues[0].words[0].text).toBe("First");
+  expect(highlighted(".word-active")).toEqual(["First"]);
+  historyKey(true);
+  expect(highlighted(".word-active")).toEqual(["Edited"]);
+  act(() => useStudio.setState({ currentTime: 10.5 }));
+  expect(highlighted(".word-active")).toEqual(["all"]);
+  clearEditHistory();
   await act(async () => root.unmount());
 });
 

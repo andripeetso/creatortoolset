@@ -96,16 +96,34 @@ function buildDoc(
     frag.appendChild(div);
   });
   const prevScroll = root.scrollTop;
+  timedLines.get(root)?.observer.disconnect();
   root.replaceChildren(frag);
-  timedLines.set(root, lines);
+  // Edits can replace rows without an input event. Ignore text changes
+  // and the classes written by playback itself.
+  const cache: LineCache = {
+    lines,
+    observer: new MutationObserver(() => {
+      cache.lines = null;
+    }),
+  };
+  cache.observer.observe(root, {
+    childList: true,
+    subtree: true,
+    attributeFilter: ["data-start", "data-end"],
+  });
+  timedLines.set(root, cache);
   root.scrollTop = prevScroll;
 }
 
 type TimedLine = { line: HTMLElement; start: number; end: number; active: boolean };
-const timedLines = new WeakMap<HTMLElement, TimedLine[]>();
+type LineCache = { lines: TimedLine[] | null; observer: MutationObserver };
+const timedLines = new WeakMap<HTMLElement, LineCache>();
 
 function paintActive(root: HTMLElement, t: number): HTMLElement | null {
-  let lines = timedLines.get(root);
+  const cache = timedLines.get(root);
+  // Playback can run synchronously before the observer callback.
+  if (cache?.observer.takeRecords().length) cache.lines = null;
+  let lines = cache?.lines;
   if (!lines) {
     // Live edits can split or merge lines before the next buildDoc.
     lines = Array.from(root.children, (node) => {
@@ -117,7 +135,7 @@ function paintActive(root: HTMLElement, t: number): HTMLElement | null {
         active: line.classList.contains("cue-line-active"),
       };
     });
-    timedLines.set(root, lines);
+    if (cache) cache.lines = lines;
   }
 
   // Scan numbers in document order (cues can overlap or be out of order).
@@ -368,6 +386,7 @@ export function TranscriptPanel() {
   const lastSeekKeyRef = useRef("");
 
   const [mode, setMode] = useState<Mode>("words");
+  const [historyRevision, setHistoryRevision] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
   const [correcting, setCorrecting] = useState<{
     li: number;
@@ -449,7 +468,6 @@ export function TranscriptPanel() {
   // ---- shared commit pipeline -------------------------------------------
 
   const schedule = () => {
-    if (editorRef.current) timedLines.delete(editorRef.current);
     if (timerRef.current) clearTimeout(timerRef.current);
     timerRef.current = setTimeout(() => commit(false), COMMIT_DELAY);
   };
@@ -505,7 +523,7 @@ export function TranscriptPanel() {
     }
     if (pos) restoreCaretLinePos(el, pos);
     el.scrollTop = prevScroll;
-  }, [cues, mode, fixedWords]);
+  }, [cues, mode, fixedWords, historyRevision]);
 
   // ---- word-mode: caret snapping + word targeting -----------------------
 
@@ -762,12 +780,13 @@ export function TranscriptPanel() {
     };
   }, []);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    const el = editorRef.current;
+    return () => {
+      if (el) timedLines.get(el)?.observer.disconnect();
       if (timerRef.current) clearTimeout(timerRef.current);
-    },
-    [],
-  );
+    };
+  }, []);
 
   // ---- key handling ------------------------------------------------------
 
@@ -798,7 +817,10 @@ export function TranscriptPanel() {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
       e.preventDefault();
       e.stopPropagation();
-      commit(true); // flush pending keystrokes as their own undo step
+      // A pending edit and its undo can be batched back to the same cues
+      // array. Rebuild the edited DOM once even when that reference is unchanged.
+      if (domDirtyRef.current) setHistoryRevision((n) => n + 1);
+      commit(true);
       const st = useStudio.getState();
       if (e.shiftKey) st.redoEdit();
       else st.undoEdit();
