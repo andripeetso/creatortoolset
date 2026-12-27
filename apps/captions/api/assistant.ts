@@ -870,7 +870,12 @@ function saveSoon(username: string, turn?: string): void {
 /** A message by id, in the open chat or an earlier one (a scheduled run streams into a chat that may not be open). */
 function messageOf(username: string, id: string): AssistantMessage | undefined {
   const conv = load(username);
-  return conv.messages.find((m) => m.id === id) ?? conv.past?.flatMap((p) => p.messages).find((m) => m.id === id);
+  const current = conv.messages.find((m) => m.id === id);
+  if (current) return current;
+  for (const chat of conv.past ?? []) {
+    const message = chat.messages.find((m) => m.id === id);
+    if (message) return message;
+  }
 }
 
 /** A tool the reply is using, as a line under it (mcp.ts). */
