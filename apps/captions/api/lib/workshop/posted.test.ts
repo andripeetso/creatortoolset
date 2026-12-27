@@ -112,6 +112,16 @@ describe("likelyPosts", () => {
   it("offers the newest when nothing matches, and never a post already linked", () => {
     expect(likelyPosts("", posts, ["https://instagram.example/p/NEW1/"], 2).map((g) => g.post.item.shortcode)).toEqual(["NEW2", "TOOLS1"]);
   });
+
+  it("keeps date ties in input order and marks no matches when the query has no searchable words", () => {
+    const first = post("FIRST", DAY, BEANS);
+    const second = post("SECOND", DAY, TOOLS);
+    const linked = post("LINKED", 2 * DAY, STALE);
+    expect(likelyPosts("the and 🔥", [linked, first, second], [linked.item.url])).toEqual([
+      { post: first, match: false },
+      { post: second, match: false },
+    ]);
+  });
 });
 
 describe("matchPosted", () => {
@@ -125,6 +135,27 @@ describe("matchPosted", () => {
     const got = matchPosted([{ meta: session("a", 5 * DAY), text: BEANS }, { meta: session("b", 5 * DAY), text: TOOLS }], posts);
     expect(got.get("a")?.item.shortcode).toBe("BEANS1");
     expect(got.get("b")?.item.shortcode).toBe("TOOLS1");
+  });
+
+  it("counts older posts in word frequencies even when only one post is eligible", () => {
+    const recent = post("RECENT", 4 * DAY, "coffee grinder");
+    const old = post("OLDER", DAY, "grinder beans");
+    const candidate = { meta: session("a", 5 * DAY), text: "coffee beans" };
+    expect(matchPosted([candidate], [recent]).size).toBe(0);
+    expect(matchPosted([candidate], [old, recent]).get("a")).toBe(recent);
+  });
+
+  it("leaves tied matches open and gives the newest clear match first claim", () => {
+    const first = post("FIRST", 5 * DAY, BEANS);
+    const second = post("SECOND", 5 * DAY, BEANS);
+    const taken = new Set<string>();
+    const got = matchPosted([
+      { meta: session("older", 3 * DAY), text: BEANS },
+      { meta: session("newer", 4 * DAY, ["SECOND"]), text: BEANS },
+      { meta: session("tied", 5 * DAY), text: BEANS },
+    ], [first, second], taken);
+    expect([...got]).toEqual([["newer", first], ["older", second]]);
+    expect([...taken]).toEqual(["FIRST", "SECOND"]);
   });
 
   it("links a reel from its p.markdown transcript even when slides are missing and caption is minimal", () => {
