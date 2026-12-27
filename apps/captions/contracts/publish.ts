@@ -3,6 +3,11 @@ import type { Moves } from "./transition";
 
 /** Publishing a Finals video as a Reel to the person's own connected Instagram and Facebook accounts (api/library/publish.ts). */
 
+export const POST_LIMIT = 2200;
+export function postCaption(own?: string | null, linked?: { text?: string }, fallback?: string) {
+  return (own?.trim() ? own : linked?.text) || fallback || "";
+}
+
 export type PublishPlatform = Extract<SocialPlatform, "instagram" | "facebook">;
 
 /** A trial reel is shown first to people who don't follow the account. `manual`: shared with followers by hand in the Instagram app; `auto`: Instagram does it if the reel performs well. */
@@ -23,12 +28,21 @@ export interface PublishAccount {
   /** Connected in the piece's own workspace. */
   here: boolean;
   publishingPermission?: PublishingPermission;
+  workspace?: string;
+  publishingCheckFailed?: boolean;
+  messaging?: boolean;
+  ads?: boolean;
 }
 
 export interface Publication {
   id: string;
   /** The piece's item (version) that went out. */
   itemId: string;
+  versionId?: string;
+  title?: string;
+  label?: string;
+  caption?: string;
+  finishedAt?: number;
   account: string;
   platform: PublishPlatform;
   handle: string;
@@ -45,9 +59,32 @@ export interface PublishView {
   accounts: PublishAccount[];
   /** Newest first. */
   publications: Publication[];
+  scheduled?: PendingPost[];
+}
+
+export interface PendingPost {
+  id: string;
+  revision: string;
+  account: string;
+  itemId: string;
+  versionId: string;
+  trial?: Trial;
+  at: number;
+  caption: string;
+}
+
+export interface DestinationOptions {
+  caption: string;
+  trial?: Trial;
+  /** A decision about specific pending jobs, invalidated by any change to the queue. */
+  pending?: { action: "replace" | "keep"; revisions: string[] };
+  /** Last attempt reviewed for this file and account. Null means none. */
+  previous?: string | null;
+  retry?: string;
 }
 
 export interface PublishInput {
+  destinations?: Record<string, DestinationOptions>;
   accounts: string[];
   /** Library version that was previewed. A Finals item can have its file replaced in place. */
   versionId?: string;

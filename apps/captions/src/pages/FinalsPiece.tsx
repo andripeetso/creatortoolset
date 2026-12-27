@@ -1,3 +1,4 @@
+import { POST_LIMIT } from "@contracts/publish";
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
@@ -143,6 +144,7 @@ function SavedText({
   placeholder,
   className = "w-full rounded-md border border-zinc-500/30 bg-transparent px-2 py-1.5 text-sm outline-none focus:border-violet-500",
   onSave,
+  onEdit,
 }: {
   className?: string;
   value: string;
@@ -151,6 +153,7 @@ function SavedText({
   multiline?: boolean;
   placeholder?: string;
   onSave: (text: string) => void;
+  onEdit?: (changed: boolean) => void;
 }) {
   const [text, setText] = useState(value);
   useEffect(() => setText(value), [value]);
@@ -159,13 +162,17 @@ function SavedText({
     value: text,
     placeholder,
     disabled,
-    onChange: (e: { target: { value: string } }) => setText(e.target.value),
+    onChange: (e: { target: { value: string } }) => {
+      setText(e.target.value);
+      onEdit?.(e.target.value !== value);
+    },
     onBlur: () => {
       if (text !== value) onSave(text);
     },
     className,
   };
-  return multiline ? <textarea rows={5} {...common} className={cn(className, "resize-y")} /> : <input {...common} />;
+  return multiline ? <><textarea rows={5} {...common} aria-invalid={text.length > POST_LIMIT} className={cn(className, "resize-y")} />
+    <p className={"text-right text-xs " + (text.length > POST_LIMIT ? "text-red-500" : "text-muted-foreground")}>{text.length} / {POST_LIMIT}</p></> : <input {...common} />;
 }
 
 /** One file into the library (the piece's collection, Finals); the id of its clip's version. */
@@ -203,10 +210,12 @@ export function PieceEditor({
   onOpen = () => {},
   onOpenSession = () => {},
   onDesign,
+  reviewed,
   linked,
 }: {
   /** Opens a design by its id (the designer, /design/:id); without it there is no "Design a cover". */
   onDesign?: (id: string) => void;
+  reviewed?: string | null;
   libraryId: string;
   piece: Piece;
   cards: AssetCard[];
@@ -242,6 +251,9 @@ export function PieceEditor({
   const rowEls = useRef<(HTMLLIElement | null)[]>([]);
   const [fileOver, setFileOver] = useState(false);
   const [pickId, setPickId] = useState<string | null>(null);
+  const [correcting, setCorrecting] = useState("");
+  const [unsaved, setUnsaved] = useState<Record<string, string>>({});
+  const [savingCaption, setSavingCaption] = useState<Promise<boolean> | null>(null);
   const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>([]);
   const [sharing, setSharing] = useState<{ kind: "piece" | "version"; id: string; title: string } | null>(null);
   // Stack with…: the picker is open, and the pieces it offers
@@ -260,7 +272,7 @@ export function PieceEditor({
   const kind = useMemo(() => finalsTiles([piece], cards, false)[0]?.kind ?? "other", [piece, cards]);
   const cover = piece.items.find((i) => i.winner) ?? piece.items[0];
   // the version on show (the player, its post): the one picked in the list, else the winner
-  const pick = piece.items.find((i) => i.id === pickId) ?? cover;
+  const pick = piece.items.find((i) => i.id === pickId) ?? (reviewed ? piece.items.find((i) => i.versionId === reviewed) : cover);
   const pickVersion = pick?.versionId ?? null;
   const pickCard = pickVersion ? byVersion.get(pickVersion) : undefined;
   const pickIsVideo = !!pickVersion && pickCard?.kind !== "image";
@@ -612,7 +624,7 @@ export function PieceEditor({
           />
           <p className="mt-0.5 flex items-center gap-1.5 text-xs text-zinc-500">
             <span className={cn("rounded px-1.5 py-0.5 text-[11px] font-medium", KIND_BADGE[kind])}>{KIND_LABEL[kind]}</span>
-            {piece.items.length} {piece.items.length === 1 ? noun : `${noun}s`} · {posted ? "Posted" : "No saved posts"}
+            {piece.items.length} {piece.items.length === 1 ? noun : `${noun}s`}{posted ? " · Posting history" : ""}
           </p>
         </div>
         {piece.items.length > 0 && (
@@ -621,7 +633,7 @@ export function PieceEditor({
           </Button>
         )}
         <Button variant="outline" size="sm" disabled={readOnly} onClick={() => setSharing({ kind: "piece", id: piece.id, title: piece.label })}>
-          <Share2 className="h-4 w-4" /> Share
+          <Share2 className="h-4 w-4" /> Share link
         </Button>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -675,6 +687,7 @@ export function PieceEditor({
           wide ? "md:grid-cols-[minmax(0,480px)_1fr]" : "md:grid-cols-[minmax(0,300px)_1fr]",
         )}
       >
+        {reviewed && !pick && <p role="alert" className="p-4 text-sm text-amber-600">This cut changed. Choose a version to review.</p>}
         <section aria-label="Cover" className="flex flex-col gap-3 border-b border-zinc-500/25 p-4 sm:p-5 md:border-b-0 md:border-r">
           {kind === "carousel" ? (
             <Carousel
@@ -720,7 +733,7 @@ export function PieceEditor({
               )}
             </span>
             <span className="min-w-0 flex-1">
-              <span className="block text-sm">Cover</span>
+              <span className="block text-sm">Finals cover</span>
               <span className="block truncate text-xs text-zinc-500">{piece.coverWaits ?? (piece.coverUrl ? "Picked frame" : "Winner's frame")}</span>
             </span>
             {piece.coverUrl && !readOnly && (
@@ -1000,7 +1013,26 @@ export function PieceEditor({
             const carousel = kind === "carousel";
             const descItem = carousel ? piece.items[0]! : pick;
             const ownDesc = carousel ? linked?.description?.trim() || ownDescriptionOf(descItem) : ownDescriptionOf(pick);
-            const effDesc = carousel ? ownDesc : effectiveDescriptionOf(pick);
+            const captionKey = JSON.stringify([descItem.id, descItem.versionId]);
+            const effDesc = unsaved[captionKey] ?? (carousel ? ownDesc : effectiveDescriptionOf(pick));
+            const saveCaption = (text: string) => {
+              setCorrecting("");
+              if (text.length > POST_LIMIT) {
+                setUnsaved((all) => ({ ...all, [captionKey]: text }));
+                return;
+              }
+              const pending = run([itemCall(descItem, { postDescription: text })]);
+              setSavingCaption(pending);
+              void pending.then((ok) => {
+                setUnsaved((all) => {
+                  const next = { ...all };
+                  if (ok) delete next[captionKey];
+                  else next[captionKey] = text;
+                  return next;
+                });
+                setSavingCaption(null);
+              });
+            };
             // a carousel's posting goes where the Finals list puts it, so a link fills the row "Mark as posted" made there
             const postTo = carousel ? postItem(piece) : pick;
             const inherited = !ownDesc && !!linked?.description?.trim();
@@ -1064,13 +1096,18 @@ export function PieceEditor({
                     </div>
                   </div>
                   <SavedText
+                    key={descItem.id}
                     multiline
                     value={effDesc}
                     label={carousel ? "Post description" : `Post description for version ${selIndex + 1}`}
                     disabled={locked}
-                    // not shown before the answer: taking it back would erase what was written
-                    onSave={(text) => void run([itemCall(descItem, { postDescription: text.trim() })])}
+                    onSave={saveCaption}
+                    onEdit={unsaved[captionKey] === undefined ? undefined : (changed) => setCorrecting(changed ? captionKey : "")}
                   />
+                  {unsaved[captionKey] !== undefined && <div role="alert" className="text-sm text-red-500">
+                    Changes haven’t been saved. {effDesc.length > POST_LIMIT ? "Shorten the description before posting." :
+                      <Button variant="outline" size="sm" disabled={locked} onClick={() => saveCaption(effDesc)}>Retry save</Button>}
+                  </div>}
                 </div>
               {workshopLink}
               {/* last: the suggested posts arrive later and grow it, with nothing under it to push down */}
@@ -1084,6 +1121,8 @@ export function PieceEditor({
                 locked={locked}
                 readOnly={readOnly}
                 video={!carousel && pickIsVideo}
+                saved={savingCaption}
+                unsaved={unsaved[captionKey] !== undefined && correcting !== captionKey}
                 change={(call) => void run([call])}
                 onPiece={onPiece}
                 onError={(e) => setError(message(e))}
@@ -1482,7 +1521,8 @@ export default function FinalsPiecePage() {
         {library && piece && (
           <PieceEditor
             onDesign={canUse(me, "design") ? (design) => navigate(`/design/${design}`) : undefined}
-            key={piece.id}
+            key={piece.id + location.search}
+            reviewed={new URLSearchParams(location.search).get("version")}
             libraryId={library.id}
             piece={piece}
             cards={cards}

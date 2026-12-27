@@ -1047,4 +1047,15 @@ export const MIGRATIONS: string[] = [
      sent INTEGER, error TEXT, PRIMARY KEY(account,comment)
    );
    CREATE INDEX replies_rule ON social_replies(rule,attempted);`,
+  `ALTER TABLE publications ADD COLUMN title TEXT;
+   ALTER TABLE publications ADD COLUMN label TEXT;
+   ALTER TABLE publications ADD COLUMN caption TEXT;
+   ALTER TABLE publications ADD COLUMN finished_at INTEGER;
+   CREATE INDEX publication_version ON publications(version_id,account,state);
+   ALTER TABLE social_schedule ADD COLUMN late_minutes INTEGER;
+   ALTER TABLE social_schedule ADD COLUMN retry TEXT;`,
+  // Private proposals for Finals review. Only a separate publishing action can enqueue a post.
+  `CREATE TABLE finals_reviews (
+     id TEXT PRIMARY KEY, owner TEXT NOT NULL, workspace TEXT NOT NULL, videos TEXT NOT NULL
+   );`,
 ];

@@ -256,17 +256,17 @@ export async function accountsFromGrant(kind: LoginKind, t: Grant): Promise<NewA
       const token = str(p.access_token); // a Page token from a long-lived user token does not expire
       // Login permissions cover the app. Tasks can differ for each Page, and business listings may omit them.
       const tasks = pageTasks(p);
+      const adsToken = permissions?.has("ads_read") ? long.access_token : undefined;
       const canCreate = tasks?.includes("CREATE_CONTENT");
       const facebook = permission(canCreate, ...pageScopes);
       const instagram = permission(canCreate || tasks?.includes("MANAGE"), "instagram_content_publish", "instagram_basic", "pages_read_engagement");
-      const adsToken = permissions?.has("ads_read") ? long.access_token : undefined;
       const instagramPublishing = instagram === "missing" ? undefined : {
         token: long.access_token, expiresAt: long.expires_in ? Date.now() + long.expires_in * 1000 : undefined,
       };
       const pic = isRec(p.picture) && isRec(p.picture.data) ? str(p.picture.data.url) : undefined;
-      out.push({ platform: "facebook", platformId: str(p.id), handle: str(p.username) || str(p.name), name: str(p.name), avatar: pic, via: "login", token, adsToken, publishingPermission: facebook, stats: { followers: num(p.followers_count) } });
+      out.push({ platform: "facebook", platformId: str(p.id), handle: str(p.username) || str(p.name), name: str(p.name), avatar: pic, via: "login", token, adsToken, messaging: permissions?.has("pages_messaging"), adReporting: permissions?.has("ads_read"), publishingPermission: facebook, stats: { followers: num(p.followers_count) } });
       const ig = isRec(p.instagram_business_account) ? p.instagram_business_account : null;
-      if (ig) out.push({ platform: "instagram", platformId: str(ig.id), handle: str(ig.username), name: str(ig.name), avatar: str(ig.profile_picture_url) || undefined, via: "login", token, adsToken, instagramPublishing, publishingPermission: instagram, stats: { followers: num(ig.followers_count), posts: num(ig.media_count) } });
+      if (ig) out.push({ platform: "instagram", platformId: str(ig.id), handle: str(ig.username), name: str(ig.name), avatar: str(ig.profile_picture_url) || undefined, via: "login", token, adsToken, messaging: permissions?.has("instagram_manage_messages"), adReporting: permissions?.has("ads_read"), instagramPublishing, publishingPermission: instagram, stats: { followers: num(ig.followers_count), posts: num(ig.media_count) } });
     }
     if (!out.length) throw new Error("No Facebook Pages available. Sign in with a profile that manages the Page and select it under “Opt in to current Pages only” in Meta.");
     return out;

@@ -1,18 +1,16 @@
-import { useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { Link, useSearchParams } from "react-router";
 import { ChevronLeft, ChevronRight, Plus } from "lucide-react";
-import { destinationName, type CalendarPost, type Plan } from "@contracts/social";
-import type { Trial } from "@contracts/publish";
+import { destinationName, type CalendarPost, type Plan, type SocialHome } from "@contracts/social";
+import type { PendingPost, Publication } from "@contracts/publish";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { PostComposer } from "./PostComposer";
 import { undoable } from "@/lib/undo";
-import { Alert, base, card, input, muted, social, useAction, type Panel } from "./shared";
-import { UnavailablePlatforms } from "./UnavailablePlatforms";
+import { Alert, base, card, muted, social, useAction, useReport, when, type Panel } from "./shared";
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const dayKey = (d: Date) => [d.getFullYear(), pad(d.getMonth() + 1), pad(d.getDate())].join("-");
 const time = (d: Date) => pad(d.getHours()) + ":" + pad(d.getMinutes());
-const local = (d: Date) => dayKey(d) + "T" + time(d);
 const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 const status = {
   scheduled: "Scheduled",
@@ -29,14 +27,41 @@ const planOf = (p: CalendarPost): Plan => ({
   account: p.account,
   caption: p.caption,
   trial: p.trial ?? undefined,
+  lateMinutes: p.lateMinutes ?? undefined,
 });
 const identify = (p: CalendarPost) => ({ id: p.id, revision: p.revision });
 
-export function Calendar(props: Panel) {
+export function Calendar(props: Panel & { day?: Date; setDay?: (date: Date) => void; showAgenda?: RefObject<boolean>; clearFilter?: () => void }) {
   const { home, account, editable, refresh } = props;
   const [query, setQuery] = useSearchParams();
-  const [day, setDay] = useState(() => new Date());
+  const [localDay, setLocalDay] = useState(() => new Date());
+  const day = props.day ?? localDay;
+  const setDay = props.setDay ?? setLocalDay;
+  const details = useRef<HTMLElement>(null);
+  const localAgenda = useRef(false);
+  const reveal = props.showAgenda ?? localAgenda;
+  function select(date: Date) {
+    reveal.current = window.innerWidth < 1024;
+    setDay(date);
+  }
+  useEffect(() => {
+    if (!reveal.current) return;
+    const frame = requestAnimationFrame(() => {
+      details.current?.scrollIntoView?.({ block: "start" });
+      reveal.current = false;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [day, reveal]);
   const [open, setOpen] = useState<true | CalendarPost | null>(query.has("item") ? true : null);
+  const picker = useReport<SocialHome>(open && props.day ? "?tab=composer" : null);
+  const data = props.day ? picker.data : home;
+  const edit = open && open !== true ? open : undefined;
+  const requested = query.get("item");
+  const initial =
+    edit ??
+    (requested
+      ? { itemId: requested, versionId: query.get("version") ?? data?.videos.find((v) => v.itemId === requested)?.versionId ?? "" }
+      : undefined);
   const today = new Date();
   const year = day.getFullYear(),
     month = day.getMonth();
@@ -52,11 +77,12 @@ export function Calendar(props: Panel) {
   const agenda = byDay.get(dayKey(day)) ?? [];
   const upcoming = posts.filter((p) => p.state === "scheduled").slice(0, 4);
   const cancel = useAction();
-  function close(at?: number) {
+  function close(at?: number, _view?: unknown, accounts?: string[]) {
     setOpen(null);
     if (query.has("item")) setQuery({}, { replace: true });
     if (at) {
-      setDay(new Date(at));
+      if (account && accounts?.some((key) => key !== account)) props.clearFilter?.();
+      select(new Date(at));
       refresh();
     }
   }
@@ -76,7 +102,9 @@ export function Calendar(props: Panel) {
           <Button variant="ghost" size="icon-sm" aria-label="Previous month" onClick={() => setDay(new Date(year, month - 1, 1))}>
             <ChevronLeft />
           </Button>
-          <h2 className="text-center text-sm font-medium sm:min-w-36 sm:text-base">{day.toLocaleString(undefined, { month: "long", year: "numeric" })}</h2>
+          <h2 className="text-center text-sm font-medium sm:min-w-36 sm:text-base">
+            {day.toLocaleString(undefined, { month: "long", year: "numeric" })}
+          </h2>
           <Button variant="ghost" size="icon-sm" aria-label="Next month" onClick={() => setDay(new Date(year, month + 1, 1))}>
             <ChevronRight />
           </Button>
@@ -104,8 +132,14 @@ export function Calendar(props: Panel) {
               <button
                 type="button"
                 key={key}
-                onClick={() => setDay(date)}
-                aria-label={date.toDateString() + ", " + events.length + " posts"}
+                onClick={() => select(date)}
+                aria-label={
+                  date.toDateString() +
+                  ", " +
+                  events.length +
+                  " posts" +
+                  (events.some((p) => p.state === "failed" || p.state === "unconfirmed") ? ", check posting status" : "")
+                }
                 aria-pressed={selected}
                 className={
                   "flex min-h-16 min-w-0 flex-col items-center gap-1 border-t p-1 text-xs hover:bg-muted/60 sm:min-h-24 sm:items-start sm:p-1.5 " +
@@ -114,7 +148,9 @@ export function Calendar(props: Panel) {
                   (date.getMonth() !== month ? "text-muted-foreground" : "")
                 }
               >
-                <span className={"grid size-6 place-items-center rounded-full " + (key === dayKey(today) ? "bg-violet-600 font-semibold text-white" : "")}>
+                <span
+                  className={"grid size-6 place-items-center rounded-full " + (key === dayKey(today) ? "bg-violet-600 font-semibold text-white" : "")}
+                >
                   {date.getDate()}
                 </span>
                 {events.length > 0 && <span className="text-violet-500 sm:hidden">{events.length}</span>}
@@ -147,9 +183,18 @@ export function Calendar(props: Panel) {
           </span>
           <span className="ml-auto">{zone}</span>
         </div>
-        <UnavailablePlatforms />
+        {open && picker.busy && !data && <p role="status">Loading videos…</p>}
+        {open && picker.error && (
+          <div>
+            <Alert error={picker.error} />
+            <Button onClick={picker.refresh}>Retry</Button>
+            <Button variant="ghost" onClick={() => close()}>
+              Cancel
+            </Button>
+          </div>
+        )}
       </section>
-      <aside className="min-w-0 space-y-4">
+      <aside ref={details} className="min-w-0 scroll-mt-4 space-y-4">
         <section className={card}>
           <h2 className="font-medium">{day.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })}</h2>
           <Alert error={cancel.error} />
@@ -167,7 +212,7 @@ export function Calendar(props: Panel) {
                 </p>
                 <p className="break-words">
                   {v ? (
-                    <Link className="underline" to={"/finals/" + v.pieceId}>
+                    <Link className="underline" to={"/finals/" + v.pieceId + "?version=" + encodeURIComponent(v.versionId)}>
                       {p.title} · {p.label}
                     </Link>
                   ) : (
@@ -175,12 +220,20 @@ export function Calendar(props: Panel) {
                   )}
                 </p>
                 <p className={muted}>{destinationName(p)}</p>
+                {p.lateMinutes && <p className="text-xs text-muted-foreground">Skip after {p.lateMinutes} minutes</p>}
+                {p.finishedAt && p.state === "done" && <p className="text-xs text-muted-foreground">Published {when(p.finishedAt)}</p>}
+                {p.state === "scheduled" && p.at < Date.now() && <p className="text-amber-600">Past the scheduled time</p>}
                 {p.caption && <p className="line-clamp-3 whitespace-pre-line break-words">{p.caption}</p>}
                 {p.error && <p className="text-amber-600">{p.error}</p>}
                 {p.url && (
                   <a className="underline" target="_blank" rel="noreferrer" href={p.url}>
                     View post
                   </a>
+                )}
+                {editable && p.state === "failed" && v && (
+                  <Button variant="outline" size="sm" onClick={() => setOpen(p)}>
+                    Reschedule
+                  </Button>
                 )}
                 {editable && p.state === "scheduled" && (
                   <div className="flex gap-2">
@@ -202,7 +255,7 @@ export function Calendar(props: Panel) {
           <section className={card}>
             <h2 className="font-medium">Up next</h2>
             {upcoming.map((p) => (
-              <button key={p.id} className="block w-full truncate text-left text-sm hover:underline" onClick={() => setDay(new Date(p.at))}>
+              <button key={p.id} className="block w-full truncate text-left text-sm hover:underline" onClick={() => select(new Date(p.at))}>
                 <span className="block text-xs text-muted-foreground">
                   {new Date(p.at).toLocaleDateString()} · {time(new Date(p.at))} · {destinationName(p)}
                 </span>
@@ -215,184 +268,23 @@ export function Calendar(props: Panel) {
           Set up comment replies
         </Link>
       </aside>
-      {editable && open && <Composer {...props} day={day} edit={open === true ? undefined : open} close={close} />}
+      {editable && open && data && (
+        <PostComposer
+          videos={data.videos}
+          accounts={home.accounts}
+          account={account}
+          trial={!!query.get("trial")}
+          initial={initial}
+          day={day}
+          later
+          edit={edit}
+          close={close}
+          pending={home.posts.filter((p): p is CalendarPost & PendingPost => p.state === "scheduled" && !!p.revision)}
+          history={data.posts
+            .filter((p): p is CalendarPost & Publication => p.state !== "scheduled" && p.state !== "cancelled" && (!p.revision || !!p.attemptAt))
+            .sort((a, b) => (b.attemptAt ?? b.at) - (a.attemptAt ?? a.at))}
+        />
+      )}
     </div>
-  );
-}
-
-type Draft = { at: string; caption: string; trial?: Trial };
-function Composer({ home, account, day, edit, close }: Panel & { day: Date; edit?: CalendarPost; close: (at?: number) => void }) {
-  const [query] = useSearchParams();
-  const requested = query.get("item");
-  const [item, setItem] = useState(edit?.itemId ?? requested ?? "");
-  const video = home.videos.find(
-    (v) =>
-      v.itemId === item &&
-      (!edit || v.versionId === edit.versionId) &&
-      (requested !== item || !query.has("version") || query.get("version") === v.versionId),
-  );
-  const [version, setVersion] = useState(video?.versionId);
-  const save = useAction();
-  const next = new Date(day);
-  next.setHours(10, 0, 0, 0);
-  if (next.getTime() < Date.now() && dayKey(day) === dayKey(new Date())) next.setHours(new Date().getHours() + 1);
-  const choices = home.accounts.filter((a) => !edit || a.key === edit.account).sort((a, b) => Number(b.key === account) - Number(a.key === account));
-  const [drafts, setDrafts] = useState<Record<string, Draft>>(() => {
-    const initial: Record<string, Draft> = {};
-    if (edit) initial[edit.account] = { at: local(new Date(edit.at)), caption: edit.caption, trial: edit.trial ?? undefined };
-    const trial = choices.find((a) => a.key === query.get("account") && a.platform === "instagram");
-    if (!edit && query.get("trial") && video && trial && !["missing", "expired"].includes(trial.publishingPermission ?? "")) {
-      initial[trial.key] = { at: local(next), caption: video.caption, trial: "manual" };
-    }
-    return initial;
-  });
-  const selected = Object.keys(drafts);
-  const valid = video && version === video.versionId;
-  function change(key: string, patch?: Partial<Draft>) {
-    const all = { ...drafts };
-    if (patch) all[key] = { ...(all[key] ?? { at: local(next), caption: video?.caption ?? "" }), ...patch };
-    else delete all[key];
-    setDrafts(all);
-  }
-  function submit() {
-    if (!valid || !selected.length) return;
-    void save.run(async () => {
-      const plans = selected.map((key): Plan => {
-        const draft = drafts[key]!;
-        const at = new Date(draft.at);
-        if (local(at) !== draft.at || at.getTime() <= Date.now()) throw new Error("Choose a future time in " + zone + ".");
-        return { ...draft, account: key, itemId: item, versionId: version, at: at.getTime() };
-      });
-      await social("/schedule", { plans, ...(edit && identify(edit)) });
-      return Math.min(...plans.map((p) => p.at));
-    }, close);
-  }
-  return (
-    <Dialog
-      open
-      onOpenChange={(open) => {
-        if (!open && !save.busy) close();
-      }}
-    >
-      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
-        <DialogTitle>{edit ? "Edit schedule" : "Schedule a Reel"}</DialogTitle>
-        <DialogDescription>Set a time and caption for each destination in {zone}. Keep the server running at publish time.</DialogDescription>
-        <fieldset disabled={save.busy} className="min-w-0 space-y-4">
-          <label className="block space-y-1 text-sm">
-            Finals video
-            <select
-              className={input}
-              disabled={!!edit}
-              value={item}
-              onChange={(e) => {
-                setItem(e.target.value);
-                setVersion(home.videos.find((v) => v.itemId === e.target.value)?.versionId);
-                setDrafts({});
-              }}
-            >
-              <option value="">Choose a version</option>
-              {home.videos.map((v) => (
-                <option key={v.itemId} value={v.itemId}>
-                  {v.title} · {v.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          {!home.videos.length && (
-            <Link className="text-sm underline" to="/finals">
-              Add a video in Finals
-            </Link>
-          )}
-          {item && !valid && <Alert error="The video changed. Check this version in Finals." />}
-          {valid && (
-            <Link className="text-sm underline" to={"/finals/" + video.pieceId}>
-              Review video in Finals
-            </Link>
-          )}
-          {choices.map((a) => {
-            const draft = drafts[a.key];
-            const blocked = a.publishingPermission === "expired" || a.publishingPermission === "missing";
-            return (
-              <div className={card} key={a.key}>
-                <label className="flex items-center gap-2 text-sm font-medium">
-                  <input
-                    type="checkbox"
-                    checked={!!draft}
-                    disabled={!!edit || !valid || blocked}
-                    onChange={(e) =>
-                      change(a.key, e.target.checked ? (a.platform === "instagram" && query.get("trial") ? { trial: "manual" } : {}) : undefined)
-                    }
-                  />
-                  {destinationName(a)}
-                </label>
-                {draft && !a.publishingPermission && (
-                  <p className={muted}>
-                    Publishing permission is unverified.{" "}
-                    <Link className="underline" to="/settings/connectors">
-                      Sign in again
-                    </Link>
-                  </p>
-                )}
-                {blocked && (
-                  <Link to="/settings/connectors" className="text-sm underline">
-                    Sign in again to allow publishing
-                  </Link>
-                )}
-                {draft && home.posts.some((p) => p.itemId === item && p.account === a.key && p.state === "unconfirmed") && (
-                  <p className="text-sm text-amber-600">An earlier attempt may be live. Check the account before scheduling again.</p>
-                )}
-                {draft && (
-                  <>
-                    <input
-                      className={input}
-                      type="datetime-local"
-                      aria-label={"Publish time for " + destinationName(a)}
-                      value={draft.at}
-                      onChange={(e) => change(a.key, { at: e.target.value })}
-                    />
-                    {a.platform === "instagram" && (
-                      <select
-                        aria-label="Reel type"
-                        className={input}
-                        value={draft.trial ?? ""}
-                        onChange={(e) => change(a.key, { trial: (e.target.value || undefined) as Trial | undefined })}
-                      >
-                        <option value="">Regular Reel</option>
-                        <option value="manual">Trial · share with followers manually</option>
-                        <option value="auto">Trial · let Instagram share if it performs well</option>
-                      </select>
-                    )}
-                    <textarea
-                      aria-label={"Caption for " + destinationName(a)}
-                      className={input}
-                      rows={3}
-                      maxLength={2200}
-                      placeholder="Caption"
-                      value={draft.caption}
-                      onChange={(e) => change(a.key, { caption: e.target.value })}
-                    />
-                  </>
-                )}
-              </div>
-            );
-          })}
-          {!choices.length && (
-            <Link className="text-sm underline" to="/settings/connectors">
-              Connect an Instagram account or Facebook Page
-            </Link>
-          )}
-          {!edit && <UnavailablePlatforms />}
-          <Alert error={save.error} />
-          <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => close()}>
-              Back
-            </Button>
-            <Button onClick={submit} disabled={!valid || !selected.length || selected.some((key) => !choices.find((a) => a.key === key))}>
-              {edit ? "Save changes" : selected.length > 1 ? "Schedule " + selected.length + " posts" : "Schedule post"}
-            </Button>
-          </div>
-        </fieldset>
-      </DialogContent>
-    </Dialog>
   );
 }

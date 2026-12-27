@@ -24,8 +24,16 @@ export function Replies({ home, account, editable, refresh }: Panel) {
             </Button>
           )}
         </div>
+        {home.accounts.find((a) => a.key === account)?.messaging === false && (
+          <p className={muted}>
+            Private replies need message access.{" "}
+            <a href="/settings/connectors" className="underline">
+              Social accounts
+            </a>
+          </p>
+        )}
         <Alert error={toggle.error} />
-        {!rules.length && (
+        {!rules.length && !editing && (
           <div className="space-y-3 rounded-xl border border-dashed p-8 text-center">
             <MessageSquareReply className="mx-auto text-muted-foreground" />
             <h2 className="font-medium">Turn a comment into a conversation</h2>
@@ -115,7 +123,7 @@ function RuleEditor({ initial, existing, close }: { initial: RuleInput; existing
       <h2 className="font-medium">{existing ? "Edit rule" : "New rule"}</h2>
       <label className="block text-sm">
         Watch
-        <select className={input} value={rule.post} onChange={(e) => setRule({ ...rule, post: e.target.value })}>
+        <select autoFocus className={input} value={rule.post} onChange={(e) => setRule({ ...rule, post: e.target.value })}>
           <option value="">Latest 25 posts</option>
           {rule.post && !posts.data?.some((p) => p.id === rule.post) && <option value={rule.post}>Post {rule.post}</option>}
           {posts.data?.map((p) => (
@@ -128,7 +136,12 @@ function RuleEditor({ initial, existing, close }: { initial: RuleInput; existing
       <Alert error={posts.error} />
       <label className="block text-sm">
         Keywords or phrases, separated by commas
-        <input className={input} value={rule.keywords} placeholder="Guide, free guide" onChange={(e) => setRule({ ...rule, keywords: e.target.value })} />
+        <input
+          className={input}
+          value={rule.keywords}
+          placeholder="Guide, free guide"
+          onChange={(e) => setRule({ ...rule, keywords: e.target.value })}
+        />
       </label>
       <label className="block text-sm">
         Private reply

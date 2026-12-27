@@ -19,6 +19,7 @@ import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { ClipShare } from "./library/ClipShare";
 import { PostHints, PostingForm } from "./FinalsPosts";
 import { StackPicker } from "./StackPicker";
+import { ReviewLauncher } from "./finals/ReviewLauncher";
 import { FinalsUploadDialog } from "./FinalsUploadDialog";
 import { PLATFORMS } from "@contracts/connectors";
 import { canChange, useMe } from "@/lib/auth";
@@ -152,6 +153,7 @@ export function finalsTiles(pieces: Piece[], cards: AssetCard[], faceted: boolea
  */
 export function FinalsView({
   hasFinals,
+  reviewLibrary,
   pieces,
   cards,
   picked: facets,
@@ -162,6 +164,7 @@ export function FinalsView({
   actions,
 }: {
   hasFinals: boolean;
+  reviewLibrary?: string;
   pieces: Piece[];
   /** Finals' folders (one level) */
   folders?: PieceFolder[];
@@ -267,7 +270,8 @@ export function FinalsView({
     picking: picked.size > 0,
   };
 
-  if (!hasFinals) return <p className="py-16 text-center text-sm text-zinc-500">No pieces</p>;
+  const review = reviewLibrary && <ReviewLauncher library={reviewLibrary} shown={shown} cards={cards} />;
+  if (!hasFinals) return <>{review}<p className="py-16 text-center text-sm text-zinc-500">No pieces</p></>;
 
   const kinds: (FinalsKind | null)[] = [null, ...PIECE_KINDS];
   const folderCards = open || filtering ? [] : folders;
@@ -325,7 +329,7 @@ export function FinalsView({
         </div>
       )}
 
-      {all.length > 0 && (
+      {all.length > 0 ? (
         <BrowseBar
           search={{ value: find, onChange: setFind, placeholder: "Search Finals (⌘K)" }}
           view={{ value: view, onChange: setView }}
@@ -342,8 +346,10 @@ export function FinalsView({
               }}
             />
           }
-        />
-      )}
+        >
+          {review}
+        </BrowseBar>
+      ) : review}
 
       {shown.length === 0 && folderCards.length === 0 ? (
         <p className="py-16 text-center text-sm text-zinc-500">{faceted || kind || find.trim() ? "No matches" : "No pieces"}</p>
@@ -497,9 +503,9 @@ function PiecePointMenu({
       )}
       {"onShare" in actions && <>
         <DropdownMenuItem onSelect={() => actions.onRename(piece)}>Rename</DropdownMenuItem>
-        <DropdownMenuItem onSelect={() => actions.onShare(piece)}>Share</DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => actions.onShare(piece)}>Share link</DropdownMenuItem>
         {has && !piece.items.some((i) => i.postings.length > 0) && (
-          <DropdownMenuItem onSelect={() => actions.onPosted(piece)}>Mark as posted</DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => actions.onPosted(piece)}>Record existing post</DropdownMenuItem>
         )}
         {has && <DropdownMenuItem onSelect={() => actions.onPostLink(piece)}>Add post link</DropdownMenuItem>}
         <DropdownMenuSub>
@@ -711,10 +717,10 @@ const PieceRow = memo(function PieceRow({ tile, work, picked, picking, carried, 
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm font-medium">{over ? "Stack into this piece" : piece.label}</span>
         <span className="mt-0.5 block truncate text-xs text-zinc-500">
-          {versions} {versions === 1 ? noun : `${noun}s`} · {posted ? "Posted" : "No saved posts"}
+          {versions} {versions === 1 ? noun : `${noun}s`}{piece.scheduled ? " · Scheduled" : posted ? " · Posting history" : ""}
         </span>
       </span>
-      {!posted && work?.status === "toPost" && <span className="shrink-0 rounded bg-emerald-600/90 px-1.5 py-0.5 text-[11px] font-medium text-white">Ready to post</span>}
+      {!posted && !piece.scheduled && work?.status === "toPost" && <span className="shrink-0 rounded bg-emerald-600/90 px-1.5 py-0.5 text-[11px] font-medium text-white">Ready to post</span>}
       <span className={cn("shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium", KIND_BADGE[kind])}>{KIND_LABEL[kind]}</span>
     </CardLink>
   );
@@ -763,7 +769,7 @@ const PieceCard = memo(function PieceCard({ tile, work, picked, picking, carried
         <PickBox piece={piece} picked={picked} picking={picking} onPick={onPick} className="absolute right-1.5 top-1.5 z-10 sm:right-2 sm:top-2" />
         <div className="absolute left-1.5 top-1.5 flex flex-wrap gap-1 pr-9 sm:left-2 sm:top-2">
           <span className={cn("rounded px-1.5 py-0.5 text-[11px] font-medium", KIND_BADGE[kind])}>{KIND_LABEL[kind]}</span>
-          {!posted && work?.status === "toPost" && <span className="rounded bg-emerald-600/90 px-1.5 py-0.5 text-[11px] font-medium text-white">Ready to post</span>}
+          {!posted && !piece.scheduled && work?.status === "toPost" && <span className="rounded bg-emerald-600/90 px-1.5 py-0.5 text-[11px] font-medium text-white">Ready to post</span>}
           {badges.map((b, i) => (
             <span key={i} className="rounded bg-black/70 px-1.5 py-0.5 text-[11px] font-medium text-white">
               {b.label}
@@ -786,7 +792,7 @@ const PieceCard = memo(function PieceCard({ tile, work, picked, picking, carried
       </div>
       <div className="px-2 py-1.5 sm:px-3 sm:py-2.5">
         <p className="truncate text-xs font-medium sm:text-sm">{piece.label}</p>
-        <p className="mt-0.5 truncate text-[10px] text-zinc-500 sm:text-xs">{posted ? "Posted" : "No saved posts"}</p>
+        <p className="mt-0.5 truncate text-[10px] text-zinc-500 sm:text-xs">{piece.scheduled ? "Scheduled" : posted ? "Posting history" : ""}</p>
         {description && <p className="mt-1 line-clamp-2 text-[10px] text-zinc-400 sm:text-xs">{description}</p>}
       </div>
     </CardLink>
@@ -1011,6 +1017,7 @@ export default function FinalsPage() {
             ) : (
               <FinalsView
                 hasFinals={!!finals}
+                reviewLibrary={editable ? library.id : undefined}
                 pieces={lists?.pieces ?? []}
                 cards={lists?.cards ?? []}
                 picked={picked}

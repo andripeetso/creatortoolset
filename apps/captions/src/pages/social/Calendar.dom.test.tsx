@@ -14,7 +14,10 @@ const home: SocialHome = {
     { key: "instagram:ig", platform: "instagram", handle: "tiny", here: true, publishingPermission: "granted" },
     { key: "facebook:fb", platform: "facebook", handle: "rolls", here: true, publishingPermission: "granted" },
   ],
-  videos: [{ itemId: "item", versionId: "v1", label: "Hook A", title: "Tiny rolls", libraryId: "lib", pieceId: "piece", caption: "Hello", winner: 0 }],
+  videos: [
+    { itemId: "alt", versionId: "v2", label: "Hook B", title: "Tiny rolls", libraryId: "lib", pieceId: "piece", caption: "Alternative", winner: 1 },
+    { itemId: "item", versionId: "v1", label: "Hook A", title: "Tiny rolls", libraryId: "lib", pieceId: "piece", caption: "Hello", winner: 0 },
+  ],
   posts: [],
   rules: [],
 };
@@ -38,7 +41,7 @@ async function show(editable: boolean) {
   };
 }
 
-it("keeps placeholders disabled and submits separate times and trial settings from the calendar", async () => {
+it("omits unavailable networks and submits separate times and trial settings from the calendar", async () => {
   const sent: unknown[] = [];
   vi.stubGlobal("fetch", async (_path: string, init: RequestInit) => {
     sent.push(JSON.parse(String(init.body)));
@@ -47,8 +50,7 @@ it("keeps placeholders disabled and submits separate times and trial settings fr
   const page = await show(true);
   try {
     const dialog = document.querySelector('[role="dialog"]')!;
-    for (const name of unavailableDestinations)
-      expect(dialog.querySelector<HTMLButtonElement>('button[aria-label="' + name + ' · Unavailable"]')?.disabled).toBe(true);
+    for (const name of unavailableDestinations) expect(dialog.textContent).not.toContain(name + " · Unavailable");
     const checks = dialog.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
     expect(checks).toHaveLength(2);
     expect(checks[0]?.checked).toBe(true);
@@ -81,8 +83,40 @@ it("never shows the composer to a read-only viewer, even from a trial link", asy
   const page = await show(false);
   try {
     expect(document.querySelector('[role="dialog"]')).toBeNull();
-    expect(document.body.textContent).toContain("Unavailable for publishing");
+    expect(document.body.textContent).not.toContain("Unavailable for publishing");
     expect(document.body.textContent).not.toContain("Schedule");
+  } finally {
+    page.close();
+  }
+});
+
+it("keeps the edited trial on the reviewed cut through account, time and video changes", async () => {
+  const page = await show(true);
+  try {
+    const dialog = document.querySelector('[role="dialog"]')!;
+    const button = (text: string) => [...dialog.querySelectorAll("button")].find((b) => b.textContent?.trim() === text)!;
+    const account = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    const picker = dialog.querySelector<HTMLSelectElement>('select[aria-label="Finals video"]')!;
+    const caption = dialog.querySelector("textarea")!;
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(caption, "My trial");
+    await act(async () => {
+      caption.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => account.click());
+    await act(async () => account.click());
+    await act(async () => button("Now").click());
+    const select = async (index: number) =>
+      act(async () => {
+        picker.value = picker.options[index]!.value;
+        picker.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    await select(1);
+    expect(account.checked).toBe(false);
+    await select(2);
+    await act(async () => dialog.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+    expect(dialog.querySelector("video")?.getAttribute("src")).toBe("/api/library/media/v1/play");
+    expect(dialog.querySelector("textarea")?.value).toBe("My trial");
+    expect(dialog.querySelector<HTMLSelectElement>('select[aria-label="Reel type"]')?.value).toBe("manual");
   } finally {
     page.close();
   }

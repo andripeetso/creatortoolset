@@ -8,6 +8,7 @@ type Grant = NonNullable<StoredAccount["instagramPublishing"]>;
 type PageLogin = Pick<StoredAccount, "key" | "projectId" | "issuer" | "connectedAt" | "token">;
 type Link = { user: string; page: PageLogin; token: string };
 const links = new WeakMap<Grant, Link>();
+const inconclusive = new WeakSet<Grant>();
 const checking = new WeakMap<Grant, { pages: PageLogin[]; done: Promise<void> }>();
 
 const connected = (a: StoredAccount) => a.via === "login" && !!a.token && a.loginStatus !== "needs_reconnect";
@@ -26,7 +27,7 @@ export function publishingAccounts(user: string): StoredAccount[] {
     for (const ig of accounts) {
       if (!usable(ig) || !together(ig, page)) continue;
       const link = links.get(ig.instagramPublishing);
-      if (link?.user === user && samePage(page, link.page)) return { ...page, token: link.token, publishingPermission: "granted" };
+      if (link?.user === user && samePage(page, link.page)) return { ...page, token: link.token, publishingPermission: "granted", publishingCheckFailed: inconclusive.has(ig.instagramPublishing) || undefined };
     }
     return page;
   });
@@ -55,9 +56,17 @@ export async function checkLinkedPages(user: string, key?: string): Promise<void
     const running = checking.get(grant);
     if (running && running.pages.length === candidates.length && running.pages.every((p, i) => samePage(p, candidates[i]!))) return running.done;
     const check = linkedPageForPublishing(grant.token, ig.platformId).then((found) => {
-      if (found === undefined || checking.get(grant)?.done !== check) return;
+      if (checking.get(grant)?.done !== check) return;
       const current = findAccount(user, ig.key);
       if (!current || current.instagramPublishing !== grant || !usable(current) || !together(current, ig)) return;
+      if (found === undefined) {
+        if (links.has(grant) && !inconclusive.has(grant)) {
+          inconclusive.add(grant);
+          announce(user, "connectors");
+        }
+        return;
+      }
+      inconclusive.delete(grant);
       const target = candidates.find((p) => p.platformId === found?.id);
       const now = target && findAccount(user, target.key);
       const changed = links.delete(grant);

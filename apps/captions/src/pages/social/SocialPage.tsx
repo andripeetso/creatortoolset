@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 import { CalendarDays, ChartNoAxesCombined, MessagesSquare, MessageSquareReply, FlaskConical, RefreshCw } from "lucide-react";
-import { destinationName, unavailableDestinations, type SocialHome } from "@contracts/social";
+import { destinationName, type SocialHome } from "@contracts/social";
 import { AppBar } from "@/components/AppBar";
 import { Button } from "@/components/ui/button";
 import { canChange, useMe } from "@/lib/auth";
@@ -30,7 +30,16 @@ function Social() {
   const [selected, setSelected] = useState(query.get("account") ?? "");
   const [page, title] = tabs.find(([id]) => id === tab) ?? tabs[0];
   const editable = canChange(useMe(), "media");
-  const { data: home, error, busy, refresh } = useReport<SocialHome>("", 30000);
+  const showAgenda = useRef(false);
+  const [day, setDay] = useState(() => {
+    const at = Number(query.get("day"));
+    return at && Number.isFinite(new Date(at).getTime()) ? new Date(at) : new Date();
+  });
+  const start = new Date(day.getFullYear(), day.getMonth(), 1);
+  const from = +start - 7 * 86400000;
+  const until = +new Date(day.getFullYear(), day.getMonth() + 1, 8);
+  const path = "?tab=" + page + (page === "calendar" ? "&from=" + from + "&until=" + until : "");
+  const { data: home, error, busy, refresh } = useReport<SocialHome>(path, page === "calendar" || page === "replies" ? 30000 : undefined);
   const accounts = home?.accounts.filter((a) => page !== "trials" || a.platform === "instagram") ?? [];
   const calendar = page === "calendar";
   const account =
@@ -76,12 +85,6 @@ function Social() {
                 </option>
               ))}
               {!accounts.length && !calendar && <option value="">No connected accounts</option>}
-              {calendar &&
-                unavailableDestinations.map((name) => (
-                  <option key={name} disabled>
-                    {name} · Unavailable
-                  </option>
-                ))}
             </select>
           )}
           {(calendar || page === "replies") && (
@@ -90,8 +93,15 @@ function Social() {
             </Button>
           )}
         </div>
-        <Alert error={error} />
-        {!home && !error && <p className={muted}>Loading your calendar…</p>}
+        {error && (
+          <div className="flex items-center gap-2">
+            <Alert error={error} />
+            <Button variant="outline" size="sm" onClick={refresh} disabled={busy}>
+              Retry
+            </Button>
+          </div>
+        )}
+        {!home && !error && <p className={muted}>Loading…</p>}
         {home && !accounts.length && (
           <p className="rounded-lg border p-4 text-sm">
             {page === "trials" ? "Connect Instagram to compare trials. " : "Connect an Instagram account or Facebook Page for this workspace. "}
@@ -104,7 +114,7 @@ function Social() {
         )}
         {props &&
           (calendar ? (
-            <Calendar {...props} />
+            <Calendar {...props} day={day} setDay={setDay} showAgenda={showAgenda} clearFilter={() => setSelected("")} />
           ) : page === "replies" ? (
             <Replies {...props} key={account} />
           ) : (

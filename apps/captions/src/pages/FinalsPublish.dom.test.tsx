@@ -29,21 +29,19 @@ it("publishes the version as a trial reel on the workspace's one account, and sh
   const root = createRoot(host);
   await act(async () => root.render(<PublishRow libraryId="lib" pieceId="pce" itemId="i1" versionId="v1" text="Roll slowly" disabled={false} />));
   const press = (name: string) => act(async () => [...document.querySelectorAll("button")].filter((b) => b.textContent?.trim() === name).at(-1)!.click());
-  await press("Publish");
+  await press("Publish now");
   expect(document.querySelector('[role="alert"]')?.textContent).toContain("hasn’t been verified");
   const audience = document.querySelector("select")!;
   const page = [...document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].at(-1)!;
-  await act(async () => page.click());
-  expect(document.querySelector('[role="alert"]')?.textContent).toContain("Sign in again");
-  expect([...document.querySelectorAll("button")].filter((b) => b.textContent === "Publish").at(-1)?.disabled).toBe(true);
-  await act(async () => page.click());
+  expect(page.disabled).toBe(true);
+  expect(document.body.textContent).toContain("Sign in again");
   await act(async () => {
     audience.value = "manual";
     audience.dispatchEvent(new Event("change", { bubbles: true }));
   });
   expect(page.disabled).toBe(true);
-  await press("Publish");
-  expect(sent).toEqual([{ accounts: ["instagram:ig1"], versionId: "v1", caption: "Roll slowly", trial: "manual" }]);
+  await press("Publish now");
+  expect(sent).toEqual([{ accounts: ["instagram:ig1"], versionId: "v1", destinations: { "instagram:ig1": { caption: "Roll slowly", trial: "manual", previous: null } } }]);
   expect(host.textContent).toContain("Publishing · Trial reel");
   act(() => root.unmount());
   host.remove();
@@ -69,7 +67,7 @@ it("recovers from a failed load and warns before reusing an account with an unce
     await new Promise((resolve) => setTimeout(resolve, 350));
   });
   expect(document.querySelector('[role="alert"]')?.textContent).toContain("disconnected");
-  expect([...document.querySelectorAll("button")].filter((b) => b.textContent === "Publish").at(-1)?.disabled).toBe(true);
+  expect([...document.querySelectorAll("button")].filter((b) => b.textContent === "Publish now").at(-1)?.disabled).toBe(true);
   act(() => root.unmount());
   host.remove();
 });

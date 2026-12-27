@@ -188,8 +188,8 @@ export const announceWrites: MiddlewareHandler<{ Variables: AuthVars }> = async 
   if (m === "GET" || m === "HEAD" || m === "OPTIONS") return;
   if (c.res.status < 200 || c.res.status >= 300 || c.res.status === 204) return;
   if (QUIET.test(c.req.path)) return;
-  // The catalog check returns offers on every check and announces only actual removals itself.
-  if (c.req.path === "/api/pack-catalog/updates") return;
+  // These checks announce actual changes themselves. A preview must not cause another refresh.
+  if (c.req.path === "/api/pack-catalog/updates" || c.req.path === "/api/library/social/batch" || c.req.path === "/api/library/social/review-data") return;
   const owner = c.get("user")?.username;
   const topic = topicOf(c.req.path);
   const workspaceId = c.req.header("x-ct-workspace")?.trim() || undefined;

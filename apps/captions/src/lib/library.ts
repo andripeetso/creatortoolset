@@ -1,3 +1,4 @@
+import { postCaption } from "@contracts/publish";
 import type { PublishInput, PublishView } from "@contracts/publish";
 import { hostsOriginals, hostsProxies, kindOf, RAW_FILE, uploadSent } from "@contracts/library";
 import type { PieceFolder, PieceItem, PieceKind, PostHint } from "@contracts/library";
@@ -863,7 +864,7 @@ export const postItem = (piece: Pick<Piece, "items">) => piece.items.find((i) =>
 
 /** The text a version is posted with: its own description, else the linked Content Workshop piece's text for it, else that piece's main one. */
 export const postTextOf = (item: Pick<PieceItem, "id" | "postDescription">, linked?: WorkshopFinal | null) =>
-  (item.postDescription?.trim() ? item.postDescription : linked?.versions[item.id]?.text) || linked?.description || "";
+  postCaption(item.postDescription, linked?.versions[item.id], linked?.description);
 
 /**
  * addPosting with Undo: the notice `what` takes the posting it added out again and hands `back` the piece, or `failed`
