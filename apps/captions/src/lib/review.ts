@@ -230,7 +230,7 @@ export function setReviewerName(name: string) {
 
 // ---------- requests ----------
 
-async function call<T>(url: string, init?: RequestInit, missing?: string): Promise<T> {
+async function call<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
     headers: {
@@ -239,8 +239,11 @@ async function call<T>(url: string, init?: RequestInit, missing?: string): Promi
       ...(init?.headers as Record<string, string> | undefined),
     },
   });
+  return responseJson<T>(res);
+}
+
+async function responseJson<T>(res: Response): Promise<T> {
   const j = await res.json().catch(() => null);
-  if (missing && (res.status === 404 || res.status === 410)) throw new Error(missing);
   if (!res.ok) throw new Error(j?.error || `Request failed (${res.status})`);
   return j as T;
 }
@@ -559,12 +562,37 @@ export const clearEarlierVersions = (assetId: string, n: number) =>
 export const openInCaptionStudio = (assetId: string, n: number) =>
   call<{ projectId: string }>(`/api/review/assets/${assetId}/v/${n}/captions`, send("POST"));
 
+export const REVIEW_ACCESS_DENIED = "Review access denied";
 export const REVIEW_NOT_FOUND = "Review not found";
 
 /** Everything the review page does, for the owner or a share link. */
 export function reviewApi(base: string) {
+  // Only the exact response object on this link can be validated. A local edit, another
+  // page or a saved copy restored from disk must get a fresh view.
+  const tags = new WeakMap<ReviewView, string>();
   return {
-    get: () => call<ReviewView>(base, undefined, REVIEW_NOT_FOUND),
+    get: async (current?: ReviewView | null): Promise<ReviewView> => {
+      const tag = current && tags.get(current);
+      // Also time out stalled bodies in browsers without AbortSignal.timeout.
+      const controller = current && typeof AbortController !== "undefined" ? new AbortController() : undefined;
+      const timer = controller ? setTimeout(() => controller.abort(), 30_000) : undefined;
+      try {
+        const res = await fetch(base, {
+          signal: controller?.signal,
+          headers: { "x-review-key": reviewerKey(), ...(tag ? { "If-None-Match": tag } : {}) },
+        });
+        if (res.status === 304 && current && tag) return current;
+        if (res.status === 404 || res.status === 410) throw new Error(REVIEW_NOT_FOUND);
+        if (res.status === 401 || res.status === 403) throw new Error(REVIEW_ACCESS_DENIED);
+        if (!res.ok) return await responseJson<ReviewView>(res);
+        const view: ReviewView = await res.json();
+        const next = res.headers.get("etag");
+        if (next) tags.set(view, next);
+        return view;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
     media: (v: FileRef, file: "play" | "thumb" | "sprite" | "download") => mediaUrl(base, v, file),
     stem: (v: FileRef, file: string) => mediaUrl(base, v, `stems/${file}`),
     /** The version's timeline (tracks, clips, markers), or 404 when it has none. */

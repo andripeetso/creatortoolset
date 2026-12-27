@@ -189,7 +189,7 @@ const inflightAt = new Map<string, Meta>();
  * answer: a running fetch that started before it runs once more after (a plain join never does).
  * A confirmed local write may arrive before its seq is known.
  */
-function fetchInto<T>(k: string, load: () => Promise<T>, changedAt?: number | "write"): Promise<T> {
+function fetchInto<T>(k: string, load: () => Promise<T>, changedAt?: number | "write", check?: (value: T) => Promise<T>): Promise<T> {
   const running = inflight.get(k);
   if (running) {
     if (running.next) return running.next as Promise<T>;
@@ -204,13 +204,22 @@ function fetchInto<T>(k: string, load: () => Promise<T>, changedAt?: number | "w
   }
   const s = stamp(k); // taken now: a Clear while this waits for the stream must still win
   const ws = currentWorkspace(); // a per-workspace list answers for the workspace at send time: after a switch it is the other one's
+  const account = check && useAuth.getState().me?.username;
+  const left = () => account !== useAuth.getState().me?.username || ws !== currentWorkspace();
   const p = (async () => {
     await syncReady();
+    if (check && left()) throw new DOMException("Account or workspace changed", "AbortError");
     const at = { seq: seqNow(), boot: boot() };
     inflightAt.set(k, at);
     const sentIn = currentWorkspace();
-    const next = await load();
-    if (stamp(k) === s && (sentIn === ws || !k.includes("#ws="))) write(k, next, at);
+    const previous = check ? read<T>(k) : null;
+    const next = await checkedLoad(previous, load, check);
+    if (check && left()) return next;
+    if (stamp(k) === s && (sentIn === ws || !k.includes("#ws="))) {
+      // A conditional read can confirm the existing object without repainting or persisting it again.
+      if (check && previous !== null && next === previous) meta.set(k, at);
+      else write(k, next, at);
+    }
     return next;
   })().finally(() => {
     inflight.delete(k);
@@ -260,6 +269,10 @@ export async function refreshCached<T>(url: string, load: () => Promise<T>): Pro
   return fetchInto(keyOf(user, url), load);
 }
 
+function checkedLoad<T>(previous: T | null, load: () => Promise<T>, check?: (value: T) => Promise<T>) {
+  return check && previous !== null ? check(previous) : load();
+}
+
 /**
  * A list that shows its saved copy at once and stays current: it refreshes when shown, and again whenever the server
  * says its topic changed (lib/sync.ts; a hidden window waits until it is shown). `load` is the screen's existing
@@ -278,30 +291,36 @@ export function useCachedLoad<T>(url: string | null, load: () => Promise<T>, opt
   const [local, setLocal] = useState<T | null>(null);
   const [, rerender] = useReducer((n: number) => n + 1, 0);
   const [error, setError] = useState("");
-  const loader = useRef({ k, url, load });
+  const loader = useRef({ k, url, load, local, error });
   const latestRequest = useRef(0);
   useLayoutEffect(() => {
-    loader.current = { k, url, load };
+    loader.current = { k, url, load, local, error };
   });
 
-  const request = useCallback(async (changedAt?: number | "write") => {
+  const request = useCallback(async (changedAt?: number | "write", check?: (value: T) => Promise<T>) => {
     const current = loader.current;
     if (!url || current.k !== k || current.url !== url) return;
     const ticket = ++latestRequest.current;
     const active = () => ticket === latestRequest.current && loader.current.k === k && loader.current.url === url;
     try {
-      if (k) await fetchInto(k, current.load, changedAt);
+      if (k) await fetchInto(k, current.load, changedAt, check);
       else {
-        const next = await current.load();
-        if (active()) setLocal(next);
+        const next = await checkedLoad(current.local, current.load, check);
+        if (active()) {
+          if (!check) setLocal(next);
+          // An edit supersedes poll data, but must never hide a later denial of access.
+          else if (next !== current.local) setLocal((prev) => prev === current.local ? next : prev);
+        }
       }
-      if (active()) setError("");
+      if (active() && (!check || current.error)) setError("");
     } catch (e) {
       if (active()) setError(e instanceof Error ? e.message : String(e));
       throw e;
     }
   }, [url, k]);
   const refresh = useCallback(() => request(), [request]);
+  // Return the same object from check when the server confirms it is unchanged.
+  const poll = useCallback((check: (value: T) => Promise<T>) => request(undefined, check), [request]);
   const refreshAfterWrite = useCallback(() => request("write"), [request]);
 
   // repaint when this key changes from anywhere (another screen's fetch, a warm-up, a page's own set)
@@ -343,7 +362,7 @@ export function useCachedLoad<T>(url: string | null, load: () => Promise<T>, opt
     [k],
   );
 
-  return { data: k ? read<T>(k) : local, error, refresh, refreshAfterWrite, set };
+  return { data: k ? read<T>(k) : local, error, refresh, poll, refreshAfterWrite, set };
 }
 
 /** useCachedLoad for a list: `items` is [] until something is known (`known` says which); `setItems` takes a list or an updater. */

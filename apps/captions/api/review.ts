@@ -4078,17 +4078,22 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
         announce(m.owner, "review", null, undefined, await workspaceOfVideo(m));
       }
     }
-    return c.json(
-      {
-        asset: publicAsset(v.meta, v.manage, v.download),
-        comments: comments.map((cm) => publicComment(v, cm)),
-        manage: v.manage,
-        user: v.user ?? null,
-        ...(v.shareScope ? { shareScope: v.shareScope } : {}),
-      },
-      200,
-      { "Cache-Control": "no-store" },
-    );
+    const view = {
+      asset: publicAsset(v.meta, v.manage, v.download),
+      comments: comments.map((cm) => publicComment(v, cm)),
+      manage: v.manage,
+      user: v.user ?? null,
+      ...(v.shareScope ? { shareScope: v.shareScope } : {}),
+    };
+    c.header("Cache-Control", "no-store");
+    if (base === "/assets/:id") return c.json(view);
+
+    // Share links poll. Validate only after access checks, over exactly what this reviewer sees (including "mine").
+    const body = JSON.stringify(view);
+    const tag = `W/"${createHash("sha256").update(body).digest("base64url")}"`;
+    c.header("ETag", tag);
+    if (c.req.header("if-none-match") === tag) return c.body(null, 304);
+    return c.body(body, 200, { "Content-Type": "application/json" });
   });
 
   // a version's timeline, for the strip under the player (the same visibility as its video)
