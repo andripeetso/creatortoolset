@@ -1,3 +1,5 @@
+import { leaveToComputers } from "./computer-jobs";
+export { leaveToComputers, type WaitClass, type WaitSnapshot } from "./computer-jobs";
 import { uploadWorkCurrent } from "./upload-work";
 import { randomUUID } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
@@ -244,35 +246,6 @@ function busyDeviceJobs(db: ReturnType<typeof libraryDb>, now: number, kinds: re
 const running = new Map<number, string | null>();
 /** Jobs this server is running: an update waits for them (/api/health, server-update.ts draining). */
 export const libraryJobsAtRisk = (): number => running.size;
-
-/**
- * The library jobs one of the uploader's own computers takes (api/work/library-package.ts sets `test`): this server's
- * loop leaves them alone while one can. Unset (a server without the work road), the server runs every job as before.
- */
-export interface WaitClass {
-  wait: "queued" | "offline" | "stuck" | "needs" | "set" | "cannot";
-  reason?: string;
-  href?: string;
-  device?: string;
-  devices?: string[];
-  actor: string | null;
-}
-
-export interface WaitSnapshot {
-  at: number;
-  byJob: Map<number, WaitClass>;
-  queuedIds: number[];
-  waitingIds: number[];
-  queuedLookIds: number[];
-  queuedLookVersions: string[];
-}
-
-export const leaveToComputers: {
-  kinds: readonly string[];
-  test?: (job: JobRow) => boolean;
-  line?: (job: JobRow) => string | undefined;
-  status?: (libraryId: string, now?: number) => WaitSnapshot;
-} = { kinds: [] };
 
 /**
  * The jobs that read video or sound (design 2.1, local-first plan D7): this server runs them only where its video work
