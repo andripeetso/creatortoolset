@@ -740,10 +740,15 @@ export function playedPieces(tl: NleTimeline, urlOf: (src: string, clip?: string
 }
 
 /** The pieces heard at `t` and, on each track, the next one about to start (within `ahead` s) that isn't the same run. */
-function piecesNear(pieces: Piece[], t: number, ahead = 2): { p: Piece; now: boolean }[] {
+export function piecesNear(pieces: Piece[], t: number, ahead = 2): { p: Piece; now: boolean }[] {
   const out: { p: Piece; now: boolean }[] = [];
   const tracks = new Map<string, Piece[]>();
-  for (const p of pieces) tracks.set(p.track ?? "", [...(tracks.get(p.track ?? "") ?? []), p]);
+  for (const p of pieces) {
+    const id = p.track ?? "";
+    const list = tracks.get(id);
+    if (list) list.push(p);
+    else tracks.set(id, [p]);
+  }
   for (const list of tracks.values()) {
     // both clips of a transition are heard at once
     const on = list.filter((p) => p.at <= t && t < p.at + p.dur);
