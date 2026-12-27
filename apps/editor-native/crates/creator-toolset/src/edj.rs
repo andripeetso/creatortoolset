@@ -6,7 +6,7 @@
 //! `zoom_to`, `pan_to`, `tilt_to`, `move`, `ease`, `fit_x`, `fit_y`, `processing`, etc.) survive
 //! deserialization and serialization untouched.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -1011,31 +1011,61 @@ impl EdjTimeline {
 
     /// Return `keys` expanded with every clip sharing a `link` with any of them (`model.ts` `withLinked`).
     pub fn with_linked(&self, keys: &[String]) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let mut links: Vec<String> = Vec::new();
-        for k in keys {
-            if let Some((_, it)) = self.find_by_key(k) {
-                if !out.contains(k) {
-                    out.push(k.clone());
-                }
-                if let Some(link) = &it.link {
-                    let ls = link.as_canonical_string();
-                    if !links.contains(&ls) {
-                        links.push(ls);
-                    }
+        // Direct lookups avoid scanning and hashing the entire timeline for a few unlinked clips.
+        const DIRECT_LIMIT: usize = 8;
+        let mut selected = HashMap::new();
+        if keys.len() > DIRECT_LIMIT {
+            selected.extend(keys.iter().map(|key| (key, None)));
+            for item in self.tracks.values().flat_map(|track| &track.items) {
+                if let Some(handle) = &item.handle
+                    && let Some(slot) = selected.get_mut(handle)
+                {
+                    // Match find_by_key even when a draft contains duplicate handles.
+                    slot.get_or_insert(item);
                 }
             }
         }
-        if !links.is_empty() {
-            for tr in self.tracks.values() {
-                for it in &tr.items {
-                    if let (Some(link), Some(h)) = (&it.link, &it.handle)
-                        && links.contains(&link.as_canonical_string())
-                        && !out.contains(h)
-                    {
-                        out.push(h.clone());
-                    }
+
+        let mut out = Vec::new();
+        let mut links = Vec::new();
+        for key in keys {
+            let item = if keys.len() <= DIRECT_LIMIT {
+                if out.contains(key) {
+                    continue;
                 }
+                self.find_by_key(key).map(|(_, item)| item)
+            } else {
+                selected.remove(key).flatten()
+            };
+            if let Some(item) = item {
+                out.push(key.clone());
+                if let Some(link) = &item.link {
+                    links.push(link);
+                }
+            }
+        }
+        if links.is_empty() {
+            return out;
+        }
+
+        // Small groups can compare like types directly, without formatting every numeric link.
+        let indexed = (links.len() > DIRECT_LIMIT).then(|| links.iter().map(|link| link.as_canonical_string()).collect::<HashSet<_>>());
+        let matches = |link: &EdjLink| {
+            if let Some(ids) = &indexed {
+                return ids.contains(&link.as_canonical_string());
+            }
+            links.iter().any(|&other| match (link, other) {
+                (EdjLink::Num(n), EdjLink::Str(s)) | (EdjLink::Str(s), EdjLink::Num(n)) => &n.to_string() == s,
+                _ => link == other,
+            })
+        };
+        let mut seen: HashSet<_> = keys.iter().collect();
+        for item in self.tracks.values().flat_map(|track| &track.items) {
+            if let (Some(link), Some(handle)) = (&item.link, &item.handle)
+                && matches(link)
+                && seen.insert(handle)
+            {
+                out.push(handle.clone());
             }
         }
         out
@@ -1193,6 +1223,56 @@ pub fn draft_to_edj(draft: &DraftTimeline) -> EdjTimeline {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn with_linked_keeps_first_match_and_appends_in_track_order() {
+        let mut tl: EdjTimeline = serde_json::from_value(json!({"timeline": {"fps": 30}})).unwrap();
+        let clip = |handle: Option<&str>, link| {
+            let mut item = EdjItem::new("cam", 0, 30, 0.0);
+            item.handle = handle.map(str::to_owned);
+            item.link = link;
+            item
+        };
+        tl.tracks.entry("A1".into()).or_default().items = vec![
+            clip(Some("dup"), Some(EdjLink::Num(7))),
+            clip(Some("audio"), Some(EdjLink::Num(2))),
+            clip(None, Some(EdjLink::Num(7))),
+            clip(Some("other"), Some(EdjLink::Str("07".into()))),
+        ];
+        tl.tracks.entry("V1".into()).or_default().items = vec![
+            clip(Some("video"), Some(EdjLink::Str("2".into()))),
+            clip(Some("dup"), Some(EdjLink::Str("07".into()))),
+            clip(Some("mate"), Some(EdjLink::Str("7".into()))),
+            clip(Some("mate"), Some(EdjLink::Num(2))),
+            clip(Some("solo"), None),
+        ];
+        let mut keys = ["video", "missing", "solo", "dup", "video"].map(str::to_owned).to_vec();
+        let expected = ["video", "solo", "dup", "audio", "mate"];
+        assert_eq!(tl.with_linked(&keys), expected);
+        keys.extend_from_within(..);
+        assert_eq!(tl.with_linked(&keys), expected);
+        assert_eq!(tl.with_linked(&["solo".into()]), ["solo"]);
+        assert!(tl.with_linked(&[]).is_empty());
+    }
+
+    #[test]
+    fn with_linked_expands_bulk_selection_in_timeline_order() {
+        let mut tl: EdjTimeline = serde_json::from_value(json!({"timeline": {"fps": 30}})).unwrap();
+        for i in 0..32 {
+            let mut audio = EdjItem::new("cam", i, 1, 0.0);
+            audio.handle = Some(format!("a{i}"));
+            audio.link = Some(EdjLink::Str(i.to_string()));
+            tl.tracks.entry("A1".into()).or_default().items.push(audio);
+            let mut video = EdjItem::new("cam", i, 1, 0.0);
+            video.handle = Some(format!("v{i}"));
+            video.link = Some(EdjLink::Num(i));
+            tl.tracks.entry("V1".into()).or_default().items.push(video);
+        }
+        let keys: Vec<_> = (16..32).rev().map(|i| format!("v{i}")).collect();
+        let mut expected = keys.clone();
+        expected.extend((16..32).map(|i| format!("a{i}")));
+        assert_eq!(tl.with_linked(&keys), expected);
+    }
 
     #[test]
     fn source_alpha_and_item_blend_mode_serde_backwards_compatible() {
