@@ -57,6 +57,7 @@ function buildDoc(
   fixed: Map<number, string> = NO_FIXES,
 ) {
   const frag = document.createDocumentFragment();
+  const lines: TimedLine[] = [];
   if (cues.length === 0) {
     const div = document.createElement("div");
     div.className = "cue-line";
@@ -68,6 +69,7 @@ function buildDoc(
     div.className = "cue-line";
     div.dataset.start = String(c.start);
     div.dataset.end = String(c.end);
+    lines.push({ line: div, start: c.start, end: c.end, active: false });
     // the caption's on-screen line breaks, drawn by CSS after the word
     // that ends each line (no DOM change, so editing reads it as before)
     const lineEnds = new Set<number>();
@@ -94,30 +96,67 @@ function buildDoc(
     frag.appendChild(div);
   });
   const prevScroll = root.scrollTop;
+  timedLines.get(root)?.observer.disconnect();
   root.replaceChildren(frag);
+  // Edits can replace rows without an input event. Ignore text changes
+  // and the classes written by playback itself.
+  const cache: LineCache = {
+    lines,
+    observer: new MutationObserver(() => {
+      cache.lines = null;
+    }),
+  };
+  cache.observer.observe(root, {
+    childList: true,
+    subtree: true,
+    attributeFilter: ["data-start", "data-end"],
+  });
+  timedLines.set(root, cache);
   root.scrollTop = prevScroll;
 }
 
+type TimedLine = { line: HTMLElement; start: number; end: number; active: boolean };
+type LineCache = { lines: TimedLine[] | null; observer: MutationObserver };
+const timedLines = new WeakMap<HTMLElement, LineCache>();
+
 function paintActive(root: HTMLElement, t: number): HTMLElement | null {
+  const cache = timedLines.get(root);
+  // Playback can run synchronously before the observer callback.
+  if (cache?.observer.takeRecords().length) cache.lines = null;
+  let lines = cache?.lines;
+  if (!lines) {
+    // Live edits can split or merge lines before the next buildDoc.
+    lines = Array.from(root.children, (node) => {
+      const line = node as HTMLElement;
+      return {
+        line,
+        start: Number(line.dataset.start),
+        end: Number(line.dataset.end),
+        active: line.classList.contains("cue-line-active"),
+      };
+    });
+    if (cache) cache.lines = lines;
+  }
+
+  // Scan numbers in document order (cues can overlap or be out of order).
+  // Only the current and previously active lines need DOM access.
   let active: HTMLElement | null = null;
-  for (const line of Array.from(root.children) as HTMLElement[]) {
-    const cs = Number(line.dataset.start);
-    const ce = Number(line.dataset.end);
-    const on = Number.isFinite(cs) && t >= cs && t < ce;
+  for (const row of lines) {
+    const on = Number.isFinite(row.start) && t >= row.start && t < row.end;
+    if (!on && !row.active) continue;
+    const line = row.line;
     if (on) active = line;
-    const was = line.classList.contains("cue-line-active");
-    if (on !== was) line.classList.toggle("cue-line-active", on);
-    if (on || was) {
-      for (const s of Array.from(
-        line.querySelectorAll<HTMLElement>("span[data-ws]"),
-      )) {
-        const won =
-          on &&
-          t >= Number(s.dataset.ws) &&
-          t < Number(s.dataset.we) + 0.06;
-        if (won !== s.classList.contains("word-active")) {
-          s.classList.toggle("word-active", won);
-        }
+    if (on !== row.active) {
+      line.classList.toggle("cue-line-active", on);
+      row.active = on;
+    }
+    for (const s of line.querySelectorAll<HTMLElement>("span[data-ws]")) {
+      const won =
+        on &&
+        t >= Number(s.dataset.ws) &&
+        t < Number(s.dataset.we) + 0.06;
+      if (won !== s.classList.contains("word-active")) {
+        s.classList.toggle("word-active", won);
       }
     }
   }
@@ -347,6 +386,7 @@ export function TranscriptPanel() {
   const lastSeekKeyRef = useRef("");
 
   const [mode, setMode] = useState<Mode>("words");
+  const [historyRevision, setHistoryRevision] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
   const [correcting, setCorrecting] = useState<{
     li: number;
@@ -483,7 +523,7 @@ export function TranscriptPanel() {
     }
     if (pos) restoreCaretLinePos(el, pos);
     el.scrollTop = prevScroll;
-  }, [cues, mode, fixedWords]);
+  }, [cues, mode, fixedWords, historyRevision]);
 
   // ---- word-mode: caret snapping + word targeting -----------------------
 
@@ -740,12 +780,13 @@ export function TranscriptPanel() {
     };
   }, []);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    const el = editorRef.current;
+    return () => {
+      if (el) timedLines.get(el)?.observer.disconnect();
       if (timerRef.current) clearTimeout(timerRef.current);
-    },
-    [],
-  );
+    };
+  }, []);
 
   // ---- key handling ------------------------------------------------------
 
@@ -776,7 +817,10 @@ export function TranscriptPanel() {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
       e.preventDefault();
       e.stopPropagation();
-      commit(true); // flush pending keystrokes as their own undo step
+      // A pending edit and its undo can be batched back to the same cues
+      // array. Rebuild the edited DOM once even when that reference is unchanged.
+      if (domDirtyRef.current) setHistoryRevision((n) => n + 1);
+      commit(true);
       const st = useStudio.getState();
       if (e.shiftKey) st.redoEdit();
       else st.undoEdit();
