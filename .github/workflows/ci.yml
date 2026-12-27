@@ -67,28 +67,41 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-      # ffmpeg's packages are fetched once per runner image and kept: apt's mirrors stall (one job sat 14 minutes in
-      # apt-get update), and fetching them in every job was up to a minute and a half of each. A new image fetches again,
-      # so the kept packages always fit the libraries the image has.
+      # Cache the Ubuntu binaries with their shared libraries. Reinstalling the debs on
+      # every hit took longer than restoring them. Rebuild when the runner image changes.
       - id: image
         run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
       - id: ffmpeg
         uses: actions/cache@v4
         with:
-          path: ~/ffmpeg-debs
-          key: ffmpeg-debs-${{ runner.os }}-${{ steps.image.outputs.version }}
-      - name: ffmpeg (fetch)
+          path: ~/ffmpeg-tools
+          key: ffmpeg-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.version }}
+      - name: Install FFmpeg
         if: steps.ffmpeg.outputs.cache-hit != 'true'
         run: |
-          mkdir -p ~/ffmpeg-debs
           for try in 1 2 3; do
-            sudo timeout 120 apt-get update -qq && sudo timeout 240 apt-get install -y -qq --download-only -o Dir::Cache::archives="$HOME/ffmpeg-debs" ffmpeg && break
+            sudo timeout 120 apt-get update -qq && sudo timeout 240 apt-get install -y -qq ffmpeg && break
             [ "$try" -lt 3 ] || exit 1
           done
-          sudo rm -rf ~/ffmpeg-debs/partial ~/ffmpeg-debs/lock
-          sudo chown -R "$USER" ~/ffmpeg-debs
-      - name: ffmpeg
-        run: sudo dpkg -i ~/ffmpeg-debs/*.deb > /dev/null && ffmpeg -version | head -1
+          mkdir -p ~/ffmpeg-tools/{bin,lib}
+          cp /usr/bin/ffmpeg /usr/bin/ffprobe ~/ffmpeg-tools/lib/
+          ldd /usr/bin/ffmpeg /usr/bin/ffprobe | awk '$2 == "=>" && $3 ~ /^\// {print $3}' |
+            sort -u | xargs cp -Lt ~/ffmpeg-tools/lib/
+      - name: Prepare and check FFmpeg and ffprobe
+        run: |
+          # The sandbox changes HOME. Resolve the libraries relative to each wrapper
+          # and refresh both wrappers even when restoring an older cache entry.
+          for tool in ffmpeg ffprobe; do
+            cat > ~/ffmpeg-tools/bin/"$tool" <<'SH'
+          #!/bin/bash
+          export LD_LIBRARY_PATH="${0%/*}/../lib"
+          exec "$LD_LIBRARY_PATH/${0##*/}" "$@"
+          SH
+            chmod +x ~/ffmpeg-tools/bin/"$tool"
+          done
+          echo "$HOME/ffmpeg-tools/bin" >> "$GITHUB_PATH"
+          env -u HOME ~/ffmpeg-tools/bin/ffmpeg -version | head -1
+          env -u HOME ~/ffmpeg-tools/bin/ffprobe -version | head -1
       - run: pnpm install --frozen-lockfile
       # the test browser is kept too, until the packages change
       - id: browser
