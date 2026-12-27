@@ -10,17 +10,16 @@ import { fmtClock } from "@/lib/ass";
  */
 export function MobileTranscript() {
   const cues = useStudio((s) => s.cues);
-  const currentTime = useStudio((s) => s.currentTime);
+  // Only re-render the list on playback ticks that change the highlight.
+  const activeId = useStudio(({ cues, currentTime }) =>
+    cues.find((c) => currentTime >= c.start && currentTime < c.end)?.id
+  );
   const seek = useStudio((s) => s.seek);
   const undoEdit = useStudio((s) => s.undoEdit);
   const redoEdit = useStudio((s) => s.redoEdit);
   const listRef = useRef<HTMLDivElement>(null);
   // auto-scroll pauses briefly after the user scrolls by hand
   const userScrolledAt = useRef(0);
-
-  const activeId = cues.find(
-    (c) => currentTime >= c.start && currentTime < c.end
-  )?.id;
 
   useEffect(() => {
     if (activeId == null) return;
