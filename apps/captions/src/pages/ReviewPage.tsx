@@ -29,7 +29,7 @@ import { ReviewShareButton } from "@/components/ReviewShareButton";
 import { confirmDialog } from "@/lib/dialogs";
 import { BrowseBar, NewFolderButton, TrashLink } from "@/components/browse/Bar";
 import { FolderCard, FolderRow, type FolderProps } from "@/components/browse/Folder";
-import { useBrowseView } from "@/components/browse/views";
+import { byName, useBrowseView } from "@/components/browse/views";
 import { FolderGrid, GridFrame } from "@/components/browse/Grid";
 import { askRename } from "@/components/browse/browse";
 import { canChange, useMe } from "@/lib/auth";
@@ -144,7 +144,6 @@ const savedSort = (): ReviewSort => {
     return "recent";
   }
 };
-const byName = (x: { name: string }, y: { name: string }) => x.name.localeCompare(y.name, undefined, { numeric: true, sensitivity: "base" });
 const activeAt = (a: ReviewAsset) => a.updatedAt ?? a.createdAt;
 
 /** A video turned down: out of In progress and Finished, kept under Rejected. */

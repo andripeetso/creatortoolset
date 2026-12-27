@@ -27,10 +27,20 @@ describe("browse views", () => {
     for (const t of BROWSE_TOOLS) expect(pageView(t)).toBe(BROWSE_VIEWS[t].view);
   });
 
-  it("search and name order", () => {
+  it("searches across the supplied text", () => {
     expect(matches("  bath ", "Bath time tips")).toBe(true);
     expect(matches("", "anything")).toBe(true);
     expect(matches("roll", "Bath", undefined)).toBe(false);
-    expect(["Take 10", "take 2", "Take 1"].map((name) => ({ name })).sort(byName).map((x) => x.name)).toEqual(["Take 1", "take 2", "Take 10"]);
+  });
+
+  it("orders numbers naturally and keeps equivalent names in input order", () => {
+    const names = ["Take 10", "take 2", "TAKE 02", "Take 1", "Take 2"];
+    expect(names.map((name) => ({ name })).sort(byName).map((x) => x.name)).toEqual(["Take 1", "take 2", "TAKE 02", "Take 2", "Take 10"]);
+  });
+
+  it("follows the current locale for punctuation and accents", () => {
+    const rows = ["café", "cafe", "Cafe!", "cafe-2", "cafe 2", "cafe_2", "cafe.2"].map((name) => ({ name }));
+    const expected = [...rows].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
+    expect(rows.sort(byName)).toEqual(expected);
   });
 });
