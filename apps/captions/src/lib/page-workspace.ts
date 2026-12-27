@@ -14,7 +14,7 @@ import { useWorkspace } from "./workspace";
  */
 
 /** The tools whose pages hold a workspace's things, by their address. Local Mac recordings (/record/:id) stay across switches. */
-const TOOLS = /^\/(review|workshop|editor|finals|library|design|animator|enhance|clips|video-notes|documents|guides|instagram|analyzer|captions|stories)(?=\/|$)/;
+const TOOLS = /^\/(review|workshop|editor|finals|scheduler|library|design|animator|enhance|clips|video-notes|documents|guides|instagram|analyzer|captions|stories)(?=\/|$)/;
 /** Share links under those tools: what someone shared, in none of the person's workspaces. */
 const SHARED = /^\/(clips\/f|library\/s)\//;
 

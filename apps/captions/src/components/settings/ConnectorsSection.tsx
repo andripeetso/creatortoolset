@@ -444,7 +444,7 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
         title="Social accounts"
         action={
           <div className="flex flex-wrap gap-1">
-            {canUse(user, "media") && <Button asChild size="sm" variant="outline"><Link to="/finals/social/calendar">Social calendar</Link></Button>}
+            {canUse(user, "media") && <Button asChild size="sm" variant="outline"><Link to="/scheduler">Scheduler</Link></Button>}
             <Button asChild size="sm" variant="ghost"><Link to="/?setup=social">Setup steps</Link></Button>
           </div>
         }

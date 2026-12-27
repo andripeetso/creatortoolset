@@ -5,6 +5,7 @@ import { useWorkspace } from "./workspace";
 
 describe("leaveFor: where a page goes when the workspace changes", () => {
   it("a tool's page with one thing open in its address goes to the plain page", () => {
+    expect(leaveFor("/scheduler/calendar", "?item=cut")).toBe("/scheduler");
     expect(leaveFor("/library", "?clip=c1")).toBe("/library");
     expect(leaveFor("/captions", "?clip=c1")).toBe("/captions");
     expect(leaveFor("/review", "?p=folder")).toBe("/review");

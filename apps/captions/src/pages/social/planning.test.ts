@@ -1,0 +1,53 @@
+import { expect, it } from "vitest";
+import type { CalendarPost } from "@contracts/social";
+import { fillSlots, trialRates, usualTimes } from "./planning";
+
+const at = (day: string) => +new Date("2032-" + day);
+const post = (day: string, account = "ig", state: CalendarPost["state"] = "scheduled"): CalendarPost => ({
+  account,
+  state,
+  at: at(day),
+  revision: "r",
+  id: day,
+  handle: "tiny",
+  platform: "instagram",
+  versionId: "v",
+  itemId: "i",
+  label: "Roll",
+  title: "Tiny rolls",
+  caption: "",
+});
+
+it("fills eight posts over four local days across the month boundary", () => {
+  expect(fillSlots("2032-01-30", ["18:00", "08:00"], 8, [], "ig", at("01-30T07:59"))).toEqual(
+    ["01-30", "01-31", "02-01", "02-02"].flatMap((d) => [at(d + "T08:00"), at(d + "T18:00")]),
+  );
+});
+
+it("skips elapsed times and occupied minutes on this account only", () => {
+  const posts = [post("01-01T18:00:30"), post("01-02T08:00", "fb"), post("01-02T18:00", "ig", "cancelled")];
+  expect(fillSlots("2032-01-01", ["08:00", "18:00"], 2, posts, "ig", at("01-01T08:00"))).toEqual([at("01-02T08:00"), at("01-02T18:00")]);
+  expect(fillSlots("2032-01-01", [""], 1, [], "ig", at("01-01T06:00"))).toEqual([]);
+});
+
+it("suggests repeated scheduled times only, ignoring cancellations and one-off posts", () => {
+  expect(
+    usualTimes(
+      [
+        post("01-01T08:00", "ig", "done"),
+        post("01-02T08:00"),
+        post("01-03T09:00"),
+        post("01-04T09:00", "ig", "cancelled"),
+        post("01-05T09:00", "fb"),
+        { ...post("01-06T09:00", "ig", "done"), revision: undefined },
+      ],
+      "ig",
+    ),
+  ).toEqual(["08:00"]);
+});
+
+it("compares saves and shares per thousand reached, preserving missing and zero values", () => {
+  expect(trialRates({ id: "one", reach: 1200, saved: 10, shares: 0 })).toMatchObject({ saveRate: 8.3, shareRate: 0 });
+  expect(trialRates({ id: "two", reach: 0, saved: 3 }).saveRate).toBeUndefined();
+  expect(trialRates({ id: "three", reach: 900 }).shareRate).toBeUndefined();
+});

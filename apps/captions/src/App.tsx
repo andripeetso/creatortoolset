@@ -445,6 +445,7 @@ export default function App() {
           <Route path="/library/s/:token" element={<LibrarySharePage />} />
           <Route path="/library" element={<AppRoute tool="media"><LibraryScreen /></AppRoute>} />
           {/* one route for the list and an open piece: the piece is a window over the list, which stays mounted */}
+          <Route path="/scheduler/:tab?" element={<AppRoute tool="media"><Suspense fallback={null}><SocialPage /></Suspense></AppRoute>} />
           <Route path="/finals/social/:tab" element={<AppRoute tool="media"><Suspense fallback={null}><SocialPage /></Suspense></AppRoute>} />
           <Route path="/finals/:pieceId?" element={<AppRoute tool="media"><FinalsScreen /><FinalsPiecePage /></AppRoute>} />
           <Route path="/stories" element={<AppRoute tool="stories"><StorySplitterPage /></AppRoute>} />

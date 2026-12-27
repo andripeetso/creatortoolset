@@ -356,7 +356,7 @@ export default function InstagramAccountPage({ accountId: fixedId, onOpenPost, o
         {me ? (
           <>
             {account?.mine && canUse(me, "media") && (
-              <button className="text-sm hover:underline" onClick={() => navigate("/finals/social/audience?instagram=" + encodeURIComponent(account.username))}>Audience</button>
+              <button className="text-sm hover:underline" onClick={() => navigate("/scheduler/audience?instagram=" + encodeURIComponent(account.username))}>Audience</button>
             )}
             <QueueMenu base={base} onChange={load} readOnly={!canChange(me, "instagram")} />
             {/* this account belongs to the project being left: the other project opens on its own list */}

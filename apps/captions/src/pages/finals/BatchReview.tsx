@@ -507,8 +507,8 @@ function Session({ start, storageKey, cards, close, initial, home, plan, setPlan
                           </Button>
                         </>
                       )}
-                      <a className="block text-sm underline" href="/finals/social/calendar">
-                        Social calendar
+                      <a className="block text-sm underline" href="/scheduler">
+                        Scheduler
                       </a>
                     </>
                   )}

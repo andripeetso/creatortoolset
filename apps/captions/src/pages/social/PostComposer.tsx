@@ -51,6 +51,8 @@ export function PostComposer({ videos, accounts, pending, history, initial, day,
           [edit.account]: {
             selected: true,
             at: local(new Date(edit.at)),
+            previous: latestId(video, edit.account),
+            ...(!startLater && edit.revision && { pending: { action: "replace" as const, revisions: [edit.revision] } }),
             caption: edit.caption,
             trial: edit.trial ?? undefined,
             lateMinutes: edit.lateMinutes ?? undefined,
@@ -75,7 +77,7 @@ export function PostComposer({ videos, accounts, pending, history, initial, day,
   }
   const keys = Object.keys(current).filter((key) => current[key]?.selected);
   const unavailable = keys.some((key) => !choices.some((a) => a.key === key));
-  const waiting = (key: string) => pending.filter((p) => p.account === key && p.versionId === video?.versionId && p.id !== edit?.id);
+  const waiting = (key: string) => pending.filter((p) => p.account === key && p.versionId === video?.versionId && (!later || p.id !== edit?.id));
   const attempts = (key: string) =>
     history.filter((p) => p.account === key && (p.versionId ? p.versionId === video?.versionId : p.itemId === video?.itemId));
   const conflict = (key: string) => {
@@ -128,7 +130,7 @@ export function PostComposer({ videos, accounts, pending, history, initial, day,
     );
   }
   const action =
-    edit?.state === "scheduled"
+    later && edit?.state === "scheduled"
       ? "Save changes"
       : later
         ? keys.length > 1
@@ -155,7 +157,7 @@ export function PostComposer({ videos, accounts, pending, history, initial, day,
         }}
       >
         <div className="space-y-1 border-b px-4 py-3 sm:px-5">
-          <DialogTitle>{edit ? "Edit schedule" : later ? "Schedule a Reel" : "Publish a Reel"}</DialogTitle>
+          <DialogTitle>{edit && later ? "Edit schedule" : later ? "Schedule a Reel" : "Publish a Reel"}</DialogTitle>
           <DialogDescription>
             {later ? "Times in " + zone + ". Keep the server running at publish time." : "Each Reel goes live after processing."}
           </DialogDescription>
@@ -179,7 +181,13 @@ export function PostComposer({ videos, accounts, pending, history, initial, day,
                   className={input}
                   value={selected}
                   onChange={(e) => {
-                    setSelected(e.target.value);
+                    const next = e.target.value;
+                    const cut = videos.find((v) => keyOf(v) === next);
+                    const destination = choices.find((a) => a.key === account && !blocked(a));
+                    if (cut && destination && !drafts[next] && !trial) {
+                      setDrafts((all) => ({ ...all, [next]: { [destination.key]: base(cut, destination.key) } }));
+                    }
+                    setSelected(next);
                     setPreview(false);
                   }}
                 >

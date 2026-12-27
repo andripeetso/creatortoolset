@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useState, type CSSProperties } from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router";
-import { ArrowRight, ChevronRight, Lock, ScreenShare, Star, X, type LucideIcon } from "lucide-react";
+import { ArrowRight, ChevronRight, CalendarDays, Lock, ScreenShare, Star, X, type LucideIcon } from "lucide-react";
 import { firstDestination, type FirstTask } from "@contracts/first-task";
 import { useStudio } from "@/lib/store";
 import { firstWriter } from "@/lib/first-task";
@@ -35,7 +35,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
  */
 
 /** A tile on this page: a contracts tool, or the Mac app's Screen Recorder (no tool of its own, so no setup row). */
-type Key = Tool | "record" | "finals";
+type Key = Tool | "record" | "finals" | "scheduler";
 
 /** What a tile links to and says on hover. The tool's name and order come from TOOL_GROUPS and TOOL_NAMES. */
 const PAGE: Record<Key, { to: string; phoneTo?: string; desc: string }> = {
@@ -53,10 +53,11 @@ const PAGE: Record<Key, { to: string; phoneTo?: string; desc: string }> = {
   guides: { to: "/documents", desc: "Turn recordings into guides and SOPs." },
   // the Mac app's recorder (apps/mac Recorder.swift); Review and Video Notes start it too
   record: { to: "/record", desc: "Record your screen, a window or an area, with your camera and voice." },
+  scheduler: { to: "/scheduler", desc: "Schedule Reels, check what went live and compare trials." },
   finals: { to: "/finals", desc: "Your finished reels, carousels and other pieces, with the winner, versions and where each was posted." },
 };
-const NAME: Record<Key, string> = { ...TOOL_NAMES, record: "Screen Recorder", finals: "Finals" };
-const ICON: Record<Key, LucideIcon> = { ...TOOL_ICONS, record: ScreenShare, finals: Star };
+const NAME: Record<Key, string> = { ...TOOL_NAMES, record: "Screen Recorder", finals: "Finals", scheduler: "Scheduler" };
+const ICON: Record<Key, LucideIcon> = { ...TOOL_ICONS, record: ScreenShare, finals: Star, scheduler: CalendarDays };
 
 /** The plug-in tiles (lib/tools.ts): each joins the box its stage names; a stage with no box here (Distribute) goes to Extras. */
 let tiles: ReturnType<typeof withPluginTiles> | undefined;
@@ -75,8 +76,8 @@ const boxLook = (id: string) =>
     ? "border-[color-mix(in_srgb,var(--tint)_30%,transparent)] bg-[color-mix(in_srgb,var(--tint)_5%,transparent)]"
     : "border-zinc-800/80 bg-zinc-900/30";
 
-/** Finals is a view of the Media Library; the rest is the tile's own rule (canUseTile: the Screen Recorder's is there). */
-const canUseKey = (me: Me | null, k: Key) => (k === "finals" ? canUse(me, "media") : canUseTile(me, k));
+/** Finals and Scheduler use the Media Library; the rest is the tile's own rule (canUseTile: the Screen Recorder's is there). */
+const canUseKey = (me: Me | null, k: Key) => (k === "finals" || k === "scheduler" ? canUse(me, "media") : canUseTile(me, k));
 
 export default function ToolsetHome() {
   const location = useLocation();
@@ -145,8 +146,8 @@ export default function ToolsetHome() {
   /** What a tile still needs, from the account's setup, in one line ("Needs an Apify key"); null when nothing. */
   const statusOf = (k: Key): string | null => {
     if (!view || !canUseKey(me, k)) return null;
-    // the recorder needs nothing Review doesn't; Finals is a view of the Media Library
-    const tool = k === "record" ? "review" : k === "finals" ? "media" : k;
+    // the recorder needs nothing Review doesn't; Finals and Scheduler use the Media Library
+    const tool = k === "record" ? "review" : k === "finals" || k === "scheduler" ? "media" : k;
     if (view.tools && !view.tools.includes(tool)) return null;
     const missing = readiness(tool, view.have).missing;
     return missing.length ? needsLine(missing) : null;
@@ -176,7 +177,7 @@ export default function ToolsetHome() {
           <Icon className={quiet ? "h-5 w-5 text-[var(--tint-text)]" : "h-6 w-6 text-white"} />
           {!ok && <Lock className="absolute -bottom-1 -right-1 h-4 w-4 rounded-full bg-zinc-900 p-0.5 text-zinc-300" />}
           {ok && running[dest] ? <Running chip={running[dest]} /> : null}
-          {ok && (k === "workshop" ? showCounts && <WorkshopBadge /> : k !== "record" && k !== "finals" && <Badge n={waiting[k] ?? 0} means={BADGE_MEANS[k]} />)}
+          {ok && (k === "workshop" ? showCounts && <WorkshopBadge /> : k !== "record" && k !== "finals" && k !== "scheduler" && <Badge n={waiting[k] ?? 0} means={BADGE_MEANS[k]} />)}
           {ok && missing && <span aria-hidden className="intro-late absolute -right-1 -top-1 h-3 w-3 rounded-full bg-amber-400" />}
         </span>
         <span className={`text-xs leading-tight transition-colors duration-200 group-hover:text-zinc-50 ${quiet ? "text-zinc-400" : "text-zinc-300"}`}>{NAME[k]}</span>
@@ -236,7 +237,7 @@ export default function ToolsetHome() {
   const boxes = (known ? TOOL_GROUPS : []).filter((g) => g.id !== "tools")
     .map((g) => ({
       g,
-      nodes: [...(g.id === "distribute" ? ["finals" as Key] : g.tools.filter(tileHere)).map((t) => tile(t)), ...pluginTilesFor(g.label, me).map((t) => pluginTile(t))],
+      nodes: [...(g.id === "distribute" ? ["finals", "scheduler"] as Key[] : g.tools.filter(tileHere)).map((t) => tile(t)), ...pluginTilesFor(g.label, me).map((t) => pluginTile(t))],
     }))
     .filter((b) => b.nodes.length > 0);
   // In production, the stop between Plan and Make (components/HomeProduction.tsx), sits on the arrow into Make. What

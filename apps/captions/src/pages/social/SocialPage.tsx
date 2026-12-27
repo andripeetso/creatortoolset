@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
-import { CalendarDays, ChartNoAxesCombined, MessagesSquare, MessageSquareReply, FlaskConical, RefreshCw } from "lucide-react";
+import { ListVideo, CalendarDays, ChartNoAxesCombined, MessagesSquare, MessageSquareReply, FlaskConical, RefreshCw } from "lucide-react";
 import { destinationName, type SocialHome } from "@contracts/social";
 import { AppBar } from "@/components/AppBar";
 import { Button } from "@/components/ui/button";
@@ -12,10 +12,11 @@ import { Replies } from "./Replies";
 import { Reports } from "./Reports";
 
 const tabs = [
+  ["queue", "Queue", ListVideo],
   ["calendar", "Calendar", CalendarDays],
+  ["trials", "Trial reels", FlaskConical],
   ["replies", "Auto replies", MessageSquareReply],
   ["audience", "Audience", MessagesSquare],
-  ["trials", "Trial reels", FlaskConical],
   ["ads", "Ad results", ChartNoAxesCombined],
 ] as const;
 
@@ -38,30 +39,28 @@ function Social() {
   const start = new Date(day.getFullYear(), day.getMonth(), 1);
   const from = +start - 7 * 86400000;
   const until = +new Date(day.getFullYear(), day.getMonth() + 1, 8);
-  const path = "?tab=" + page + (page === "calendar" ? "&from=" + from + "&until=" + until : "");
-  const { data: home, error, busy, refresh } = useReport<SocialHome>(path, page === "calendar" || page === "replies" ? 30000 : undefined);
+  const planning = page === "calendar" || page === "queue";
+  const path = "?tab=" + (planning ? "calendar" : page) + (page === "calendar" ? "&from=" + from + "&until=" + until : "");
+  const { data: home, error, busy, refresh } = useReport<SocialHome>(path, planning || page === "replies" ? 30000 : undefined);
   const accounts = home?.accounts.filter((a) => page !== "trials" || a.platform === "instagram") ?? [];
-  const calendar = page === "calendar";
   const account =
     accounts.find((a) => a.key === selected)?.key ??
     ((!selected && accounts.find((a) => a.platform === "instagram" && a.handle === query.get("instagram"))?.key) ||
-      (calendar ? "" : (accounts[0]?.key ?? "")));
+      (planning ? "" : (accounts[0]?.key ?? "")));
   const props = home && { home, editable, account, refresh };
   return (
     <div className="flex min-h-dvh flex-col">
-      <AppBar tool="Finals" to="/finals" trail="Social" />
-      <main className="mx-auto w-full max-w-6xl space-y-5 px-4 py-5 sm:px-6">
-        <nav aria-label="Social" className="flex flex-wrap gap-1 border-b">
+      <AppBar tool="Scheduler" to="/scheduler" workspace />
+      <main className="mx-auto w-full max-w-7xl min-w-0 space-y-5 px-4 py-5 sm:px-6">
+        <nav aria-label="Scheduler" className="grid grid-cols-3 gap-1 border-b sm:flex sm:flex-wrap">
           {tabs.map(([key, label, Icon]) => (
             <Link
               key={key}
               to={base + key}
               aria-current={key === page ? "page" : undefined}
               className={
-                "flex shrink-0 items-center gap-1.5 border-b-2 px-2 py-2 text-xs font-medium sm:gap-2 sm:px-3 sm:py-2.5 sm:text-sm " +
-                (key === page
-                  ? "border-violet-500 text-violet-600 dark:text-violet-400"
-                  : "border-transparent text-muted-foreground hover:text-foreground")
+                "flex shrink-0 justify-center items-center gap-1.5 border-b-2 px-2 py-2 text-xs font-medium sm:gap-2 sm:px-3 sm:py-2.5 sm:text-sm " +
+                (key === page ? "border-violet-500 text-violet-600 dark:text-violet-400" : "border-transparent text-muted-foreground hover:text-foreground")
               }
             >
               <Icon size={16} />
@@ -70,24 +69,24 @@ function Social() {
           ))}
         </nav>
         <div className="flex flex-wrap items-center gap-2">
-          <h1 className="mr-auto w-full text-xl font-semibold sm:w-auto">{calendar ? "Social calendar" : title}</h1>
+          <h1 className="mr-auto text-xl font-semibold">{title}</h1>
           {home && (
             <select
               aria-label="Account"
               value={account}
               onChange={(e) => setSelected(e.target.value)}
-              className={input + " max-w-full flex-1 sm:w-auto sm:flex-none"}
+              className={input + " max-w-full flex-1 sm:w-auto sm:flex-none sm:max-w-md"}
             >
-              {calendar && <option value="">All accounts</option>}
+              {planning && <option value="">All accounts</option>}
               {accounts.map((a) => (
                 <option value={a.key} key={a.key}>
                   {destinationName(a)}
                 </option>
               ))}
-              {!accounts.length && !calendar && <option value="">No connected accounts</option>}
+              {!accounts.length && !planning && <option value="">No connected accounts</option>}
             </select>
           )}
-          {(calendar || page === "replies") && (
+          {(planning || page === "replies") && (
             <Button variant="outline" size="icon" aria-label="Refresh" disabled={busy} onClick={refresh}>
               <RefreshCw />
             </Button>
@@ -113,8 +112,16 @@ function Social() {
           </p>
         )}
         {props &&
-          (calendar ? (
-            <Calendar {...props} day={day} setDay={setDay} showAgenda={showAgenda} clearFilter={() => setSelected("")} />
+          (planning ? (
+            <Calendar
+              key={page}
+              queue={page === "queue"}
+              {...props}
+              day={day}
+              setDay={setDay}
+              showAgenda={showAgenda}
+              clearFilter={() => setSelected("")}
+            />
           ) : page === "replies" ? (
             <Replies {...props} key={account} />
           ) : (

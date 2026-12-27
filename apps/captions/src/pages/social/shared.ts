@@ -11,7 +11,7 @@ export type Panel = {
 export const input = "min-h-9 min-w-0 w-full rounded-md border bg-background px-2.5 py-1.5 text-sm text-foreground";
 export const card = "min-w-0 space-y-3 rounded-xl border bg-card p-4";
 export const muted = "text-sm text-muted-foreground";
-export const base = "/finals/social/";
+export const base = "/scheduler/";
 export const when = (at: number) => new Date(at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 const message = (e: unknown) => (e instanceof Error ? e.message : "Could not complete the request.");
 export function social<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {

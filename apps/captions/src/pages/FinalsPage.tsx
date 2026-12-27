@@ -984,7 +984,7 @@ export default function FinalsPage() {
                 Pieces
               </Button>
               <Button asChild variant="outline" size="sm">
-                <Link to="/finals/social/calendar"><CalendarDays /> Social calendar</Link>
+                <Link to="/scheduler"><CalendarDays /> Scheduler</Link>
               </Button>
               <Button size="sm" variant={trashView ? "default" : "outline"} aria-pressed={trashView} onClick={() => setTrashView(true)}>
                 Trash{trashView ? ` (${trashed.length})` : ""}

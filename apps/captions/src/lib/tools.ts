@@ -1,6 +1,7 @@
 import { useNavigate } from "react-router";
 import {
   AudioLines,
+  CalendarDays,
   Captions,
   Clapperboard,
   FileText,
@@ -87,6 +88,13 @@ const BUILTIN_WORKFLOW: { stage: string; tools: Tool[] }[] = [
         icon: Star,
         name: "Finals",
         desc: "Your finished reels, carousels and other pieces, with the winner, versions and where each was posted.",
+        can: (me) => canUse(me, "media"),
+      },
+      {
+        to: "/scheduler",
+        icon: CalendarDays,
+        name: "Scheduler",
+        desc: "Schedule Reels, check what went live and compare trials.",
         can: (me) => canUse(me, "media"),
       },
     ],

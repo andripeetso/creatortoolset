@@ -1,3 +1,4 @@
+import { trialRates } from "./planning";
 import { useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { RefreshCw, Star } from "lucide-react";
@@ -140,7 +141,7 @@ function Ideas({ report }: { report: Audience }) {
   );
 }
 
-const metrics = { views: "Views", reach: "Reach", watchMs: "Avg. watch", saved: "Saves", shares: "Shares" };
+const metrics = { views: "Views", reach: "Reach", watchMs: "Avg. watch", saved: "Saves", shares: "Shares", saveRate: "Saves per 1,000 reached", shareRate: "Shares per 1,000 reached" };
 type Metric = keyof typeof metrics;
 const number = (n?: number) => (n === undefined ? "—" : n.toLocaleString());
 function Trials({
@@ -154,7 +155,7 @@ function Trials({
   setPiece,
 }: Panel & { report: TrialStats[]; visible: string[]; piece: string; setPiece: (id: string) => void }) {
   const [metric, setMetric] = useState<Metric>("views");
-  const results = new Map(report.map((r) => [r.id, r]));
+  const results = new Map(report.map((r) => [r.id, trialRates(r)]));
   const mark = useAction();
   const posts = home.posts.filter((p) => p.account === account && p.trial && p.state !== "cancelled");
   const pieces = new Map(home.videos.map((v) => [v.pieceId, v.title]));

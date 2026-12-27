@@ -102,6 +102,11 @@ Choose Instagram or Facebook, set the audience and time, then apply those settin
 **Check plan** shows the ready cuts and checks each destination. Confirm there to publish or schedule.
 You can also ask an assistant to prepare a batch with `finals_prepare_review`. Its link opens a draft for you to check.
 
+Open **Scheduler** beside **Finals** to see upcoming and published Reels, check failed posts or edit a schedule.
+**Plan series** fills open times on one Instagram account or Facebook Page in the order you choose.
+Review the dates and post descriptions before scheduling. For Instagram trials, choose **Manual trial** to decide
+yourself when to share with followers. **Trial reels** compares results, including saves and shares per 1,000 accounts reached.
+
 ### Extras
 
 <table>

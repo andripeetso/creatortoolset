@@ -113,7 +113,7 @@ export function PublishRow({
       {pending.map((p) => {
         const account = view?.accounts.find((a) => a.key === p.account);
         return (
-          <a key={p.id} className="block text-sm underline" href={"/finals/social/calendar?day=" + p.at}>
+          <a key={p.id} className="block text-sm underline" href={"/scheduler/calendar?day=" + p.at}>
             Scheduled · {account ? LABEL[account.platform] + " @" + account.handle : p.account} · {when(p.at)}
             {p.trial ? " · Trial" : ""}
           </a>
