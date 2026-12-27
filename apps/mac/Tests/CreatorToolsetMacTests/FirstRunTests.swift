@@ -50,6 +50,20 @@ final class FirstRunTests: XCTestCase {
         XCTAssertEqual(AppDelegate().applicationShouldTerminate(NSApplication.shared), .terminateNow)
     }
 
+    /// A quit with the Designer running waits for its save, but not without end: a design still opening or a slow
+    /// save gives no answer in time, and the quit asks instead of holding the app.
+    @MainActor func testAQuitStopsWaitingForASlowAnswer() async {
+        let quick = await answer(within: 5) { true }
+        XCTAssertEqual(quick, true)
+        let unsaved = await answer(within: 5) { false }
+        XCTAssertEqual(unsaved, false)
+        let slow = await answer(within: 0.05) {
+            try? await Task.sleep(for: .seconds(1))
+            return true
+        }
+        XCTAssertNil(slow)
+    }
+
     @MainActor func testIdleLocalServerQuitsSynchronously() {
         XCTAssertFalse(LocalServer().stopForQuit { XCTFail("completion should not run when idle") })
     }

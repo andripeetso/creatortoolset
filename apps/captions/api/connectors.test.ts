@@ -39,7 +39,7 @@ describe("connectors", () => {
       if (u.includes("fb_exchange_token")) return Response.json({ access_token: "long-user-grant", expires_in: 3600 });
       if (u.includes("/oauth/access_token")) return Response.json({ access_token: "short" });
       if (u.includes("/me/permissions")) return Response.json({ data: [
-        ...["instagram_basic", "instagram_content_publish", "pages_read_engagement"].map((permission) => ({ permission, status: "granted" })),
+        ...["instagram_basic", "instagram_content_publish", "pages_read_engagement", "ads_read"].map((permission) => ({ permission, status: "granted" })),
         { permission: "pages_manage_posts", status: "declined" },
       ] });
       if (u.includes("/me/accounts"))
@@ -55,6 +55,7 @@ describe("connectors", () => {
     ]);
     expect(graphCredsFor({ owner: "ana", username: "TinyAcrobatics" })).toEqual({ token: "page-token", userId: "ig1" });
     expect(accounts[0]?.instagramPublishing).toBeUndefined();
+    expect(accounts.map((a) => a.adsToken)).toEqual(["long-user-grant", "long-user-grant"]);
     expect(accounts[1]?.instagramPublishing?.token).toBe("long-user-grant");
     expect(accounts[1]?.instagramPublishing?.expiresAt).toBeGreaterThan(Date.now());
     expect(graphCredsFor({ owner: "ana", username: "other", mine: true })).toBeNull();
@@ -150,7 +151,12 @@ describe("connectors", () => {
     pages([{ id: "p6", name: "No Instagram", access_token: "t6" }]);
     const none = await app.request(`/api/connectors/callback/meta?state=${await start("instagram")}&code=abc`);
     expect(decodeURIComponent(none.headers.get("location")!)).toContain("Instagram account not found");
+    expect(decodeURIComponent(none.headers.get("location")!)).toContain("linked Facebook Page");
     expect(readConnectors("ana").accounts.map((a) => a.key)).not.toContain("facebook:p6");
+
+    pages([]);
+    const noPage = await app.request(`/api/connectors/callback/meta?state=${await start("facebook")}&code=abc`);
+    expect(decodeURIComponent(noPage.headers.get("location")!)).toContain("Opt in to current Pages only");
   });
 
   it("a setup Meta login with multiple Pages asks which to connect instead of adding all of them, and accepts single or multi-key choices", async () => {

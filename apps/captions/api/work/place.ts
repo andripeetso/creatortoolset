@@ -17,7 +17,8 @@ import { atFor, computers, editOf, either, foldersForDevice, foldersOf, jobFiles
 import { downloadsAllowFor } from "./offline";
 import { readEdit, readStep } from "../editor/store";
 import { claimsFresh, offOf, readBalance } from "../lib/balance";
-import { canClaimFor, deviceOf, devicesForActor, isOnline, isSharedDevice } from "../lib/devices";
+import { canClaimFor, deviceOf, devicesForActor, isOnline, isSharedDevice, isThisMachine } from "../lib/devices";
+import { serverKind } from "../lib/env";
 import { pluginEditorSteps } from "../lib/plugin";
 import { folderFor } from "../lib/storage";
 import { libraryDb } from "../library/db";
@@ -45,6 +46,11 @@ export const gates: Partial<Record<string, (ctx: StepContext) => Promise<unknown
 
 /** A computer whose worker reads this server's package. */
 const works = (d: Pick<Device, "work">): boolean => (d.work?.v ?? 0) >= WORK_MIN && !d.work?.libraryOnly;
+/**
+ * A computer a step can be left to. Never This Mac's own app on its own server: it runs no worker there (the Mac app's
+ * Worker.swift), the server does those steps itself; left to it, a step would stay queued for good.
+ */
+const takes = (d: Pick<Device, "id" | "work">): boolean => works(d) && !(serverKind() === "mac" && isThisMachine(d.id));
 
 const variantOf = (job: Pick<JobRow, "version_id">) => {
   const vid = job.version_id ?? "";
@@ -119,7 +125,7 @@ export function createPlacementMemo(): PlacementMemo {
         `${actor}\0${wsIds.join(",")}`,
         () => {
           const off = memo.off(actor);
-          return devicesForActor(actor, wsIds, (x) => isOnline(x.id) && works(x) && !off.has(x.id) && !memo.off(x.owner).has(x.id));
+          return devicesForActor(actor, wsIds, (x) => isOnline(x.id) && takes(x) && !off.has(x.id) && !memo.off(x.owner).has(x.id));
         },
         stats,
       ),
@@ -251,7 +257,7 @@ export function computerCanTake(job: JobRow, memo?: PlacementMemo, except?: stri
     ? memo.onlinePool(job.actor, wsIds)
     : (() => {
         const off = offOf(job.actor!);
-        return devicesForActor(job.actor!, wsIds, (x) => isOnline(x.id) && works(x) && !off.has(x.id) && !offOf(x.owner).has(x.id));
+        return devicesForActor(job.actor!, wsIds, (x) => isOnline(x.id) && takes(x) && !off.has(x.id) && !offOf(x.owner).has(x.id));
       })();
   if (!pool.length) return false;
   const rows = memo ? memo.files(job) : jobFiles(job);
@@ -286,6 +292,7 @@ export async function workWaits(d: Device, now = Date.now()): Promise<boolean> {
   if (!works(d)) return false;
   const full = deviceOf(d.id) ?? d;
   if ((await libraryWaits(full, now)) || picturesWait(full) || tasksWait(full, now)) return true;
+  if (!takes(full)) return false;
   const k = coreKinds();
   const fits = await fitsWork(full, now);
   if (isSharedDevice(full)) {

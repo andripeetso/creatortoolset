@@ -83,6 +83,7 @@ function pluginScreens() {
 }
 let screens: ReturnType<typeof pluginScreens> | undefined;
 
+const SocialPage = lazy(() => import("./pages/social/SocialPage"));
 const MobileCaptionPage = lazy(
   () => import("./pages/mobile/MobileCaptionPage"),
 );
@@ -444,6 +445,7 @@ export default function App() {
           <Route path="/library/s/:token" element={<LibrarySharePage />} />
           <Route path="/library" element={<AppRoute tool="media"><LibraryScreen /></AppRoute>} />
           {/* one route for the list and an open piece: the piece is a window over the list, which stays mounted */}
+          <Route path="/finals/social/:tab" element={<AppRoute tool="media"><Suspense fallback={null}><SocialPage /></Suspense></AppRoute>} />
           <Route path="/finals/:pieceId?" element={<AppRoute tool="media"><FinalsScreen /><FinalsPiecePage /></AppRoute>} />
           <Route path="/stories" element={<AppRoute tool="stories"><StorySplitterPage /></AppRoute>} />
           {/* a design belongs to the piece or the video it was made from: opened from there, with no tile of its own */}

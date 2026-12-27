@@ -196,6 +196,28 @@ Run it again after each change to `.env`: `docker compose up -d` applies the cha
 Behind your own proxy (not the Docker kit's Caddy), the proxy must send `X-Forwarded-Proto` (most do): the sign-in cookie is marked Secure only when the
 request came in over HTTPS.
 
+### Social calendar and private replies
+
+Open **Finals → Social calendar**. Connect Instagram professional accounts and Facebook Pages in
+**Settings → Social accounts**. After changing the Meta app configuration, sign in again for each account.
+A Facebook Login for Business configuration supplies the permissions itself. For a login without a configuration ID,
+set `META_PUBLISH=1` for Reels and `META_SOCIAL=1` for messaging and ad reports on the server handling sign-in.
+The additional permissions include `instagram_manage_messages`, `pages_messaging`, `pages_manage_metadata`
+and `ads_read`. The calendar has no action to remove posts, comments or messages from Meta.
+
+- The server checks for due posts every 15 seconds. Keep it running and the original video accessible.
+  A stopped server picks up overdue posts on restart. Times use the calendar viewer’s local time zone.
+  Trial reels require a video URL Instagram can fetch, such as a signed bucket URL or a server with an HTTPS `PUBLIC_ORIGIN`.
+- Save a keyword rule paused, test a sample comment, then enable replies. The server polls about once a minute
+  for new comments on the latest 25 posts or one chosen post. A pinned rule takes priority over a general one.
+  A comment is reserved before sending. If delivery is uncertain, check the inbox. The server does not retry a send.
+- Audience looks for similar questions in the most recent 25 posts and 25 conversations, reading up to 50 comments or
+  messages from each. It groups the text locally. Starting a Workshop draft copies the selected idea into it.
+- Trial reels groups published versions by Finals piece and account. Marking the winner changes the piece cover.
+  Sharing a manual trial with followers is a separate step in Instagram.
+- Ad results show 30 days of Meta-attributed purchases for the linked Page, grouped by creative or ad.
+  Revenue and return on ad spend need purchase values in Meta. One person may make more than one purchase.
+
 ## 8. Open the Mac app and optionally connect AI
 
 Creator Toolset never sends AI work to an account it does not belong to. There are two kinds of AI:

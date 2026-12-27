@@ -1,3 +1,4 @@
+import { UnavailablePlatforms } from "./social/UnavailablePlatforms";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, Send } from "lucide-react";
 import type { PublishView, Trial } from "@contracts/publish";
@@ -117,7 +118,7 @@ export function PublishRow({ libraryId, pieceId, itemId, versionId, text, disabl
         </div>
       ))}
       <Dialog open={open} onOpenChange={(o) => !sending && setOpen(o)}>
-        <DialogContent className="sm:max-w-md">
+        <DialogContent className="max-h-[90dvh] overflow-auto sm:max-w-md">
           <DialogTitle>Publish as a Reel</DialogTitle>
           <DialogDescription>{trial ? "Instagram shows the trial to non-followers first." : "It goes public as soon as it is processed."}</DialogDescription>
           {!accounts.length && (
@@ -143,6 +144,7 @@ export function PublishRow({ libraryId, pieceId, itemId, versionId, text, disabl
               </label>
             ))}
           </div>
+          <UnavailablePlatforms />
           {selected.length !== picked.length && <p role="alert">An account was disconnected. Reopen Publish to choose accounts again.</p>}
           {latest.some((p) => p.state === "unconfirmed" && picked.includes(p.account)) && (
             <p role="alert" className="text-sm">The last post may already be live. Check the account before posting again.</p>

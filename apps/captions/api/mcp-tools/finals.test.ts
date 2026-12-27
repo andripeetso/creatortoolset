@@ -509,3 +509,25 @@ describe("finals_publish approval", () => {
     }
   });
 });
+
+it("schedules and cancels through chat and asks before enabling automatic replies", async () => {
+  const pid = await final("Garden rolls", "First hook");
+  saveAccounts("ana", [{ platform: "instagram", platformId: "garden", handle: "garden", via: "login", token: "page" }]);
+  const calendar = async () => (await tool(anaKey, "finals_calendar")).value;
+  const video = (await calendar()).videos.find((v: { pieceId: string }) => v.pieceId === pid);
+  const account = "instagram:garden";
+  const { itemId, versionId } = video;
+  const at = new Date(Date.now() + 600000).toISOString();
+  const plans = [{ itemId, versionId, account, at, trial: "manual", caption: "Roll!" }];
+  const scheduled = await tool(anaKey, "finals_schedule", { plans });
+  expect(scheduled.error).toBe(false);
+  const id = scheduled.value.ids[0];
+  const post = (await calendar()).posts.find((p: { id: string }) => p.id === id);
+  expect(post).toMatchObject({ itemId, account, at, state: "scheduled" });
+  expect((await tool(anaKey, "finals_schedule", { cancel: true, id, revision: post.revision })).error).toBe(false);
+  const t = await turn("Set up replies");
+  await tool(t.token, "finals_reply_rule", { account, keywords: "guide", message: "Here it is", enabled: true });
+  await t.end();
+  expect((await lastReply()).confirms).toHaveLength(1);
+  expect((await calendar()).rules).toEqual([]);
+});

@@ -1,7 +1,7 @@
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
 import { toast } from "sonner";
 import { Link, UNSAFE_NavigationContext, useParams, useSearchParams } from "react-router";
-import { Check, Clapperboard, Folder, GalleryHorizontalEnd, ImageOff, Layers, LayoutGrid, Megaphone, MonitorPlay, RotateCcw, Trash2, Upload, UploadCloud, X } from "lucide-react";
+import { CalendarDays, Check, Clapperboard, Folder, GalleryHorizontalEnd, ImageOff, Layers, LayoutGrid, Megaphone, MonitorPlay, RotateCcw, Trash2, Upload, UploadCloud, X } from "lucide-react";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -967,9 +967,12 @@ export default function FinalsPage() {
         {(libraries === null || (library && finals === undefined) || reading) && !error && <FinalsFrame />}
         {library && finals !== undefined && !reading && (
           <>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Button size="sm" variant={trashView ? "outline" : "default"} aria-pressed={!trashView} onClick={() => setTrashView(false)}>
                 Pieces
+              </Button>
+              <Button asChild variant="outline" size="sm">
+                <Link to="/finals/social/calendar"><CalendarDays /> Social calendar</Link>
               </Button>
               <Button size="sm" variant={trashView ? "default" : "outline"} aria-pressed={trashView} onClick={() => setTrashView(true)}>
                 Trash{trashView ? ` (${trashed.length})` : ""}

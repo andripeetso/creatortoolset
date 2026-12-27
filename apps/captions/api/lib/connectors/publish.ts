@@ -22,7 +22,7 @@ const pause = () => new Promise((r) => setTimeout(r, PACE.pollMs));
 export class UnconfirmedPost extends Error {}
 /** Meta explicitly refused the request. A network error or unreadable reply is different. */
 class Rejected extends Error {}
-type Published = { url?: string; warning?: string };
+type Published = { mediaId?: string; url?: string; warning?: string };
 
 export interface ReelJob {
   account: Pick<StoredAccount, "platform" | "platformId" | "handle" | "token">;
@@ -99,7 +99,7 @@ async function instagram(job: ReelJob): Promise<Published> {
   }
   const link = await meta(job, `${META}/${media}?fields=permalink`).catch(() => null);
   const warning = result.config_issue === "CAPTION_NOT_ATTACHED" ? "Instagram published the Reel without its caption. Edit the post on Instagram to add it." : undefined;
-  return { url: str(link?.permalink) || undefined, warning };
+  return { mediaId: media, url: str(link?.permalink) || undefined, warning };
 }
 
 async function facebook(job: ReelJob): Promise<Published> {
@@ -127,7 +127,7 @@ async function facebook(job: ReelJob): Promise<Published> {
     if (bad || phase.publish_status === "error" || ["error", "expired", "upload_failed"].includes(str(s.video_status)))
       throw new Error(str(rec(bad?.error).message) || "Facebook couldn't process the video");
     if (phase.publish_status === "published" || (!phase.publish_status && /^completed?$/.test(str(phase.status))))
-      return { url: `https://www.facebook.com/reel/${id}` };
+      return { mediaId: id, url: `https://www.facebook.com/reel/${id}` };
     if (phase.publish_status === "draft" || phase.publish_status === "scheduled")
       throw new UnconfirmedPost("Facebook reported a draft or scheduled Reel. Check the Page before publishing it again.");
     await pause();
