@@ -85,7 +85,7 @@ const UNFILED = `(a.id NOT IN (SELECT fi.asset_id FROM collection_items fi JOIN 
       AND json_extract(rc.query, '$.roll') = a.roll AND (SELECT COUNT(*) FROM json_each(rc.query)) = 1)))`;
 
 /** Rewrites an asset's search row (FTS5 has no upsert): its title, tags and the shown description of its current version. */
-export function indexAsset(db: DatabaseSync, assetId: string): void {
+export function indexAsset(db: DatabaseSync, assetId: string, mode: "new" | "replace" = "replace"): void {
   const a = db.prepare(`SELECT library_id, title, ${KNOWN("assets.current_version_id")} AS description FROM assets WHERE id = ?`).get(assetId) as
     | { library_id: string; title: string; description: string | null }
     | undefined;
@@ -93,7 +93,8 @@ export function indexAsset(db: DatabaseSync, assetId: string): void {
   const tags = (db.prepare("SELECT tag FROM asset_tags WHERE asset_id = ?").all(assetId) as { tag: string }[])
     .map((r) => r.tag)
     .join(" ");
-  db.prepare("DELETE FROM search_assets WHERE asset_id = ?").run(assetId);
+  // FTS5 leaves asset_id unindexed. Only a newly generated ID can skip this full scan.
+  if (mode !== "new") db.prepare("DELETE FROM search_assets WHERE asset_id = ?").run(assetId);
   db.prepare("INSERT INTO search_assets (asset_id, library_id, title, tags, description) VALUES (?, ?, ?, ?, ?)").run(
     assetId,
     a.library_id,

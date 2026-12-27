@@ -166,7 +166,8 @@ export function recordVersion(
 ): string {
   const now = Date.now();
   const linked = !o.assetId && o.blurredOf ? originalClipOf(d, o.libraryId, o.blurredOf) : undefined;
-  const assetId = o.assetId ?? linked ?? randomUUID();
+  const priorId = o.assetId ?? linked;
+  const assetId = priorId ?? randomUUID();
   if (!o.assetId && !linked) {
     d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, blur, proxy, upload, has_review) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 0)").run(
       assetId,
@@ -207,7 +208,7 @@ export function recordVersion(
   if (o.blurredOf) d.prepare("UPDATE asset_versions SET blurred_of = ? WHERE id = ?").run(o.blurredOf, o.versionId);
   d.prepare("UPDATE assets SET current_version_id = ? WHERE id = ?").run(o.versionId, assetId);
   fileInCollection(d, o.libraryId, assetId, o.collectionId, o.by);
-  indexAsset(d, assetId);
+  indexAsset(d, assetId, priorId === undefined ? "new" : "replace");
   enqueueJob(d, o.libraryId, o.versionId, "probe", o.by);
   // the library's copies take it as soon as the caller's transaction is in (copies.ts)
   setImmediate(() => copiesWake(o.versionId));
