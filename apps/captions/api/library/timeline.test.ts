@@ -334,6 +334,23 @@ describe("in the look job", () => {
     }
   });
 
+  it.each([0, -2, null])("Timelines off: the sweep honors the Make for the missing cutoff (%s)", async (asked) => {
+    const d = libraryDb();
+    const { v } = await seed(`cutoff-${asked}`);
+    saveMyKey("local", "GEMINI_API_KEY", "gk-test");
+    d.exec("SAVEPOINT cutoff");
+    try {
+      d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_t', ?, 'look', 'done', 'local')").run(v);
+      d.prepare("UPDATE libraries SET settings = json_set(settings, '$.timeline', 0, '$.timelineAsked', ?) WHERE id = 'lib_t'").run(asked);
+      expect(sweepWatch(d, (id) => id === v)).toBe(false);
+      // The cutoff is inclusive, with -1 as the fallback when there is no request.
+      d.prepare("UPDATE asset_versions SET created_at = ? WHERE id = ?").run(asked ?? -1, v);
+      expect(sweepWatch(d, (id) => id === v)).toBe(true);
+    } finally {
+      d.exec("ROLLBACK TO cutoff; RELEASE cutoff");
+    }
+  });
+
   it("a watch that stores a timeline tells the open pages", async () => {
     const { v, file } = await seed("tells");
     saveMyKey("local", "GEMINI_API_KEY", "gk-test");

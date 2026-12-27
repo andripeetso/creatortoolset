@@ -240,14 +240,16 @@ const rowOf = (db: DatabaseSync, versionId: string) => db.prepare("SELECT events
  */
 export const askedWatch = new Set<string>();
 
-const PRESSED_AT = "IFNULL(json_extract(l.settings, '$.timelineAsked'), -1)";
+const ASKED_AT = "json_extract(l.settings, '$.timelineAsked')";
+const PRESSED_AT = `IFNULL(${ASKED_AT}, -1)`;
 /**
  * SQL on the library `l`, the version `v` and its timeline `t` (LEFT JOIN): Make for the missing timelines (made.ts) covers
  * `v`: it was in the library then, with no timeline or one whose watch had failed. A watch that fails after it is not tried again.
  */
 const PRESSED = `(v.created_at <= ${PRESSED_AT} AND (t.version_id IS NULL OR (t.error IS NOT NULL AND t.at < ${PRESSED_AT})))`;
+const TIMELINES_ON = "IFNULL(json_extract(l.settings, '$.timeline'), 1)";
 /** SQL, the same: Timelines is on and `v` was added since it went on (db.ts SINCE). */
-const AUTO = `(IFNULL(json_extract(l.settings, '$.timeline'), 1) AND ${sinceSql("timeline")})`;
+const AUTO = `(${TIMELINES_ON} AND ${sinceSql("timeline")})`;
 /**
  * SQL on the library `l` and the look job `j` (LEFT JOIN): the look started after the library's last Stop (made.ts
  * stopQueued), or it was never stopped. What was waiting or running at a Stop is left to Make for the missing; a look that
@@ -823,6 +825,14 @@ function askSoon(db: DatabaseSync, versionId: string): void {
  */
 export function sweepWatch(db: DatabaseSync, queueLook: (versionId: string, actor: string) => boolean, now = Date.now()): boolean {
   if (watchesFull(false) && watchesFull(true)) return false;
+  // Skip the joins only when neither AUTO nor PRESSED can match. Even without a press, PRESSED_AT defaults
+  // to -1, so check the normally empty idx_versions_pre_epoch for versions that old.
+  const possible = db.prepare(`SELECT 1 FROM libraries l WHERE ${TIMELINES_ON} OR ${ASKED_AT} IS NOT NULL
+    UNION ALL SELECT 1 FROM asset_versions WHERE created_at <= -1 LIMIT 1`).get();
+  if (!possible) {
+    sweepFrom = 0;
+    return false;
+  }
   const page = db.prepare(`SELECT v.id, v.created_by AS actor, a.library_id AS lib, ${PRESSED_AT} AS pressed ${WANTS} ORDER BY v.created_at DESC LIMIT ${SWEEP_PAGE} OFFSET ?`);
   for (;;) {
     const rows = page.all(now - RETRY_MS, sweepFrom) as Wanting[];
