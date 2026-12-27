@@ -97,8 +97,9 @@ export function pinResponseStream(res: Response, keyOrPath: string): Response {
   });
 }
 
-/** Per-cacheDir async mutex chains so concurrent downloads never race evictions. */
-const evictChains = new Map<string, Promise<void>>();
+/** Only saves queued before a scan starts can rely on it seeing their files. */
+type SaveBatch = { bytes: number; state: "queued" | "scanning" | "fits" };
+const evictChains = new Map<string, { done: Promise<void>; batch?: SaveBatch }>();
 
 /**
  * Writes a downloaded blob to its cache path, then trims the cache. Remote stores (s3.ts, bunny.ts) use it for
@@ -107,7 +108,21 @@ const evictChains = new Map<string, Promise<void>>();
  */
 export async function saveToCache(cacheDir: string, p: string, body: Readable, cacheBytes: number): Promise<void> {
   await withPinnedCache(p, async () => {
-    await mkdir(path.dirname(p), { recursive: true });
+    // The response can fail while mkdir is pending, before pipeline attaches its error handler.
+    let earlyError: Error | undefined;
+    const onError = (err: Error) => {
+      earlyError = err;
+    };
+    body.once("error", onError);
+    try {
+      await mkdir(path.dirname(p), { recursive: true });
+      if (earlyError) throw earlyError;
+    } catch (err) {
+      body.destroy();
+      throw err;
+    } finally {
+      body.off("error", onError);
+    }
     const tmp = path.join(path.dirname(p), `.dl-${Date.now()}-${randomUUID()}`);
     try {
       await pipeline(body, createWriteStream(tmp));
@@ -115,7 +130,7 @@ export async function saveToCache(cacheDir: string, p: string, body: Readable, c
     } finally {
       await rm(tmp, { force: true });
     }
-    await evictCache(cacheDir, p, cacheBytes);
+    await queueEviction(cacheDir, p, cacheBytes, true);
   });
 }
 
@@ -124,31 +139,54 @@ export async function saveToCache(cacheDir: string, p: string, body: Readable, c
  * Serialized per `cacheDir` with an async mutex; `keep` and any active-reader pinned files are never deleted.
  */
 export function evictCache(cacheDir: string, keep: string, cacheBytes: number): Promise<void> {
+  return queueEviction(cacheDir, keep, cacheBytes, false);
+}
+
+function queueEviction(cacheDir: string, keep: string, cacheBytes: number, fromSave: boolean): Promise<void> {
   const dirKey = path.resolve(cacheDir);
-  const prev = evictChains.get(dirKey) ?? Promise.resolve();
-  const next = prev
+  const prev = evictChains.get(dirKey);
+  // Each save holds its own pin. Explicit evictions have independent keep paths and always scan.
+  let batch: SaveBatch | undefined;
+  if (fromSave) {
+    const pending = prev?.batch;
+    batch = pending?.state === "queued" && pending.bytes === cacheBytes ? pending : { bytes: cacheBytes, state: "queued" };
+  }
+  const next = (prev?.done ?? Promise.resolve())
     .catch(() => {})
-    .then(() => runEvict(cacheDir, keep, cacheBytes));
-  evictChains.set(dirKey, next);
+    .then(async () => {
+      // Preserve queue order on failure or when pinned files prevent trimming to budget.
+      // The next save gets its own attempt after the previous save releases its pin.
+      if (batch?.state === "fits") return;
+      if (batch) batch.state = "scanning";
+      const fits = await runEvict(cacheDir, keep, cacheBytes);
+      if (batch && fits) batch.state = "fits";
+    });
+  evictChains.set(dirKey, { done: next, batch });
   const cleanup = () => {
-    if (evictChains.get(dirKey) === next) evictChains.delete(dirKey);
+    if (evictChains.get(dirKey)?.done === next) evictChains.delete(dirKey);
   };
   next.then(cleanup, cleanup);
   return next;
 }
 
-async function runEvict(cacheDir: string, keep: string, cacheBytes: number): Promise<void> {
+/** Only a complete scan within budget can stand in for the next queued save. */
+async function runEvict(cacheDir: string, keep: string, cacheBytes: number): Promise<boolean> {
   const resolvedKeep = keep ? path.resolve(keep) : "";
+  const entries = await readdir(cacheDir, { recursive: true, withFileTypes: true }).catch(() => null);
+  if (!entries) return false;
+  let complete = true;
   const files = await Promise.all(
-    (await readdir(cacheDir, { recursive: true, withFileTypes: true }).catch(() => []))
+    entries
       .filter((e) => e.isFile() && !e.name.startsWith(".dl-"))
       .map(async (e) => {
         const p = path.join(e.parentPath, e.name);
         const s = await stat(p).catch(() => null);
+        if (!s) complete = false;
         return { p, bytes: s?.size ?? 0, used: s?.mtimeMs ?? 0 };
       }),
   );
   let total = files.reduce((n, f) => n + f.bytes, 0);
+  if (total <= cacheBytes) return complete;
   for (const f of files.sort((a, b) => a.used - b.used)) {
     if (total <= cacheBytes) break;
     if (path.resolve(f.p) === resolvedKeep) continue;
@@ -156,4 +194,5 @@ async function runEvict(cacheDir: string, keep: string, cacheBytes: number): Pro
     await rm(f.p, { force: true });
     total -= f.bytes;
   }
+  return complete && total <= cacheBytes;
 }
