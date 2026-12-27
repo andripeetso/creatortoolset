@@ -1005,6 +1005,22 @@ export function lookAways(edit: Pick<EditMeta, "id" | "workspaceId">, actor: str
 /** Said beside the B-roll step while it waits for the look-aways. */
 export const LOOK_LINE = "Waiting for a Mac to find where the eyes leave the lens";
 
+/** FTS5 leaves asset_id unindexed. Scan once, then map matches to every requested version.
+ * Keep duplicate search rows in scan order so the last nonempty text still wins. */
+export function loadBrollDescriptions(ids: string[]) {
+  if (!ids.length) return [];
+  const ph = ids.map(() => "?").join(",");
+  return libraryDb()
+    .prepare(`WITH wanted AS MATERIALIZED (
+      SELECT id, asset_id FROM asset_versions WHERE id IN (${ph})
+    ), matched AS MATERIALIZED (
+      SELECT rowid AS seq, asset_id, tags, description FROM search_assets WHERE asset_id IN (SELECT asset_id FROM wanted)
+    )
+    SELECT v.id, s.tags, s.description FROM wanted v JOIN matched s ON s.asset_id = v.asset_id
+    ORDER BY v.id, s.seq`)
+    .all(...ids) as { id: string; tags: string | null; description: string | null }[];
+}
+
 /** Reads measured visual quality and flaws from `stretches` for candidate B-roll clips (unindexed clips are omitted and stay eligible). */
 export function loadBrollQuality(rows: { id: string }[]): Map<string, ClipQuality> {
   const out = new Map<string, ClipQuality>();

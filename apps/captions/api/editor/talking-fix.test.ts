@@ -20,7 +20,7 @@ const { createUser } = await import("../users");
 const { wordSlips } = await import("./checks");
 const { emptyTracks } = await import("./timeline");
 const { createEdit } = await import("./store");
-const { fixTalkingCut } = await import("./talking-fix");
+const { brollReplacementCandidates, fixTalkingCut } = await import("./talking-fix");
 
 const src = (id: string, name: string, w = 1080, h = 1920, dur = 300, fps = 25, file?: string): TimelineSource => ({
   versionId: id,
@@ -356,8 +356,14 @@ describe("talking-head pre-Review self-fix (talking-fix)", () => {
         ('col_cov', 'ast_badc', 0, 'fix_u10'),
         ('col_cov', 'ast_sh1', 1, 'fix_u10'),
         ('col_cov', 'ast_sh2', 2, 'fix_u10');
+      INSERT INTO search_assets (asset_id, library_id, tags, description) VALUES
+        ('ast_badc', 'lib_cov', 'excluded', 'Bad cover'),
+        ('ast_sh1', 'lib_cov', ' mat ', ' Floor demo ');
     `);
     const edit = (await createEdit("fix_u10", { sources: ["ver_vo"], brollCollectionId: "col_cov", brief: "Voice cover" }))!;
+    const candidates = await brollReplacementCandidates(edit, "fix_u10", true, ["ver_badc"], [], true);
+    expect(candidates.pool.map((s) => s.versionId)).toEqual(["ver_sh1", "ver_sh2"]);
+    expect(candidates.descs).toEqual({ ver_sh1: "mat · Floor demo" });
     const tracks = emptyTracks();
     tracks.V1.items = [{ src: "ver_vo", in: 0, len: 75, rec: 0 }];
     tracks.A1.items = [{ src: "ver_vo", in: 0, len: 75, rec: 0 }];

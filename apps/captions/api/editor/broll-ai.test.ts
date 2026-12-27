@@ -343,6 +343,42 @@ describe("AI-directed B-roll (broll-ai)", () => {
     expect(user).toContain("animated cards/overlays will layer over this voiceover cut");
   });
 
+  it("keeps V1 shots in timeline order with shared asset descriptions and per-cut stretches", async () => {
+    const { loadV1ShotContext } = await import("./broll-ai");
+    const tl = talkingTimeline();
+    tl.tracks.V1.items = [];
+    expect(loadV1ShotContext(tl)).toEqual([]);
+    libraryDb().exec(`
+      INSERT INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES ('shots', 'ws', 'Shots', 'local', 0);
+      INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES
+        ('demo', 'shots', 'video', 'Demo', 'owner', 0),
+        ('intro', 'shots', 'video', 'Intro', 'owner', 0);
+      INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES
+        ('demo1', 'demo', 1, 'd1', 1, 'd1', 'ready', 'owner', 0),
+        ('demo2', 'demo', 2, 'd2', 1, 'd2', 'ready', 'owner', 0),
+        ('intro1', 'intro', 1, 'i1', 1, 'i1', 'ready', 'owner', 0);
+      INSERT INTO search_assets (asset_id, library_id, description) VALUES
+        ('demo', 'shots', 'Old'), ('demo', 'shots', ' Floor demo '), ('demo', 'shots', ' ');
+      INSERT INTO stretches (version_id, seg, source, a, b, motion, action, text, created_at) VALUES
+        ('demo2', 0, 'ai', 0, 1, 0, 2, 'Roll', 0),
+        ('intro1', 0, 'ai', 0, 1, 0, 2, 'Wave', 0);
+    `);
+    tl.tracks.V1.items = [
+      { src: "demo2", rec: 100, in: 25, len: 25 },
+      { src: "intro1", rec: 0, in: 0, len: 25 },
+      { src: "demo2", rec: 25, in: 0, len: 25 },
+      { src: "missing", rec: 50, in: 0, len: 25 },
+      { src: "demo1", rec: 75, in: 0, len: 25 },
+    ];
+    expect(loadV1ShotContext(tl)).toMatchObject([
+      { src: "intro1", description: "", stretches: ["Wave"] },
+      { src: "demo2", description: "Floor demo", stretches: ["Roll"] },
+      { src: "missing", description: "", stretches: [] },
+      { src: "demo1", description: "Floor demo", stretches: [] },
+      { src: "demo2", description: "Floor demo", stretches: [] },
+    ]);
+  });
+
   it("ai_sparse mode surfaces V1 visual context, parses/applies sparse picks while preserving drawn cards, and never falls back to carpet-bombing", async () => {
     const {
       BROLL_SPARSE_SYSTEM,
