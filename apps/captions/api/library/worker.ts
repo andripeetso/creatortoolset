@@ -163,9 +163,12 @@ const marks = (a: readonly unknown[]) => a.map(() => "?").join(",");
 /**
  * The job a lane of `kinds` runs next (the order above). A picture that waits for its retry holds nothing back. A
  * description waits while its clip's transcript is still to come, since it reads what is said.
- * ponytail: sorts every queued job of the lane's kinds per claim; fine to tens of thousands, an index on (state, kind) past that
  */
 export function nextJob(db: ReturnType<typeof libraryDb>, now: number, kinds: readonly string[], skip: readonly number[] = []): number | null {
+  // An idle lane can stop at the queue index without checking every pending picture for library holds.
+  const due = `state = 'queued' AND run_after <= ? AND kind IN (${marks(kinds)})`;
+  if (!db.prepare(`SELECT 1 FROM jobs WHERE ${due} LIMIT 1`).get(now, ...kinds)) return null;
+
   const held = [
     ...takingClips,
     ...(db
@@ -178,7 +181,7 @@ export function nextJob(db: ReturnType<typeof libraryDb>, now: number, kinds: re
   // pictures) before the other slow steps: never before another clip's picture
   const row = db
     .prepare(
-      `SELECT id FROM jobs j WHERE state = 'queued' AND run_after <= ? AND kind IN (${marks(kinds)}) ${skip.length ? "AND id NOT IN (SELECT value FROM json_each(?))" : ""} AND ${NOT_TRASHED}
+      `SELECT id FROM jobs j WHERE ${due} ${skip.length ? "AND id NOT IN (SELECT value FROM json_each(?))" : ""} AND ${NOT_TRASHED}
          AND (kind IN (${marks(PICTURES)}) OR library_id NOT IN (${marks(held)}))
          AND NOT (kind = 'describe' AND EXISTS (SELECT 1 FROM jobs t WHERE t.version_id = j.version_id AND t.kind = 'transcribe' AND t.state IN ('queued', 'running')))
        ORDER BY kind IN (${marks(PICTURES)}) DESC, version_id IN (${marks(first)}) DESC, CASE kind ${kinds.map((_, i) => `WHEN ? THEN ${i}`).join(" ")} END, id LIMIT 1`,
