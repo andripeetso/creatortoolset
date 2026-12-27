@@ -3,11 +3,10 @@ import { isStillSource, resolveEditPolicy, trackIdsOf, type AnyTrackId, type Fra
 import type { ProbeSummary } from "../library/media/probe";
 import { aiFor, completeWithFallback } from "../ai-complete";
 import { parseJsonObject } from "../lib/instagram/vision";
-import { libraryDb } from "../library/db";
 import { whoFor } from "../library/describe";
 import { ask, onComputer } from "../work/on-computer";
 import { wordSlips } from "./checks";
-import { freeMoment, loadBrollCandidates, loadBrollQuality, pruneUnusedSources, rankByWords, roomOf, saidUnder, type ClipQuality } from "./broll";
+import { freeMoment, loadBrollCandidates, loadBrollDescriptions, loadBrollQuality, pruneUnusedSources, rankByWords, roomOf, saidUnder, type ClipQuality } from "./broll";
 import { pictureShots, type PictureShot } from "./critique";
 import { clampFades } from "./edits";
 import { frameForMode, pathIn } from "./framing";
@@ -153,15 +152,9 @@ export async function brollReplacementCandidates(
     if (q) quality[id] = q;
   }
   const descs: Record<string, string> = {};
-  if (pickedIds.length) {
-    const ph = pickedIds.map(() => "?").join(",");
-    const meta = libraryDb()
-      .prepare(`SELECT v.id, s.tags, s.description FROM asset_versions v LEFT JOIN search_assets s ON s.asset_id = v.asset_id WHERE v.id IN (${ph})`)
-      .all(...pickedIds) as { id: string; tags: string | null; description: string | null }[];
-    for (const m of meta) {
-      const parts = [m.tags?.trim(), m.description?.trim()].filter(Boolean).join(" · ");
-      if (parts) descs[m.id] = parts.slice(0, 140);
-    }
+  for (const m of loadBrollDescriptions(pickedIds)) {
+    const parts = [m.tags?.trim(), m.description?.trim()].filter(Boolean).join(" · ");
+    if (parts) descs[m.id] = parts.slice(0, 140);
   }
   return { pool, quality, descs };
 }

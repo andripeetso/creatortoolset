@@ -14,6 +14,7 @@ import {
   coverZoom,
   freeMoment,
   lineAt,
+  loadBrollDescriptions,
   pruneUnusedSources,
   roomOf,
   secs,
@@ -166,15 +167,11 @@ export function loadV1ShotContext(tl: Timeline): V1ShotContext[] {
   const stretchesById = new Map<string, { a: number; b: number; text: string }[]>();
 
   try {
-    const d = libraryDb();
-    const ph = ids.map(() => "?").join(",");
-    const descRows = d
-      .prepare(`SELECT v.id, s.description FROM asset_versions v LEFT JOIN search_assets s ON s.asset_id = v.asset_id WHERE v.id IN (${ph})`)
-      .all(...ids) as { id: string; description: string | null }[];
-    for (const r of descRows) {
+    for (const r of loadBrollDescriptions(ids)) {
       if (r.description?.trim()) meta.set(r.id, r.description.trim());
     }
-    const stretchRows = d
+    const ph = ids.map(() => "?").join(",");
+    const stretchRows = libraryDb()
       .prepare(`SELECT version_id, seg, a, b, text, action FROM stretches WHERE version_id IN (${ph}) ORDER BY version_id, seg, source = 'user' DESC`)
       .all(...ids) as { version_id: string; seg: number; a: number; b: number; text: string; action: number | null }[];
     let lastKey = "";
