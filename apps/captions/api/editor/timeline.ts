@@ -22,7 +22,7 @@ import { enqueueJob } from "../library/jobs";
 import { mayHaveAudio, type ProbeSummary } from "../library/media/probe";
 import { wordsOf, type TimedWord } from "../library/transcribe";
 import { energyOf, sentencesOf } from "./analyze";
-import { CUT, cutTake, type CutSettings } from "./cut";
+import { CUT, cutTake, frameEnergy, type CutSettings } from "./cut";
 import { fillZoom, followPath, framingOf, reframeTimeline, speakerPath, speakerTargets, windowOf } from "./framing";
 import { measurable } from "./media";
 import { INTRO_SECONDS, introParts, secondsOf, withIntro } from "./intro";
@@ -222,6 +222,16 @@ export function buildTimeline(i: BuildInput): { timeline: Timeline; notes: strin
   const punchSplitS = i.policy?.punchIn.splitS && i.policy.punchIn.splitS > 0 ? i.policy.punchIn.splitS : PUNCH_SPLIT_S;
   const tl: Timeline = { name: i.name, fps, width: W, height: H, sources: {}, tracks: emptyTracks(), markers: [] };
   const notes: string[] = [];
+  // Normalization sorts a full recording. Each source has one frame rate within this build.
+  const energyBySource = new Map<string, Float32Array>();
+  function framesFor(id: string, sourceFps: number) {
+    let frames = energyBySource.get(id);
+    if (!frames) {
+      frames = frameEnergy(i.energy[id] ?? new Float32Array(), sourceFps);
+      energyBySource.set(id, frames);
+    }
+    return frames;
+  }
   let rec = 0;
   let shot = 0;
   let punchState = 0;
@@ -243,7 +253,7 @@ export function buildTimeline(i: BuildInput): { timeline: Timeline; notes: strin
       a.w0,
       b.w1 + 1,
       text.get(line) ?? "",
-      i.energy[a.src] ?? new Float32Array(),
+      () => framesFor(a.src, src.fps),
       src.fps,
       i.cut,
       i.cut && i.policy?.silenceCut.enabled !== false ? undefined : i.policy,
