@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { useNavigate } from "react-router";
 import { toast } from "sonner";
 import { AlarmClock, AlarmClockOff, Check, ChevronDown, CircleAlert, Clock, FolderPlus, Loader2, Pin, PinOff, Search, SquarePen, Trash2, Undo2, X } from "lucide-react";
@@ -92,13 +92,16 @@ export function withFirstChats(
   return [...previews, ...rows];
 }
 
-export const ago = (at: number) => {
+const shortDate = { month: "short", day: "numeric" } as const;
+
+export const ago = (at: number, formatter?: Intl.DateTimeFormat) => {
   const mins = Math.round((Date.now() - at) / 60_000);
   if (mins < 1) return "now";
   if (mins < 60) return `${mins}m`;
   if (mins < 24 * 60) return `${Math.round(mins / 60)}h`;
   if (mins < 7 * 24 * 60) return `${Math.round(mins / 1440)}d`;
-  return new Date(at).toLocaleDateString([], { month: "short", day: "numeric" });
+  const date = new Date(at);
+  return formatter && Number.isFinite(date.getTime()) ? formatter.format(date) : date.toLocaleDateString([], shortDate);
 };
 
 /** A chat nothing was said in yet has no first message to be named after. */
@@ -142,27 +145,7 @@ const rowBtn = "flex items-center rounded-md px-1.5 text-muted-foreground hover:
 
 export type NewChatOpts = { workspaceId?: string | null; keepPage?: boolean };
 
-/**
- * The chats in chat mode. On a row, under the pointer, the time gives its place to two buttons: the clock puts the
- * chat away until a time (it is back then, or sooner if it asks something or fails), and Settle is done with it, kept
- * (it folds under Settled on every device). ⌘Z takes back a settle, a snooze or an unpin. A right-click has the rest:
- * pin, rename (also a double-click, or F2), mark unread, copy the chat's link, id or whole text, the project's settings, and
- * delete, which asks first. Settling, putting away or deleting the open chat opens a new chat in its workspace instead
- * of jumping to another chat. The search box narrows the list as you type: ↓ and ↑ move through it, Enter opens, Escape clears.
- */
-export function ChatList({
-  chats,
-  drafts,
-  activeDraftId,
-  onOpen,
-  onOpenDraft,
-  onDiscardDraft,
-  onNew,
-  onView,
-  onScopeWorkspace,
-  reload,
-  newButton,
-}: {
+type ChatListProps = {
   chats: AssistantChat[] | null;
   drafts?: NewChatDraft[];
   activeDraftId?: string | null;
@@ -175,42 +158,17 @@ export function ChatList({
   reload: () => void;
   /** New chat, at the end of the search row. */
   newButton?: ReactNode;
-}) {
-  const navigate = useNavigate();
-  // chats of every workspace, each with its mark; the filter keeps one workspace's (owner, 11-14)
-  const { byId, many } = useWorkspaceMarks();
-  const [filter, setFilter] = useChatFilter();
-  const [showSettled, setShowSettled] = useState(false);
-  const [showSnoozed, setShowSnoozed] = useState(false);
-  const [query, setQuery] = useState("");
-  const [at, setAt] = useState(-1);
-  /** The row whose menu is open (its buttons stay while it is), the one being renamed, the one a time is being picked for. */
-  const [menuOf, setMenuOf] = useState<string | null>(null);
-  const [renaming, setRenaming] = useState<string | null>(null);
-  const [custom, setCustom] = useState<AssistantChat | null>(null);
-  const [deleting, setDeleting] = useState<AssistantChat | null>(null);
-  const box = useRef<HTMLInputElement>(null);
-  const { groups, snoozed, settled } = useMemo(() => groupChats((chats ?? []).filter((c) => !filter || !c.workspace || c.workspace === filter), query), [chats, query, filter]);
-  const shownDrafts = useMemo(() => {
-    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-    return (drafts ?? []).filter((d) => {
-      if (!hasDraftContent(d)) return false;
-      if (filter && d.workspaceId && d.workspaceId !== filter) return false;
-      if (!words.length) return true;
-      const wsName = d.workspaceId ? (byId.get(d.workspaceId)?.name ?? "") : "";
-      const hay = `${wsName} ${draftPreview(d)}`.toLowerCase();
-      return words.every((w) => hay.includes(w));
-    });
-  }, [drafts, filter, query, byId]);
-  // while searching, the folded chats are in the list too: a search finds everything
-  const searching = !!query.trim();
-  const snoozedOpen = showSnoozed || searching;
-  const settledOpen = showSettled || searching;
-  const rows = useMemo(() => [...groups.flatMap((g) => g.chats), ...(snoozedOpen ? snoozed : []), ...(settledOpen ? settled : [])], [groups, snoozed, settled, snoozedOpen, settledOpen]);
-  useEffect(() => setAt(-1), [query]);
-  // not read yet: its room is kept, so what stands under the list is in its place from the first moment
-  if (!chats) return <div className="flex-1" />;
+};
 
+function chatActions({
+  onOpen, onNew, onView, activeDraftId, reload, navigate, setRenaming, setMenuOf, setCustom, setDeleting,
+}: Pick<ChatListProps, "onOpen" | "onNew" | "onView" | "activeDraftId" | "reload"> & {
+  navigate: ReturnType<typeof useNavigate>;
+  setRenaming: (id: string | null) => void;
+  setMenuOf: (id: string | null) => void;
+  setCustom: (chat: AssistantChat) => void;
+  setDeleting: (chat: AssistantChat) => void;
+}) {
   /** Once the open chat leaves the list, stay in its workspace on a new chat and clear it on the server too. */
   const moveOn = async (gone: AssistantChat, nextView?: AssistantView) => {
     if (!gone.open) return;
@@ -279,7 +237,6 @@ export function ChatList({
       .write([new ClipboardItem({ "text/plain": text.then((t) => new Blob([t], { type: "text/plain" })) })])
       .then(() => toast.success("Whole chat copied"), () => void text.then(() => toast.error("Could not copy"), (e: Error) => toast.error(e.message)));
   };
-  const remove = (c: AssistantChat) => setDeleting(c);
   const deleteChat = async (c: AssistantChat) => {
     const r = await deletePast(c.id);
     if (!r.ok) throw new Error(r.error);
@@ -289,14 +246,26 @@ export function ChatList({
 
   const snoozeItems = (c: AssistantChat, menu: "context" | "dropdown") => <SnoozeItems menu={menu} onPick={(until) => snooze(c, until)} onCustom={() => setCustom(c)} />;
 
-  const row = (c: ChatRow) => {
-    const marked = rows[at]?.id === c.id;
+  return { onOpen, onNew, reload, navigate, setRenaming, setMenuOf, setDeleting, settle, snooze, pin, rename, copy, copyWhole, deleteChat, snoozeItems };
+}
+
+const ChatListRow = memo(
+  function ChatListRow({ c, ws, marked, isOpen, menuOpen, renaming, time, actions }: {
+    c: ChatRow;
+    ws?: ComponentProps<typeof WorkspaceBadge>["ws"];
+    marked: boolean;
+    isOpen: boolean;
+    menuOpen: boolean;
+    renaming: boolean;
+    time: string;
+    actions: ReturnType<typeof chatActions>;
+  }) {
+    const { onOpen, onNew, reload, navigate, setRenaming, setMenuOf, setDeleting, settle, snooze, pin, rename, copy, copyWhole, snoozeItems } = actions;
     const title = chatTitle(c);
     const Made = c.on && WORK_ICONS[c.on.kind];
-    const ws = c.workspace ? byId.get(c.workspace) : undefined;
     // The local first message can be opened, but there is no saved chat to rename, pin or delete yet.
     if (c.sending) return (
-      <li key={c.id}>
+      <li>
         <button
           type="button"
           aria-label={title}
@@ -304,7 +273,7 @@ export function ChatList({
           onClick={() => void onOpen(c.id)}
           className={cn("flex w-full items-center gap-1.5 rounded-lg px-2.5 py-2 text-left text-[13px] font-medium", c.open ? "bg-zinc-500/15" : "hover:bg-zinc-500/10")}
         >
-          {many && ws && <WorkspaceBadge ws={ws} />}
+          {ws && <WorkspaceBadge ws={ws} />}
           <span className="min-w-0 flex-1 truncate">{title}</span>
           <Loader2 className="size-3 shrink-0 text-[var(--tint)] motion-safe:animate-spin" aria-label="Sending" />
         </button>
@@ -340,14 +309,13 @@ export function ChatList({
         )}
       </>
     );
-    const isOpen = !!c.open && !activeDraftId;
     return (
-      <ContextMenu key={c.id} onOpenChange={(o) => setMenuOf(o ? c.id : null)}>
+      <ContextMenu onOpenChange={(o) => setMenuOf(o ? c.id : null)}>
         <ContextMenuTrigger asChild>
           <li
-            data-menu={menuOf === c.id || undefined}
+            data-menu={menuOpen || undefined}
             onDoubleClick={() => setRenaming(c.id)}
-            className={cn("chat-row relative rounded-lg", isOpen ? "bg-zinc-500/15" : marked || menuOf === c.id ? "bg-zinc-500/10" : "hover:bg-zinc-500/10")}
+            className={cn("chat-row relative rounded-lg", isOpen ? "bg-zinc-500/15" : marked || menuOpen ? "bg-zinc-500/10" : "hover:bg-zinc-500/10")}
           >
             {/* the whole row opens the chat; what stands on it (the pin, the buttons, the name's box) is over this */}
             <button
@@ -361,14 +329,14 @@ export function ChatList({
             />
             <div className="pointer-events-none relative flex min-w-0 flex-col gap-0.5 px-2.5 py-2">
               <span className="flex h-5 min-w-0 items-center gap-1.5">
-                {many && ws && <WorkspaceBadge ws={ws} />}
+                {ws && <WorkspaceBadge ws={ws} />}
                 {!!c.pinned && (
                   <button type="button" onClick={() => pin(c, false)} className="group/pin pointer-events-auto -ml-0.5 shrink-0 rounded p-0.5 text-muted-foreground hover:text-foreground" aria-label={`Unpin "${title}"`} title="Unpin">
                     <Pin className="size-3 group-hover/pin:hidden" />
                     <PinOff className="hidden size-3 group-hover/pin:block" />
                   </button>
                 )}
-                {renaming === c.id ? (
+                {renaming ? (
                   <NameBox name={title} onName={(name) => rename(c, name)} onCancel={() => setRenaming(null)} />
                 ) : (
                   <span className={cn("min-w-0 flex-1 truncate text-[13px] font-medium", (c.settled || c.snoozed || !c.count) && "text-muted-foreground")}>{title}</span>
@@ -379,12 +347,12 @@ export function ChatList({
                     {c.snoozed ? (
                       <span className="flex items-center gap-1" title={`Snoozed until ${new Date(c.snoozed).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}`}>
                         <AlarmClock className="size-3" aria-label="Snoozed for" />
-                        {snoozeLeft(c.snoozed)}
+                        {time}
                       </span>
                     ) : c.asks ? (
                       <>
                         <span className="size-2 rounded-full bg-[rgb(var(--violet-600))] ring-[3px] ring-[rgb(var(--violet-600)/0.2)]" aria-label="Needs an answer" />
-                        {ago(c.at)}
+                        {time}
                       </>
                     ) : c.working ? (
                       // counts from when the active reply or running work card started, even if follow-up messages arrived
@@ -409,10 +377,10 @@ export function ChatList({
                         Done
                       </span>
                     ) : c.count ? (
-                      ago(c.at)
+                      time
                     ) : null}
                   </span>
-                  {!!c.count && renaming !== c.id && <span className="chat-row-do flex items-stretch">{buttons}</span>}
+                  {!!c.count && !renaming && <span className="chat-row-do flex items-stretch">{buttons}</span>}
                 </span>
               </span>
               {(c.on || c.last) && (
@@ -469,14 +437,91 @@ export function ChatList({
           </ContextMenuSub>
           <ContextMenuItem onSelect={() => navigate(c.workspace ? `/projects?edit=${encodeURIComponent(c.workspace)}` : "/projects")}>Workspace settings</ContextMenuItem>
           <ContextMenuSeparator />
-          <ContextMenuItem variant="destructive" onSelect={() => remove(c)}>
+          <ContextMenuItem variant="destructive" onSelect={() => setDeleting(c)}>
             <Trash2 />
             Delete chat
           </ContextMenuItem>
         </ContextMenuContent>
       </ContextMenu>
     );
-  };
+  },
+);
+
+/**
+ * The chats in chat mode. On a row, under the pointer, the time gives its place to two buttons: the clock puts the
+ * chat away until a time (it is back then, or sooner if it asks something or fails), and Settle is done with it, kept
+ * (it folds under Settled on every device). ⌘Z takes back a settle, a snooze or an unpin. A right-click has the rest:
+ * pin, rename (also a double-click, or F2), mark unread, copy the chat's link, id or whole text, the project's settings, and
+ * delete, which asks first. Settling, putting away or deleting the open chat opens a new chat in its workspace instead
+ * of jumping to another chat. The search box narrows the list as you type: ↓ and ↑ move through it, Enter opens, Escape clears.
+ */
+export function ChatList({
+  chats,
+  drafts,
+  activeDraftId,
+  onOpen,
+  onOpenDraft,
+  onDiscardDraft,
+  onNew,
+  onView,
+  onScopeWorkspace,
+  reload,
+  newButton,
+}: ChatListProps) {
+  const navigate = useNavigate();
+  // chats of every workspace, each with its mark; the filter keeps one workspace's (owner, 11-14)
+  const { byId, many } = useWorkspaceMarks();
+  const [filter, setFilter] = useChatFilter();
+  const [showSettled, setShowSettled] = useState(false);
+  const [showSnoozed, setShowSnoozed] = useState(false);
+  const [query, setQuery] = useState("");
+  const [at, setAt] = useState(-1);
+  /** The row whose menu is open (its buttons stay while it is), the one being renamed, the one a time is being picked for. */
+  const [menuOf, setMenuOf] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const [custom, setCustom] = useState<AssistantChat | null>(null);
+  const [deleting, setDeleting] = useState<AssistantChat | null>(null);
+  const box = useRef<HTMLInputElement>(null);
+  const { groups, snoozed, settled } = useMemo(() => groupChats((chats ?? []).filter((c) => !filter || !c.workspace || c.workspace === filter), query), [chats, query, filter]);
+  const shownDrafts = useMemo(() => {
+    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    return (drafts ?? []).filter((d) => {
+      if (!hasDraftContent(d)) return false;
+      if (filter && d.workspaceId && d.workspaceId !== filter) return false;
+      if (!words.length) return true;
+      const wsName = d.workspaceId ? (byId.get(d.workspaceId)?.name ?? "") : "";
+      const hay = `${wsName} ${draftPreview(d)}`.toLowerCase();
+      return words.every((w) => hay.includes(w));
+    });
+  }, [drafts, filter, query, byId]);
+  // while searching, the folded chats are in the list too: a search finds everything
+  const searching = !!query.trim();
+  const snoozedOpen = showSnoozed || searching;
+  const settledOpen = showSettled || searching;
+  const rows = useMemo(() => [...groups.flatMap((g) => g.chats), ...(snoozedOpen ? snoozed : []), ...(settledOpen ? settled : [])], [groups, snoozed, settled, snoozedOpen, settledOpen]);
+  useEffect(() => setAt(-1), [query]);
+  const actions = useMemo(
+    () => chatActions({ onOpen, onNew, onView, activeDraftId, reload, navigate, setRenaming, setMenuOf, setCustom, setDeleting }),
+    [onOpen, onNew, onView, activeDraftId, reload, navigate],
+  );
+  // not read yet: its room is kept, so what stands under the list is in its place from the first moment
+  if (!chats) return <div className="flex-1" />;
+
+  // Pass each row only its own state. Recompute the label so time can advance even for unchanged chats.
+  const date = new Intl.DateTimeFormat([], shortDate);
+  const row = (c: ChatRow) => (
+    <ChatListRow
+      key={c.id}
+      c={c}
+      actions={actions}
+      ws={many && c.workspace ? byId.get(c.workspace) : undefined}
+      marked={rows[at]?.id === c.id}
+      isOpen={!!c.open && !activeDraftId}
+      menuOpen={menuOf === c.id}
+      renaming={renaming === c.id}
+      time={c.snoozed ? snoozeLeft(c.snoozed) : ago(c.at, date)}
+    />
+  );
   const head = "flex items-center justify-between px-2.5 pb-1 text-[10.5px] font-semibold tracking-[0.08em] text-muted-foreground/80 uppercase";
   /** A fold under the list: chats put away till later, settled chats. Open while searching. */
   const fold = (name: string, list: AssistantChat[], open: boolean, toggle: () => void) =>
@@ -613,8 +658,8 @@ export function ChatList({
         {fold("Settled", settled, settledOpen, () => setShowSettled((v) => !v))}
       </div>
       {/* made anew for each chat it is opened for: its time starts an hour from then */}
-      <SnoozeUntil key={custom?.id ?? ""} chat={custom} onClose={() => setCustom(null)} onPick={(until) => custom && snooze(custom, until)} />
-      <DeleteChatDialog chat={deleting} title={deleting ? chatTitle(deleting) : ""} onClose={() => setDeleting(null)} onDelete={deleteChat} />
+      <SnoozeUntil key={custom?.id ?? ""} chat={custom} onClose={() => setCustom(null)} onPick={(until) => custom && actions.snooze(custom, until)} />
+      <DeleteChatDialog chat={deleting} title={deleting ? chatTitle(deleting) : ""} onClose={() => setDeleting(null)} onDelete={actions.deleteChat} />
     </div>
   );
 }
