@@ -536,6 +536,32 @@ it("works out where a waiting job goes once per PLACE_MS, not on every tick of e
 
 describe("the lanes' pick", () => {
 
+  it("checks only the queue index while the lane's work is deferred behind a large picture backlog", () => {
+    d.exec(`WITH RECURSIVE clips(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM clips WHERE n < 10000)
+      INSERT INTO jobs (library_id, version_id, kind, state) SELECT 'lib_a', 'pic_' || n, 'probe', 'queued' FROM clips;
+      INSERT INTO jobs (library_id, version_id, kind, state, run_after) VALUES
+        ('lib_a', 'held', 'describe', 'queued', 100), ('lib_b', 'ready', 'embed', 'queued', 100);`);
+    const prepare = vi.spyOn(d, "prepare");
+    try {
+      expect(nextJob(d, 99, lane("ai"))).toBeNull();
+      expect(prepare).toHaveBeenCalledTimes(1);
+      const plan = d.prepare(`EXPLAIN QUERY PLAN ${prepare.mock.calls[0]![0]}`).all(99, ...lane("ai"));
+      expect(plan.map((r) => r.detail).join(" ")).toContain("USING COVERING INDEX idx_jobs_state_kind_run");
+    } finally {
+      prepare.mockRestore();
+    }
+    expect(next("ai", 100)).toBe("ready embed");
+    expect(next("ai", 100)).toBeNull(); // lib_a still has pictures to make
+  });
+
+  it("an idle lane still recovers an expired claim from a dropped worker", async () => {
+    enqueueJob(d, "lib_a", "dropped", "probe", null);
+    const now = Date.now();
+    const job = claimJob(d, 1, now)!;
+    expect(await tick(now + 1001, lane("ai"))).toBe(false);
+    expect(nextJob(d, now + 1001, lane("pictures"))).toBe(job.id);
+  });
+
   it("paginates leftToComputers beyond 500 queued jobs so job #501+ never runs on the server", async () => {
     const { leaveToComputers } = await import("./worker");
     const before = { kinds: leaveToComputers.kinds, test: leaveToComputers.test };
