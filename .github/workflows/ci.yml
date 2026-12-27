@@ -1,8 +1,6 @@
-# On a push to main and on a pull request: the type check and the public-repo guard in one job, and the web app's tests
-# in six jobs side by side. The tests are two groups (vitest.config.ts): the many quick files, and the few that run
-# ffmpeg and take most of the time. Each group is cut in three, so the slow files no longer land in one job by chance
-# and a run ends in about the time of its slowest third. A side branch is not run on push (it was most of the runs, and
-# nobody read them): run one by hand with `gh workflow run ci.yml --ref <branch>`.
+# Check and test run side by side. Split the larger unit suite more finely than the media tests.
+# Each job declares its own denominator so both projects cover their entire suite.
+# To run a side branch by hand use `gh workflow run ci.yml --ref <branch>`.
 name: CI
 on:
   push:
@@ -52,14 +50,26 @@ jobs:
       - run: pnpm --filter @creator-toolset/relay test
 
   test:
-    name: test (${{ matrix.group }} ${{ matrix.part }}/3)
+    name: test (${{ matrix.group }} ${{ matrix.shard }})
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
       fail-fast: false # every job reports: one red job does not hide what another would say
       matrix:
-        group: [unit, ffmpeg]
-        part: [1, 2, 3]
+        include:
+          - { group: unit, shard: 1/8 }
+          - { group: unit, shard: 2/8 }
+          - { group: unit, shard: 3/8 }
+          - { group: unit, shard: 4/8 }
+          - { group: unit, shard: 5/8 }
+          - { group: unit, shard: 6/8 }
+          - { group: unit, shard: 7/8 }
+          - { group: unit, shard: 8/8 }
+          - { group: ffmpeg, shard: 1/5 }
+          - { group: ffmpeg, shard: 2/5 }
+          - { group: ffmpeg, shard: 3/5 }
+          - { group: ffmpeg, shard: 4/5 }
+          - { group: ffmpeg, shard: 5/5 }
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -113,4 +123,4 @@ jobs:
         if: steps.browser.outputs.cache-hit != 'true'
         timeout-minutes: 5 # a stalled download would hold the job to its limit
         run: pnpm --filter @creator-toolset/captions exec playwright install chromium
-      - run: pnpm --filter @creator-toolset/captions run test --project ${{ matrix.group }} --shard=${{ matrix.part }}/3
+      - run: pnpm --filter @creator-toolset/captions run test --project ${{ matrix.group }} --shard=${{ matrix.shard }}

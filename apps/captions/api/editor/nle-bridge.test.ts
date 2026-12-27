@@ -1,7 +1,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 // The chat's editor commands (mcp-tools/nle.ts, editor/nle-bridge.ts): listed only on a turn sent from a timeline page,
 // run by a fake page that takes the request and answers it, refused for another workspace and for a Read only member.
@@ -469,6 +469,20 @@ describe("SQLite-backed NLE bridge queue", () => {
     }
   });
 
+  // Keep SQLite unavailable through enqueueAsk. The bridge notifies the page only once
+  // the ask and its waiter are registered, even if the request took a while to authorize.
+  async function queueFallback(token: string) {
+    const sync = await import("../lib/sync");
+    const announced = vi.spyOn(sync, "announce");
+    try {
+      const waitResPromise = app.request("/api/editor/nle/wait", json({ kind: "state" }, { cookie, authorization: token }));
+      await vi.waitFor(() => expect(announced).toHaveBeenCalledWith("nle-ana", `nle:${CLIENT}`), { timeout: 2000, interval: 10 });
+      return { waitResPromise };
+    } finally {
+      announced.mockRestore();
+    }
+  }
+
   it("drains asks enqueued in memQueued during a transient openBridgeDb failure once SQLite opens on the next request", async () => {
     const { renameSync, rmSync, writeFileSync } = await import("node:fs");
     const { resetNleBridgeForTest } = await import("./nle-bridge");
@@ -482,13 +496,7 @@ describe("SQLite-backed NLE bridge queue", () => {
     // Block mkdirSync(editorDir) with a regular file so openBridgeDb fails transiently during POST /wait
     writeFileSync(editorDir, "blocked");
     try {
-      const waitResPromise = Promise.resolve(
-        app.request("/api/editor/nle/wait", json({ kind: "state" }, { cookie, authorization: token })),
-      );
-      // Let POST /wait run up to enqueueAsk (which falls back to memQueued) and register its waiter
-      await new Promise((r) => setTimeout(r, 30));
-
-      // Restore the real editor directory so GET /pending opens SQLite cleanly
+      const { waitResPromise } = await queueFallback(token);
       rmSync(editorDir, { force: true });
       renameSync(backupDir, editorDir);
 
@@ -503,8 +511,8 @@ describe("SQLite-backed NLE bridge queue", () => {
       expect(doneRes.status).toBe(200);
       expect(await doneRes.json()).toMatchObject({ status: "done", result: { length: 12 } });
     } finally {
-      rmSync(editorDir, { force: true, recursive: true });
       if (await import("node:fs").then((fs) => fs.existsSync(backupDir))) {
+        rmSync(editorDir, { force: true });
         renameSync(backupDir, editorDir);
       }
       resetNleBridgeForTest();
@@ -525,23 +533,21 @@ describe("SQLite-backed NLE bridge queue", () => {
     renameSync(editorDir, backupDir);
     writeFileSync(editorDir, "blocked");
     try {
-      const waitResPromise = Promise.resolve(
-        app.request("/api/editor/nle/wait", json({ kind: "state" }, { cookie, authorization: token })),
-      );
-      await new Promise((r) => setTimeout(r, 30));
+      const { waitResPromise } = await queueFallback(token);
       rmSync(editorDir, { force: true });
       renameSync(backupDir, editorDir);
 
       // no /pending on this worker: the row must appear on its own
-      await new Promise((r) => setTimeout(r, 600));
       const dbPath = path.join(process.env.DATA_DIR!, "editor", "nle-bridge.db");
-      const inspect = new DatabaseSync(dbPath);
-      try {
-        const row = inspect.prepare("SELECT state FROM nle_asks WHERE username = ? AND client = ? AND state = 'queued'").get("nle-ana", CLIENT);
-        expect(row).toBeDefined();
-      } finally {
-        inspect.close();
-      }
+      await vi.waitFor(() => {
+        const inspect = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+          const row = inspect.prepare("SELECT state FROM nle_asks WHERE username = ? AND client = ? AND state = 'queued'").get("nle-ana", CLIENT);
+          expect(row).toBeDefined();
+        } finally {
+          inspect.close();
+        }
+      }, { timeout: 2000 });
 
       const pendingRes = (await (
         await app.request(`/api/editor/nle/pending?client=${CLIENT}`, { headers: { cookie } })
@@ -550,8 +556,8 @@ describe("SQLite-backed NLE bridge queue", () => {
       expect((await reply({ id: pendingRes.requests[0]!.id, result: { length: 3 } })).status).toBe(204);
       expect(await (await waitResPromise).json()).toMatchObject({ status: "done", result: { length: 3 } });
     } finally {
-      rmSync(editorDir, { force: true, recursive: true });
       if (await import("node:fs").then((fs) => fs.existsSync(backupDir))) {
+        rmSync(editorDir, { force: true });
         renameSync(backupDir, editorDir);
       }
       resetNleBridgeForTest();
