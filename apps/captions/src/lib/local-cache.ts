@@ -350,6 +350,27 @@ export function putCached(user: string | null | undefined, url: string, value: u
   if (user) write(keyOf(user, url), value);
 }
 
+/** Drop eagerly cached pages starting with prefix + any selected id, across this account's workspaces. */
+export function forgetCachedById(prefix: string, ids: readonly string[]) {
+  if (!ids.length) return;
+  if (ids.length === 1) return forgetCached(prefix + ids[0]);
+  const user = useAuth.getState().me?.username;
+  if (!user) return;
+  const base = baseOf(user, prefix);
+  const selected = new Set(ids);
+  // Usually one length. Match prefixes even when a longer id, query or workspace suffix follows.
+  const lengths = new Set(ids.map((id) => id.length));
+  for (const k of [...mem.keys()]) {
+    if (!k.startsWith(base)) continue;
+    for (const length of lengths) {
+      if (selected.has(k.slice(base.length, base.length + length))) {
+        drop(k);
+        break;
+      }
+    }
+  }
+}
+
 /** Fetches a list now and keeps it for the signed-in account (warm-up). Throws when the request fails. */
 export async function warmCached<T>(url: string, load: () => Promise<T>): Promise<void> {
   await refreshCached(url, load);
