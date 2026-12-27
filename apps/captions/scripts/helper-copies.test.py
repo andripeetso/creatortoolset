@@ -15,6 +15,7 @@ import tempfile
 import time
 import unicodedata
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("helper", os.path.join(os.path.dirname(__file__), "../public/helper/helper.py"))
 helper = importlib.util.module_from_spec(spec)
@@ -134,6 +135,79 @@ class Copies(unittest.TestCase):
         os.unlink(self.path("Mine 2.mov"))
         self.assertEqual(self.job("check"), {"gone": ["v3"]})
         self.assertNotIn("v3", self.marker()["files"])
+
+    def test_check_lists_only_missing_spellings_once_per_parent_per_job(self):
+        self.job("check", init="1")
+        missing = ["A/One", "A/Two", "B/One", "B/Two"]
+        for name in missing + ["A/Here"]:
+            self.put(name, b"x", name + ".mov")
+        with patch.object(os, "listdir", wraps=os.listdir) as listing:
+            self.assertEqual(self.job("check"), {"gone": []})
+            listing.assert_not_called()
+            for name in missing:
+                os.unlink(self.path(name + ".mov"))
+            os.utime(self.path("A"), (1, 1))
+            self.assertEqual(self.job("check"), {"gone": missing})
+            self.assertEqual([c.args[0] for c in listing.call_args_list], [self.path("A"), self.path("B")])
+            listing.reset_mock()
+            os.unlink(self.path("A/Here.mov"))
+            os.utime(self.path("A"), (1, 1))  # same stamp, new check
+            self.assertEqual(self.job("check"), {"gone": ["A/Here"]})
+            listing.assert_called_once_with(self.path("A"))
+
+    def test_check_prefers_exact_then_first_unicode_match(self):
+        # Three canonically equivalent spellings, in a controlled listing order.
+        first, second, other = "A\u030a.mov", "Å.mov", "\u212b.mov"
+        indexes = {}
+        with patch.object(os, "listdir", return_value=[first, second]) as listing:
+            self.assertEqual(helper.real(self.root, other, indexes=indexes), self.path(first))
+            with patch.object(os.path, "lexists", return_value=True):
+                self.assertEqual(helper.real(self.root, second, indexes=indexes), self.path(second))
+            listing.assert_called_once_with(self.root)
+            listing.return_value = [second]
+            self.assertEqual(helper.real(self.root, other, make=True, indexes=indexes), self.path(second))
+
+    def test_check_sees_rename_after_listing(self):
+        self.job("check", init="1")
+        self.put("a", b"x", "Missing.mov")
+        self.put("b", b"x", "Café.mov")
+        os.unlink(self.path("Missing.mov"))
+        os.rename(self.path("Café.mov"), self.path("Other.mov"))
+        listdir = os.listdir
+
+        def rename_after_listing(parent):
+            names = listdir(parent)
+            if "Other.mov" in names:
+                os.rename(self.path("Other.mov"), self.path(unicodedata.normalize("NFD", "Café.mov")))
+                os.utime(parent, (1, 1))  # also change the stamp on coarse clocks
+            return names
+
+        with patch.object(os, "listdir", rename_after_listing):
+            self.assertEqual(self.job("check"), {"gone": ["a"]})
+        self.assertIn("b", self.marker()["files"])
+
+    def test_check_retries_failed_listing(self):
+        self.job("check", init="1")
+        self.put("a", b"x", "One.mov")
+        self.put("b", b"x", "Two.mov")
+        os.unlink(self.path("One.mov"))
+        os.unlink(self.path("Two.mov"))
+        with patch.object(os, "listdir", side_effect=[OSError(errno.ESTALE, "share"), []]) as listing:
+            self.assertEqual(self.job("check"), {"gone": ["a", "b"]})
+            self.assertEqual(listing.call_count, 2)
+
+    def test_check_reconnects_on_unmount(self):
+        self.job("check", init="1")
+        self.put("c", b"x", "Three.mov")
+        os.unlink(self.path("Three.mov"))
+
+        def unmount(parent):
+            os.rename(parent, parent + "-away")
+            raise OSError(errno.EIO, "share")
+
+        with patch.object(os, "listdir", unmount):
+            self.assertEqual(self.job("check"), {"state": "reconnect"})
+        self.assertIn("c", helper.read_json(os.path.join(self.root + "-away", helper.MARKER))["files"])
 
     def test_marker_written_again_from_disk(self):
         # an entry another computer put in the marker on disk stays when this job writes it
