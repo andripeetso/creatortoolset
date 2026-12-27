@@ -136,6 +136,11 @@ export function lookable(db: DatabaseSync, versionId: string, asked = false): st
 const swept = new Map<string, number>();
 const SWEEP_AGAIN_MS = 10 * 60_000;
 
+// Only the SQL candidates depend entirely on stored data (LOOK_SINCE compares stored dates).
+// A nonempty result still needs the retry clock, AI and access checks on later sweeps.
+type SweepStamp = { changes: number; data_version: number };
+const emptySweeps = new WeakMap<DatabaseSync, SweepStamp>();
+
 /**
  * Shot descriptions as a constant background index: the next video that should have them and has no look queued,
  * running, done or failed (a file described before shot descriptions came, a library that turned them on, one that
@@ -143,9 +148,13 @@ const SWEEP_AGAIN_MS = 10 * 60_000;
  * once that AI is there, or once its uploader may see the clip again. A video whose uploader may not see it (lookAllowed)
  * is skipped. A video with any step still queued or running waits: its description queues its look itself (worker.ts).
  * The look lane calls this when it has nothing to do. True when it queued one.
- * ponytail: one indexed scan of the library per idle turn; a "needs a look" flag kept by the jobs if libraries grow past 100k videos
  */
 export async function sweepLook(db: DatabaseSync, now = Date.now()): Promise<boolean> {
+  // Stamp before scanning so a concurrent commit invalidates even an in-progress scan. Count our own writes
+  // and other connections' commits separately. Never reuse or save a snapshot that could roll back.
+  const stamp = db.isTransaction === false ? (db.prepare("SELECT total_changes() AS changes, data_version FROM pragma_data_version").get() as SweepStamp) : undefined;
+  const prior = emptySweeps.get(db);
+  if (stamp && prior && stamp.changes === prior.changes && stamp.data_version === prior.data_version) return false;
   const rows = db
     .prepare(
       `SELECT v.id, v.created_by AS actor, j.state FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
@@ -165,6 +174,7 @@ export async function sweepLook(db: DatabaseSync, now = Date.now()): Promise<boo
        ORDER BY v.created_at DESC LIMIT 50`,
     )
     .all(LOOK_MIN_S, MAC_WAITS) as { id: string; actor: string; state: string | null }[];
+  if (stamp && !rows.length) emptySweeps.set(db, stamp);
   for (const r of rows) {
     if ((swept.get(r.id) ?? 0) > now) continue;
     swept.set(r.id, now + SWEEP_AGAIN_MS);

@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Hono } from "hono";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthVars } from "../auth";
@@ -24,7 +25,7 @@ process.env.DATA_DIR = dir;
 process.env.LIBRARY_SCRATCH_DIR = path.join(dir, "scratch");
 delete process.env.APP_SECRET; // the solo install: "local" is the admin
 delete process.env.ANTHROPIC_API_KEY;
-const { blobs, libraryDb } = await import("./db");
+const { blobs, libraryDb, openLibraryDb } = await import("./db");
 const { enqueueJob } = await import("./jobs");
 const { tick } = await import("./worker");
 const { searchApp, searchLibrary } = await import("./search");
@@ -254,6 +255,41 @@ describe("the background index", () => {
     return n;
   };
 
+  it("reuses an empty scan only on the same unchanged connection outside transactions", async () => {
+    const file = path.join(dir, "idle.db");
+    openLibraryDb(file).close();
+    const db = new DatabaseSync(file);
+    const other = new DatabaseSync(file);
+    const prepare = vi.spyOn(db, "prepare");
+    const scans = () => prepare.mock.calls.filter(([sql]) => sql.includes("FROM assets a")).length;
+    try {
+      await sweepLook(other); // same counters, different connection
+      await sweepLook(db);
+      expect(scans()).toBe(1);
+      await sweepLook(db);
+      const idle = db.isTransaction === false ? 1 : 2;
+      expect(scans()).toBe(idle);
+      db.exec("BEGIN");
+      await sweepLook(db);
+      db.exec("ROLLBACK");
+      expect(scans()).toBe(idle + 1);
+      db.exec("INSERT INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES ('lib', 'local', 'Test', 'local', 0)");
+      await sweepLook(db);
+      expect(scans()).toBe(idle + 2);
+      other.exec("UPDATE libraries SET name = 'Changed'");
+      await sweepLook(db);
+      expect(scans()).toBe(idle + 3);
+      const legacy = { prepare: db.prepare.bind(db) } as DatabaseSync; // no isTransaction
+      await sweepLook(legacy);
+      await sweepLook(legacy);
+      expect(scans()).toBe(idle + 5);
+    } finally {
+      prepare.mockRestore();
+      db.close();
+      other.close();
+    }
+  });
+
   it("a video with no look gets one; a talking take, one with a step still to run and one waiting for its Mac don't", async () => {
     const d = libraryDb();
     const finished = await seed("ast-sw-final");
@@ -280,6 +316,22 @@ describe("the background index", () => {
     d.prepare("UPDATE jobs SET state = 'done' WHERE kind = 'look' AND state = 'queued'").run();
     d.prepare("DELETE FROM jobs WHERE version_id = ?").run(busy);
     d.prepare("UPDATE assets SET trashed_at = 1 WHERE current_version_id = ?").run(busy);
+  });
+
+  it("an empty scan with shot descriptions temporarily off cannot hide a new clip after rollback", async () => {
+    const d = libraryDb();
+    const v = await seed("ast-sw-rollback");
+    d.exec("BEGIN");
+    try {
+      d.exec("UPDATE libraries SET settings = json_set(settings, '$.look', 0) WHERE id = 'lib_s'");
+      expect(await sweepLook(d)).toBe(false);
+      expect(job(v)).toBeUndefined();
+    } finally {
+      d.exec("ROLLBACK");
+    }
+    await sweepAll();
+    expect(job(v)?.state).toBe("queued");
+    d.prepare("UPDATE jobs SET state = 'done' WHERE version_id = ?").run(v);
   });
 
   it("a clip hidden while it waits on Folders left out (report.ts) gets no look", async () => {
