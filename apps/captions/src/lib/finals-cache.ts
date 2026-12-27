@@ -1,6 +1,6 @@
 import type { AssetCard, LibrarySummary, Piece, PieceFolder } from "@contracts/library";
 import { useAuth } from "./auth";
-import { cachedUrls, forgetCached, putCached, readCached, refreshCached } from "./local-cache";
+import { cachedUrls, forgetCachedById, putCached, readCached, refreshCached } from "./local-cache";
 import {
   cardsOfVersions,
   getWorkshopFinals,
@@ -72,7 +72,7 @@ export function patchFinals(libraryId: string, change: (pieces: Piece[]) => Piec
 /** Shows a change to the pieces `ids` at once and sends it; a refusal takes it back and is thrown. */
 export async function changeFinals<T>(libraryId: string, ids: string[], change: (pieces: Piece[]) => Piece[], send: () => Promise<T>): Promise<T> {
   const back = patchFinals(libraryId, change);
-  for (const id of ids) forgetCached(pieceKey(id)); // its window opens from the list again, not from a copy saved before this
+  forgetCachedById(pieceKey(""), ids); // reopen changed pieces from the updated list
   const sent = send();
   writing.add(sent);
   try {
