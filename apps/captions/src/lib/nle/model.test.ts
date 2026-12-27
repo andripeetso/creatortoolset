@@ -51,6 +51,29 @@ describe("nle model", () => {
     expect(spans(move(tl, [key(tl, "V2", 90)], 0, { from: "V2", to: "A2" }), "V2")).toEqual([[90, 40, 0]]);
   });
 
+  it("uses the first match for duplicate handles and keeps numeric and text links separate", () => {
+    const tl = reel();
+    const k = key(tl, "V1", 0);
+    Object.assign(tl.tracks.V2.items[0], { _k: k, link: "1" });
+    tl.tracks.A2.items[0].link = "1";
+    const keys = ["missing", k, k];
+    const locked = setTrack(tl, "A1", { locked: true });
+    expect(move(locked, keys, 10)).toBe(locked);
+    const out = move(tl, keys, 10);
+    expect(spans(out, "V1")).toEqual([[10, 75, 100], [85, 65, 410]]);
+    expect(spans(out, "A1")).toEqual(spans(out, "V1"));
+    expect(spans(out, "V2")).toEqual([[100, 40, 0]]);
+    expect(spans(out, "A2")).toEqual(spans(tl, "A2"));
+  });
+
+  it("overwrites the furthest remaining clip even when the destination is out of order", () => {
+    const tl = reel();
+    tl.tracks.V1.items.reverse();
+    tl.tracks.V2.items.push({ src: "b", rec: 160, in: 80, len: 10, _k: "later" });
+    const out = move(tl, ["later", key(tl, "V2", 90)], 0, { from: "V2", to: "V1" });
+    expect(spans(out, "V1")).toEqual([[0, 75, 100], [75, 15, 400], [90, 40, 0], [130, 20, 455], [160, 10, 80]]);
+  });
+
   it("trims inside the source and up to the neighbour; ripple pushes the rest", () => {
     const tl = reel();
     const first = key(tl, "V1", 0);

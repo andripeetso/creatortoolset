@@ -180,11 +180,20 @@ export function roomOf(tl: NleTimeline, it: NleItem): { before: number; after: n
 
 /** The keys with every clip linked to one of them. */
 export function withLinked(tl: NleTimeline, keys: string[]): string[] {
-  keys = keys.filter((k) => find(tl, k));
-  const links = new Set(keys.map((k) => find(tl, k)!.item.link).filter((l) => l !== undefined));
-  const out = new Set(keys);
+  return [...linkedKeys(tl, keys, (k) => find(tl, k))];
+}
+
+function linkedKeys(tl: NleTimeline, keys: string[], lookup: (key: string) => ReturnType<typeof find>) {
+  const out = new Set<string>();
+  const links = new Set<string | number>();
+  for (const k of keys) {
+    const hit = lookup(k);
+    if (!hit) continue;
+    out.add(k);
+    if (hit.item.link !== undefined) links.add(hit.item.link);
+  }
   if (links.size) for (const t of Object.values(tl.tracks)) for (const i of t.items) if (i.link !== undefined && links.has(i.link)) out.add(i._k!);
-  return [...out];
+  return out;
 }
 
 const trackOf = (tl: NleTimeline, key: string) => find(tl, key)?.track;
@@ -256,19 +265,32 @@ function ripple(tl: NleTimeline, at: number, d: number, skip: Set<string>, head 
   return d;
 }
 
+// A single drag usually needs only a couple of finds. For a selection, index once, keeping the first hit as find does.
+function moveLookup(tl: NleTimeline, keys: string[]) {
+  if (keys.length <= 1) return (k: string) => find(tl, k);
+  const byKey = new Map<string, { track: string; item: NleItem }>();
+  for (const [track, t] of Object.entries(tl.tracks)) {
+    for (const item of t.items) if (!byKey.has(item._k!)) byKey.set(item._k!, { track, item });
+  }
+  return (k: string) => byKey.get(k) ?? null;
+}
+
 /**
  * Clips moved by `d` frames (and their linked clips), the ones on `from` onto `to` (a track of the same kind). They
  * overwrite what they land on. Never before frame 0; nothing moves when one of them is on a locked track.
  */
 export function move(tl: NleTimeline, keys: string[], d: number, lane?: { from: string; to: string }): NleTimeline {
-  const all = withLinked(tl, keys);
-  if (!all.length || lockedAny(tl, all)) return tl;
+  const lookup = moveLookup(tl, keys);
+  const moved = linkedKeys(tl, keys, lookup);
+  if (!moved.size) return tl;
+  for (const k of moved) {
+    const { track, item } = lookup(k)!;
+    if (tl.tracks[track].locked) return tl;
+    d = Math.max(d, -item.rec);
+  }
   const to = lane && lane.from !== lane.to && tl.tracks[lane.to] && isVideo(lane.from) === isVideo(lane.to) && !tl.tracks[lane.to].locked ? lane : undefined;
-  const items = all.map((k) => find(tl, k)!.item);
-  d = Math.max(d, -Math.min(...items.map((i) => i.rec)));
   if (!d && !to) return tl;
   const out = clone(tl);
-  const moved = new Set(all);
   const landed: [string, NleItem][] = [];
   for (const [track, t] of Object.entries(out.tracks)) {
     t.items = t.items.filter((i) => {
@@ -277,7 +299,15 @@ export function move(tl: NleTimeline, keys: string[], d: number, lane?: { from: 
       return false;
     });
   }
-  for (const [track, it] of landed) clear(out, track, it.rec, endOf(it), moved);
+  // Skip repeated overwrite scans past the last remaining clip. Clearing can only shorten this bound.
+  const ends = keys.length > 1 ? new Map<string, number>() : undefined;
+  for (const [track, it] of landed) {
+    if (ends) {
+      if (!ends.has(track)) ends.set(track, out.tracks[track].items.reduce((end, i) => Math.max(end, endOf(i)), -Infinity));
+      if (it.rec >= ends.get(track)!) continue;
+    }
+    clear(out, track, it.rec, endOf(it), moved);
+  }
   for (const [track, it] of landed) out.tracks[track].items.push(it);
   return fixTrans(sortAll(out));
 }
