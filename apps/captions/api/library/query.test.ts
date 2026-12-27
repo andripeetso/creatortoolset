@@ -151,8 +151,7 @@ describe("library asset query, sorted by the server", () => {
     return db;
   }
   /** every page at one clip a page, walked by cursor */
-  const walk = (sort: string) => {
-    const db = sorted();
+  const walk = (sort: string, db = sorted()) => {
     const out: string[] = [];
     let cursor: string | undefined;
     do {
@@ -162,6 +161,34 @@ describe("library asset query, sorted by the server", () => {
     } while (cursor && out.length < 10);
     return out;
   };
+
+  it("reads live assets in name and kind order without sorting the library or a whole group of ties", () => {
+    const db = sorted();
+    for (const sort of ["name", "name-za", "kind", "kind-za"] as const) {
+      const { sql, params } = buildAssetQuery("lib_s", { sort });
+      // Card subqueries have their own small sorts. Only the outer ORDER BY needs the browse index.
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params);
+      const outer = plan.filter((row) => row.parent === 0).map((row) => row.detail).join(" | ");
+      expect(outer, sort).toContain("SEARCH a USING INDEX");
+      expect(outer, sort).not.toContain("ORDER BY");
+    }
+    db.close();
+  });
+
+  it("pages tied names and kinds by id both ways, keeping hidden and trashed clips out", () => {
+    const db = sorted();
+    db.exec(`
+      UPDATE assets SET title = CASE WHEN id = 'c1' THEN 'take' ELSE 'Take' END;
+      UPDATE assets SET left_hidden_at = 1 WHERE id = 'c2';
+      UPDATE assets SET trashed_at = 1 WHERE id = 'c3';
+    `);
+    expect(walk("name", db)).toEqual(["c1", "c4", "c5"]);
+    expect(walk("name-za", db)).toEqual(["c5", "c4", "c1"]);
+    expect(walk("kind", db)).toEqual(["c4", "c1", "c5"]);
+    expect(walk("kind-za", db)).toEqual(["c5", "c1", "c4"]);
+    expect(ids(page(db, "lib_s", { sort: "name", trashed: "1" }))).toEqual(["c3"]);
+    db.close();
+  });
 
   it.each([
     ["new", ["c5", "c4", "c3", "c2", "c1"]],

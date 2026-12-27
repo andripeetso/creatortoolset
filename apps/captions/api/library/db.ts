@@ -70,6 +70,11 @@ export function ensureLibraryIndexes(db: DatabaseSync): void {
     DROP INDEX IF EXISTS idx_jobs_version;
     CREATE INDEX IF NOT EXISTS idx_assets_lib_trashed_created ON assets(library_id, trashed_at, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_assets_lib_kind_trashed ON assets(library_id, kind, trashed_at);
+    -- Match both parts of the page cursor so SQLite can stop at the page limit, even within a single kind.
+    CREATE INDEX IF NOT EXISTS idx_assets_live_kind ON assets(library_id, kind, id)
+      WHERE trashed_at IS NULL AND left_hidden_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_assets_live_title ON assets(library_id, title COLLATE NOCASE, id)
+      WHERE trashed_at IS NULL AND left_hidden_at IS NULL;
     CREATE INDEX IF NOT EXISTS idx_assets_current_version ON assets(current_version_id);
     -- Both recommendation searches join each vector to its current asset. A library-only
     -- lookup here can revisit every live asset for every vector, blocking other requests.
