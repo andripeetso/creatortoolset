@@ -165,24 +165,30 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
   };
 
   const reload = useCallback(() => refresh().catch(() => {}), [refresh]);
-  // A sign-in started with Add finishes somewhere else: the Mac app sends it to the computer's browser. The server tells
-  // this window when the account is saved (it announces "connectors") and the list reads itself again. `waiting`: the
-  // newest sign-in there was when Add was pressed, and the platform it was for.
-  const waiting = useRef<{ since: number; platform: SocialPlatform; projectId?: string } | null>(null);
+  // A sign-in can finish in another browser. Keep the guide open until a new choice or account
+  // arrives for this sign-in. Reconnecting a specific account never returns a picker.
+  const waiting = useRef<{
+    since: number;
+    platform: SocialPlatform;
+    projectId?: string;
+    reconnect?: string;
+    choiceId?: string;
+    closeNotice?: () => void;
+  } | null>(null);
   useEffect(() => {
     waiting.current = null;
     setAdding(null);
   }, [destination]);
   useEffect(() => {
     if (!view || waiting.current === null) return;
-    const { since, platform, projectId } = waiting.current;
-    if (view.choose && view.choose.projectId === projectId && view.choose.platform === platform) {
-      waiting.current = null;
-      return;
-    }
-    const named = signedInSince(view.accounts, since).filter((a) => a.platform === platform && a.projectId === projectId);
-    if (!named.length) return;
+    const { since, platform, projectId, reconnect, choiceId, closeNotice } = waiting.current;
+    const choosing = !reconnect && view.choose && view.choose.id !== choiceId && view.choose.projectId === projectId && view.choose.platform === platform;
+    const named = signedInSince(view.accounts, since).filter((a) =>
+      a.platform === platform && a.projectId === projectId && (!reconnect || a.key === reconnect));
+    if (!choosing && !named.length) return;
     waiting.current = null;
+    closeNotice?.();
+    if (choosing) return;
     setAdding(null);
     toast(`${named.map((a) => at(a.handle)).join(", ")} connected`);
   }, [view]);
@@ -245,8 +251,9 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
   const rows = rowsOf(view);
   if (!compact && pinned && !rows.length) return null;
   // The same destination goes into both the browser navigation and the link copied for another browser.
-  const waitFor = (platform: SocialPlatform, projectId?: string) => {
-    waiting.current = { since: newestSignIn(view.accounts.filter((a) => a.projectId === projectId && a.platform === platform)), platform, projectId };
+  const waitFor = (platform: SocialPlatform, projectId?: string, reconnect?: string, closeNotice?: () => void) => {
+    const since = newestSignIn(view.accounts.filter((a) => a.projectId === projectId && a.platform === platform));
+    waiting.current = { since, platform, projectId, reconnect, choiceId: view.choose?.id, closeNotice };
   };
   const choose = async (platform: SocialPlatform, projectId = destination) => {
     const login = loginOf(platform);
@@ -258,7 +265,8 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
     const login = loginOf(platform);
     if (!editable || !login || !view.logins[login] || off.includes(login)) return null;
     const href = loginHref(login, { back, projectId, platform, reconnect });
-    return <CopySignInLink key={href} href={href} platform={platform} compact={compact} disabled={!!asking} onStart={() => waitFor(platform, projectId)} />;
+    return <CopySignInLink key={`copy:${href}`} href={href} platform={platform} compact={compact} disabled={!!asking}
+      onStart={(closeNotice) => waitFor(platform, projectId, reconnect, closeNotice)} />;
   };
   const choice = view.choose;
   const retry = choice?.platform;
