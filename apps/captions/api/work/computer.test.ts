@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -486,6 +486,53 @@ describe("the Mac-wide turn (turn.ts, PRD 26)", () => {
     }
   }, 10_000);
 
+  it.each([true, false])("stages a slow preview, cleans up on disconnect and retries from scratch (hashed: %s)", async (hashed) => {
+    const first = Buffer.alloc(64 * 1024, 42);
+    const last = Buffer.from("end");
+    const sha = hashed ? createHash("sha256").update(first).update(last).digest("hex") : "";
+    const p = pkg("critique");
+    p.own = [{ path: "previews/slow.mp4", bytes: first.length + last.length, sha256: sha }];
+    const previews = path.join(editDir(EDIT), "previews");
+    const staging = hashed ? ownCacheDir() : previews;
+    const step = vi.fn(async () => {});
+    STEPS.critique = step;
+
+    const temps = () => readdirSync(staging).filter((name) => name.endsWith(".tmp"));
+    const attempt = (drop: boolean) => runJob(p, {
+      ...o,
+      fetch: async (url, init) => {
+        if (!url.includes("/own?")) return fake.request(url, init);
+        const body = new ReadableStream<Uint8Array>({
+          async start(c) {
+            c.enqueue(first);
+            // Hold back the last chunk until the first has reached disk.
+            await vi.waitFor(() => {
+              const [tmp] = temps();
+              expect(tmp && statSync(path.join(staging, tmp)).size).toBe(first.length);
+            });
+            expect(readdirSync(previews)).not.toContain("slow.mp4");
+            if (hashed) expect(readdirSync(staging)).not.toContain(sha);
+            expect(step).not.toHaveBeenCalled();
+            if (drop) throw new Error("disconnected");
+            c.enqueue(last);
+            c.close();
+          },
+        });
+        return new Response(body);
+      },
+    });
+
+    expect(await attempt(true)).toBe("failed");
+    expect(calls).toContainEqual({ at: "fail 11", body: { error: "disconnected" } });
+    expect(temps()).toEqual([]);
+    expect(readdirSync(previews)).toEqual([]);
+
+    expect(await attempt(false)).toBe("done");
+    expect(step).toHaveBeenCalledOnce();
+    expect(readFileSync(path.join(previews, "slow.mp4")).equals(Buffer.concat([first, last]))).toBe(true);
+    expect(temps()).toEqual([]);
+  });
+
   it("caches pkg.own files by sha256 across steps, verifies hashes, recovers from corruption, and trims by LRU", async () => {
     const content = Buffer.from("tinyacrobatics-preview-bytes-v1");
     const sha = createHash("sha256").update(content).digest("hex");
@@ -537,6 +584,7 @@ describe("the Mac-wide turn (turn.ts, PRD 26)", () => {
     bodyToServe = Buffer.from("wrong-payload");
     expect(await runJob(mkPkg(), cachedOpts)).toBe("failed");
     expect(existsSync(path.join(ownCacheDir(), sha))).toBe(false);
+    expect(readdirSync(ownCacheDir()).filter((name) => name.endsWith(".tmp"))).toEqual([]);
     expect((calls.filter((c) => c.at === "fail 11").at(-1)?.body as { error: string }).error).toMatch(/Hash mismatch/);
 
     // Bounded LRU eviction by entry count and total bytes
