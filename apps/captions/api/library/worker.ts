@@ -43,6 +43,7 @@ import { backfillRoots } from "./places";
 import { backfillSoundKinds, listen, settleSoundKind } from "./sound-kind";
 import { copiesWake } from "./copies";
 import { libraryWorkspace, readServerWork, serverWeight, serverWorks } from "../work/server-work";
+import { SERVER_PROXY_SQL, STORED_ORIGINAL_SQL } from "./availability";
 import { isOnline, listDevices } from "../lib/devices";
 import { sha256File } from "../lib/uploads";
 import { pinCache, unpinCache } from "./storage/cache";
@@ -475,6 +476,21 @@ export function recordJobEstimateSamples(
   }
 }
 
+/** A computer may have gone away while processing here was off. Reclaim only unclaimed, server-readable looks. */
+function reclaimLooks(db: ReturnType<typeof libraryDb>): boolean {
+  const waiting = `FROM jobs j JOIN asset_versions v ON v.id = j.version_id
+    WHERE j.kind = 'look' AND j.state = 'needs_key' AND j.error = ? AND v.source_key NOT LIKE 'mac:%'
+      AND ${NOT_TRASHED} AND (${STORED_ORIGINAL_SQL} OR ${SERVER_PROXY_SQL})`;
+  const group = firstForServer(db.prepare(`SELECT DISTINCT j.library_id, j.actor AS created_by ${waiting}`)
+    .all(MAC_WAITS) as { library_id: string; created_by: string | null }[]);
+  if (!group) return false;
+  const result = db.prepare(`UPDATE jobs SET state = 'queued', attempts = MAX(attempts - 1, 0), error = NULL, run_after = 0
+    WHERE id IN (SELECT j.id ${waiting} AND j.library_id = ? AND j.actor IS ?)`)
+    .run(MAC_WAITS, group.library_id, group.created_by);
+  if (result.changes) libraryChanged(group.library_id);
+  return !!result.changes;
+}
+
 /** Runs one queued job (of `kinds`, when given), if there is one. Returns false when there is none. */
 export async function tick(now = Date.now(), kinds: readonly string[] = LANES.flatMap((l) => l.kinds)): Promise<boolean> {
   const db = libraryDb();
@@ -488,6 +504,7 @@ export async function tick(now = Date.now(), kinds: readonly string[] = LANES.fl
   const skip = leftToComputers(db, now, kinds);
   if (onDevice > 0) skip.push(...busyDeviceJobs(db, now, kinds));
   const id = nextJob(db, now, kinds, skip);
+  if (id === null && kinds.includes("look")) return reclaimLooks(db);
   const device = id !== null && onThisComputer(db, id);
   if (device && onDevice > 0) return false;
   const job = id === null ? null : claimJob(db, LEASE_S, now, "jobs", kinds, id);

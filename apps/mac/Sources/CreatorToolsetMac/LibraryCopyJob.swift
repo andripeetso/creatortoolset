@@ -456,7 +456,7 @@ struct LibraryCopyJob {
 
     /// Writes the file to `partial` from the first readable path of the right size, else the server's file (resumed
     /// from a partial already there). Synced; its size and SHA-256.
-    func fetch(into partial: URL, size: Int64, paths: [String], halt: @escaping () -> Bool) throws -> (size: Int64, sha: String) {
+    func fetch(into partial: URL, size: Int64, paths: [String], progress: ((Int64) throws -> Void)? = nil, halt: @escaping () -> Bool) throws -> (size: Int64, sha: String) {
         let local = source(paths, size: size)
         if local == nil {
             guard step.options["url"] != nil else {
@@ -472,6 +472,7 @@ struct LibraryCopyJob {
         let resume = local == nil && (Self.size(partial) ?? .max) <= size
         if !resume { try Data().write(to: partial) }
         let sink = try Sink(partial)
+        sink.progress = progress
         defer { try? sink.handle.close() }
         if resume { try sink.hashExisting() }
 
@@ -552,6 +553,7 @@ private final class Sink {
     let url: URL
     var hasher = SHA256()
     var count: Int64 = 0
+    var progress: ((Int64) throws -> Void)?
 
     init(_ url: URL) throws {
         self.url = url
@@ -570,6 +572,7 @@ private final class Sink {
         try handle.write(contentsOf: data)
         hasher.update(data: data)
         count += Int64(data.count)
+        try progress?(count)
     }
 
     /// Empty again; truncate(atOffset:) also puts the file pointer at 0 (checked by LibraryCopyJobTests).

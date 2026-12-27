@@ -62,7 +62,7 @@ import { matches, persistSort, storedSort, useBrowseView } from "@/components/br
 import { SortPick } from "./library/SortControls";
 
 /**
- * Finals (/finals): the library's Finals collection shown as pieces. A piece is one reel, carousel or other item made
+ * Finals (/finals): the library's Finals collection shown as pieces. A piece is one reel, YouTube video, carousel or other item made
  * of library versions with one winner. This page reads the same library tables as /library (pieces, assets, shares)
  * and keeps no store of its own; the plug-in facets and badges of the Media Library apply here too.
  */
@@ -72,12 +72,11 @@ export type FinalsKind = PieceKind;
 export interface FinalsTile {
   piece: Piece;
   kind: FinalsKind;
+  wide: boolean;
   /** the winner's card; absent when its version is not in the list (an old version, or a source with no card) */
   card?: AssetCard;
   cover?: string;
   posted: boolean;
-  /** a YouTube piece or any landscape video: its card is two columns wide */
-  wide: boolean;
 }
 
 export const KIND_LABEL: Record<FinalsKind, string> = { reel: "Reel", youtube: "YouTube", carousel: "Carousel", ad: "Ad", other: "Other" };
@@ -112,6 +111,12 @@ export const FROM_LIST = { fromList: true };
 const clock = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/** The card dimensions already account for rotation. A chosen type only supplies a fallback until the probe arrives. */
+export function wideVideo(card: AssetCard | undefined, kind?: PieceKind | null): boolean {
+  if (kind === "carousel" || (card && card.kind !== "video")) return false;
+  return card?.width && card.height ? card.width > card.height : kind === "youtube";
+}
+
 /**
  * The tiles for the pieces. A piece's kind: one its Workshop project or the user marked, else two or more images is a
  * carousel, a landscape video winner is a YouTube video, any other video a reel, and anything else is other. With `faceted` (a plug-in facet is picked) a piece is
@@ -125,17 +130,17 @@ export function finalsTiles(pieces: Piece[], cards: AssetCard[], faceted: boolea
     if (faceted && !inCards.some(Boolean)) continue;
     const win = piece.items.find((i) => i.winner) ?? piece.items[0];
     const card = win?.versionId ? byVersion.get(win.versionId) : undefined;
-    const landscape = card?.kind === "video" && (card.width ?? 0) > (card.height ?? 0);
     // a type set by hand (or by its Workshop project) wins; else told by the files
-    const kind: FinalsKind =
-      piece.kind ?? (piece.items.length > 1 && inCards.every((c) => c?.kind === "image") ? "carousel" : landscape ? "youtube" : card?.kind === "video" ? "reel" : "other");
+    const wide = piece.kind !== "carousel" && (piece.landscape ?? wideVideo(card, piece.kind));
+    const automatic = card?.kind === "video" ? (wide ? "youtube" : "reel")
+      : piece.items.length > 1 && inCards.every((c) => c?.kind === "image") ? "carousel" : "other";
     out.push({
       piece,
-      kind,
+      kind: piece.kind ?? piece.automaticKind ?? automatic,
+      wide,
       card,
       cover: piece.coverUrl ?? card?.thumbUrl ?? coverOf(piece),
       posted: piece.items.some((i) => i.postings.length > 0),
-      wide: kind === "youtube" || landscape,
     });
   }
   return out;
@@ -290,7 +295,7 @@ export function FinalsView({
 
   return (
     <>
-      <div role="group" aria-label="Kind" className="flex gap-1.5 overflow-x-auto sm:grid sm:max-w-3xl sm:grid-cols-6 sm:gap-3 sm:overflow-visible">
+      <div role="group" aria-label="Kind" className="flex gap-1.5 overflow-x-auto sm:gap-3 lg:grid lg:max-w-3xl lg:grid-cols-6 lg:overflow-visible">
         {kinds.map((k) => {
           const Icon = k ? KIND_ICON[k] : LayoutGrid;
           const n = k ? counts[k] : all.length;
@@ -352,8 +357,9 @@ export function FinalsView({
           ))}
         </div>
       ) : (
-        // dense: a later piece fills the gap a two-column card leaves at a row's end
-        <div className="grid grid-flow-row-dense grid-cols-3 gap-2 sm:grid-cols-4 sm:gap-3 lg:grid-cols-5">
+        <div className={cn("grid grid-flow-row-dense gap-2 sm:gap-3", folderCards.length === 0 && shown.every((t) => t.wide)
+          ? "grid-cols-2 sm:grid-cols-4"
+          : "grid-cols-3 sm:grid-cols-4 lg:grid-cols-5")}>
           {folderCards.map((f) => (
             <FolderCard key={f.id} {...folderProps(f)} aspect="portrait" />
           ))}
@@ -631,9 +637,9 @@ interface CardProps {
 }
 
 /** A piece's picture: a quiet box until it is there (the Mac app keeps it on this Mac). */
-const Cover = ({ src }: { src?: string }) =>
+const Cover = ({ src, wide }: { src?: string; wide: boolean }) =>
   src ? (
-    <ThumbImg src={src} lazy className="absolute inset-0 h-full w-full object-cover" />
+    <ThumbImg src={src} lazy className={cn("absolute inset-0 h-full w-full", wide ? "object-contain" : "object-cover")} />
   ) : (
     <span className="absolute inset-0 flex items-center justify-center bg-zinc-500/10">
       <ImageOff className="h-6 w-6 text-zinc-500" />
@@ -699,8 +705,8 @@ const PieceRow = memo(function PieceRow({ tile, work, picked, picking, carried, 
       )}
     >
       <PickBox piece={piece} picked={picked} picking={picking} onPick={onPick} />
-      <span className="relative block h-12 w-10 shrink-0 overflow-hidden rounded">
-        <Cover src={cover} />
+      <span className={cn("relative block h-12 shrink-0 overflow-hidden rounded", tile.wide ? "aspect-video" : "w-10")}>
+        <Cover src={cover} wide={tile.wide} />
       </span>
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm font-medium">{over ? "Stack into this piece" : piece.label}</span>
@@ -750,10 +756,10 @@ const PieceCard = memo(function PieceCard({ tile, work, picked, picking, carried
         className={cn(
           // skipped off screen; its size comes from its shape, so scrolling never moves the page
           "relative overflow-hidden [content-visibility:auto]",
-          wide ? "h-[calc((100cqw-0.5rem-2px)*0.625)] sm:h-[calc((100cqw-0.75rem-2px)*0.625)]" : "aspect-[4/5]",
+          wide ? "aspect-video h-[calc((100cqw-0.5rem-2px)*0.625)] sm:h-[calc((100cqw-0.75rem-2px)*0.625)]" : "aspect-[4/5]",
         )}
       >
-        <Cover src={cover} />
+        <Cover src={cover} wide={tile.wide} />
         <PickBox piece={piece} picked={picked} picking={picking} onPick={onPick} className="absolute right-1.5 top-1.5 z-10 sm:right-2 sm:top-2" />
         <div className="absolute left-1.5 top-1.5 flex flex-wrap gap-1 pr-9 sm:left-2 sm:top-2">
           <span className={cn("rounded px-1.5 py-0.5 text-[11px] font-medium", KIND_BADGE[kind])}>{KIND_LABEL[kind]}</span>

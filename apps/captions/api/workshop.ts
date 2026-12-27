@@ -103,7 +103,7 @@ import { type EditPair, chatPairs, editsFile, mergeLog, pairsOf, renderPairs } f
 import { buildLinesPrompt, parseLines } from "./lib/workshop/lines";
 import { buildAsidePrompt } from "./lib/workshop/aside";
 import { clipContext, externalLibraryRef, libraryRef } from "./library/attach";
-import { addToFinals, checkFinalsPiece, finalsCollectionId, finalsLinkedTo, finalsPieceForDescribe, inCarousel, isCarousel, joinPieces, linkFinalsPiece, notifyFinalsChanged, syncFinalsItemDescription, type FinalsPieceDescribeTarget } from "./library/finals";
+import { addToFinals, checkFinalsPiece, finalsCollectionId, finalsLinkedTo, finalsPieceForDescribe, inCarousel, joinPieces, linkFinalsPiece, notifyFinalsChanged, syncFinalsItemDescription, type FinalsPieceDescribeTarget } from "./library/finals";
 import { listEditsFromIndex } from "./editor/store-index";
 import { finalsUpload, libraryDb } from "./library/db";
 import { addRole, ensureLibrary, libraryRole } from "./library/access";
@@ -3774,7 +3774,7 @@ async function describeFinalsStandalone(
   for (const it of piece.items) {
     if (it.postDescription?.trim()) written.set(it.id, it.postDescription.trim());
   }
-  const kind: DocKind = piece.kind === "carousel" ? "carousel" : piece.kind === "ad" ? "ad" : "reel";
+  const kind: DocKind = piece.kind === "carousel" || piece.kind === "ad" || piece.kind === "youtube" ? piece.kind : "reel";
   const captionExamples = captionExamplesFor(own?.posts ?? [], [], kind);
 
   for (const item of targets) {
@@ -3928,11 +3928,12 @@ workshopLibraryApp.post("/finals/:pieceId/describe", async (c) => {
   if (piece) {
     if (!piece.items.length) return c.json({ error: "This piece has no versions yet" }, 400);
     // a carousel is one post: its description is the linked piece's main one (else its first slide's), written once
-    const carousel = isCarousel(piece.kind, piece.items);
+    const carousel = piece.kind === "carousel";
     const rawLinked = (await canWriteWorkshop(user)) ? await findWorkshopForFinals(piece, user, hintSessionId) : null;
     const linked = rawLinked && (await canWriteWorkshop(user, rawLinked.meta.projectId)) ? rawLinked : null;
     if (linked && !piece.workshopSession) {
-      await linkFinalsPiece(piece.id, linked.meta.id, linked.doc.id, user.username, finalsKindOf(linked.doc.kind));
+      // A description match only links the project. Keep the user's type, including Automatic.
+      await linkFinalsPiece(piece.id, linked.meta.id, linked.doc.id, user.username);
     }
     const existingText = (item: FinalsPieceDescribeTarget["items"][number]) =>
       item.postDescription?.trim() || (carousel ? linked?.doc.caption : linked?.doc.captions?.[item.id])?.text?.trim() || "";
@@ -4226,7 +4227,7 @@ export interface SessionFinals {
   pieces: SessionFinalPiece[];
 }
 
-/** The Finals piece kind for a Workshop doc kind: carousel, ad, reel and youtube are kept explicitly; other doc kinds stay automatic. */
+/** The Finals piece kind for a Workshop doc kind: carousel, ad, YouTube and reel are kept explicitly; other doc kinds stay automatic. */
 const finalsKindOf = (kind?: DocKind | null): LibraryPieceKind | null =>
   kind === "carousel" || kind === "ad" || kind === "reel" || kind === "youtube" ? kind : null;
 

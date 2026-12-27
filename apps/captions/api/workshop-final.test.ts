@@ -70,6 +70,19 @@ describe.skipIf(rootReplaced)("Workshop: the final video of a project", () => {
     expect(((await (await call("maker", "GET", url)).json()) as { linked: boolean }).linked).toBe(true);
   });
 
+  it("keeps the YouTube type when a Workshop video goes to Finals", async () => {
+    const s = (await (await call("maker", "POST", "/api/workshop/sessions", { title: "Tiny Acrobatics film" })).json()) as { id: string };
+    const project = `/api/workshop/sessions/${s.id}`;
+    const doc = (await (await call("maker", "POST", project + "/docs", { kind: "youtube", title: "Film", text: "Opening" })).json()) as { id: string };
+    const url = project + "/finals";
+    const { libraryId } = (await (await call("maker", "GET", url)).json()) as { libraryId: string };
+    video(libraryId, "ast_film", { width: 1920, height: 1080 });
+    const res = await call("maker", "POST", url, { assetId: "ast_film", docId: doc.id });
+    expect(res.status).toBe(200);
+    const { pieceId } = (await res.json()) as { pieceId: string };
+    expect(libraryDb().prepare("SELECT kind FROM pieces WHERE id = ?").get(pieceId)).toEqual({ kind: "youtube" });
+  });
+
   it("a carousel project's final is its slides: the ask says so, and each image goes into the one piece", async () => {
     const s = (await (await call("maker", "POST", "/api/workshop/sessions", { title: "Tiny Acrobatics carries" })).json()) as { id: string };
     expect((await call("maker", "POST", `/api/workshop/sessions/${s.id}/docs`, { kind: "carousel", title: "Slides", text: "Slide one" })).status).toBe(201);

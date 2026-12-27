@@ -540,6 +540,8 @@ export interface LibraryMade {
   needs?: string;
   /** files whose job for it failed (Retry); not counted in `missing` */
   failed?: number;
+  /** A user-facing cause beside Retry, never a raw error from a computer. */
+  failure?: string;
   /** files whose job for it was stopped (Stop, Cancel; Retry queues them); not counted in `missing` */
   stopped?: number;
   /** why the queued ones wait, when the person can change it or a computer is offline; `href`: where to change it */
@@ -584,11 +586,14 @@ export interface LibraryProgress {
   seconds: number;
   /** false when the library's Stop would take nothing off (what is left is made as a file comes in, MADE_KINDS `ready`): no Stop then */
   canStop?: boolean;
+  /** A single clip being downloaded for shot descriptions, in bytes. */
+  lookDownload?: { title: string; downloaded: number; bytes: number };
   /** jobs waiting for a key or an AI, with what to add */
   waiting: {
     step: LibraryStep;
     count: number;
     missing: string;
+    clip?: string;
     /** held back by the AI plan's usage limit */
     limit?: boolean;
     /** waits for the computer the files are on (shot descriptions of files kept on a Mac): `missing` says which */
@@ -833,6 +838,10 @@ export interface Piece {
   /** Set by hand (Type), or from the Workshop project it is linked to (a carousel whatever its slides are); null: Finals
    *  tells it by its files. */
   kind?: PieceKind | null;
+  /** Derived from the visible winner (or first item). Never written back as the user's choice. */
+  automaticKind?: PieceKind;
+  /** The winning video's shape after rotation. Absent until its dimensions are known. */
+  landscape?: boolean;
   /** The owner's picked frame (`?v=` stamped); absent or null = the automatic cover (the winner's thumbnail). */
   coverUrl?: string | null;
   /** A picked frame that waits for one of the owner's computers to make it: the line it waits with. */

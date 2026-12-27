@@ -89,8 +89,8 @@ describe("activityLines", () => {
     expect(off.running).toEqual([]);
     expect(off.waiting.map((l) => [l.icon, l.reason, l.to])).toEqual([["computer", "Take work from this server is off on Mac Studio", "/settings/devices#use-this-mac"]]);
     for (const bridge of [{ aiOn: true, device: "mac" }, { aiOn: false, device: "other" }, null]) {
-      const { running, waiting } = activityLines([waits], [], [], bridge);
-      expect([running.map((l) => l.reason), waiting]).toEqual([["Linux box is offline"], []]);
+      const { running, paused, waiting } = activityLines([waits], [], [], bridge);
+      expect([running, paused.map((l) => l.reason), waiting]).toEqual([[], ["Linux box is offline"], []]);
     }
   });
 

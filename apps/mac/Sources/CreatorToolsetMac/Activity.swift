@@ -173,7 +173,10 @@ struct PanelBody<Rows: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Note: 12 rows a part, no scrolling; the window's pages hold the rest
-            part("Running", active, top: 4)
+            let running = active.filter { $0.mark != "waits" && $0.mark != "stuck" }
+            let waiting = active.filter { $0.mark == "waits" || $0.mark == "stuck" }
+            part("Running", running, top: 4)
+            part("Waiting", waiting, top: running.isEmpty ? 4 : 10)
             part("Waiting on you", forYou, top: active.isEmpty ? 4 : 10)
             if let limit {
                 Text(limit).font(.system(size: 12, weight: .medium)).foregroundStyle(.orange)

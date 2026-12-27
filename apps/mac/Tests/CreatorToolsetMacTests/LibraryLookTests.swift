@@ -124,6 +124,47 @@ final class LibraryLookTests: XCTestCase {
         XCTAssertEqual(more, [["sheet"], ["done", "format"]])
     }
 
+    func testRestartRemovesOnlyAbandonedShotDownloads() throws {
+        let dir = testFolder("look-restart")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let stale = dir.appendingPathComponent("input-\(UUID().uuidString).mp4")
+        let active = dir.appendingPathComponent("input-\(UUID().uuidString).mp4")
+        let other = dir.appendingPathComponent("input-other.mp4")
+        try Data([1]).write(to: stale)
+        try Data([2]).write(to: other)
+        let fd = open(active.path, O_CREAT | O_RDWR | O_EXLOCK, 0o600)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        LibraryLookJob.removeAbandonedDownloads(in: dir)
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: dir.path)), [active.lastPathComponent, other.lastPathComponent])
+        close(fd)
+        LibraryLookJob.removeAbandonedDownloads(in: dir)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), [other.lastPathComponent])
+    }
+
+    func testServerVideoIsReadInJobScratchAndRemovedEvenAfterAShortDownload() async throws {
+        guard let ffmpeg = Self.ffmpeg else { throw XCTSkip("no ffmpeg on this Mac") }
+        let dir = testFolder("look-download")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let site = FakeSite()
+        let video = try Data(contentsOf: Self.clip)
+        site.bytes = { r in r.method == "GET" ? video : nil }
+        let api = DeviceAPI(base: site.url, token: "ctd_test")
+        for extra in [0, 1] {
+            let options = ["downloadBytes": String(video.count + extra), "version": "download-\(extra)", "stretches": "[[0,3],[3,6]]"]
+            let job = LibraryLookJob(api: api, step: EditorJob(id: 9, kind: libraryLookKind, options: options), folder: dir, ffmpeg: ffmpeg)
+            let end = await offMain { job.run().end }
+            if extra == 0 {
+                XCTAssertEqual(end, .done)
+                XCTAssertTrue(site.requests.contains { $0.path == "/api/devices/relay/job/library-look/9/file" && $0.method == "GET" })
+                XCTAssertTrue(site.requests.contains { String(decoding: $0.body, as: UTF8.self).contains("downloaded") })
+            } else {
+                guard case .failed(let reason) = end else { return XCTFail("a partial download must fail") }
+                XCTAssertTrue(reason.contains("incomplete"))
+            }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["download-0.json"])
+        }
+    }
+
     func testAFileThatIsGoneOrOutsideTheGivenFoldersIsNeverRead() async throws {
         let site = FakeSite()
         let given = testFolder("look-given")

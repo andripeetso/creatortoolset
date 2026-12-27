@@ -8,6 +8,7 @@ import { DESCRIBE_LABEL, whoFor } from "./describe";
 import { antigravityRoute, canWatch, watchStopped, watchModelFor, NEEDS_WATCHER, watchKey, watching, watchesToCome, watchUsdPerHour } from "./timeline";
 import { LOOK_KEY_CALLS, LOOK_LABEL, LOOK_MIN_S, MAC_WAITS, RELOOK_WAITS, SHEETS_PER_CALL } from "./shots";
 import { SHEET_STRETCHES } from "./look";
+import { lookTransfer } from "./mac-look";
 import { embedRoute } from "./embed";
 import { NeedsKey, transcribeRoute } from "./transcribe";
 import { ON_ORIGINAL } from "./blur-mirror";
@@ -797,9 +798,15 @@ export async function progress(libraryId: string, username: string): Promise<Pro
       const reason = mine ? c.reason : ownerKeeps(c.wait === "offline" && c.device ? deviceOf(c.device)?.name : undefined);
       const key = [step, c.wait, reason, c.actor, mine ? c.device : ""].join("\0");
       const same = byGroup.get(key);
-      if (same) same.count++;
-      else
+      if (same) {
+        same.count++;
+        delete same.clip;
+      } else {
+        const clip = mine && step === "look" ? db.prepare(
+          "SELECT a.title FROM jobs j JOIN asset_versions v ON v.id = j.version_id JOIN assets a ON a.id = v.asset_id WHERE j.id = ? AND v.created_by = ?",
+        ).get(id, username)?.title : undefined;
         byGroup.set(key, {
+          ...(clip ? { clip: String(clip) } : {}),
           step,
           count: 1,
           missing: reason ?? "",
@@ -811,6 +818,7 @@ export async function progress(libraryId: string, username: string): Promise<Pro
           ...(mine && c.device ? { device: c.device } : {}),
           ...(mine && c.devices ? { devices: c.devices } : {}),
         });
+      }
     }
     waiting.push(...byGroup.values());
   }
@@ -897,10 +905,12 @@ export async function progress(libraryId: string, username: string): Promise<Pro
     .all(since, libraryId, JSON.stringify([...run])) as { kind: string; done: number; failed: number; open: number }[];
   const working = db
     .prepare(
-      `SELECT j.kind, a.title FROM jobs j JOIN asset_versions v ON v.id = j.version_id JOIN assets a ON a.id = v.asset_id
+      `SELECT j.id, j.kind, a.title, v.created_by FROM jobs j JOIN asset_versions v ON v.id = j.version_id JOIN assets a ON a.id = v.asset_id
        WHERE j.library_id = ? AND j.state = 'running' AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED} ORDER BY j.started_at`,
     )
-    .all(libraryId) as { kind: string; title: string }[];
+    .all(libraryId) as { id: number; kind: string; title: string; created_by: string }[];
+  const activeLook = clips === 1 && working.find((w) => w.kind === "look" && w.created_by === username);
+  const transfer = activeLook && lookTransfer(activeLook.id);
   const stages: ProgressStage[] = [];
   const slotByKey = new Map(pluginSlots.map((s) => [s.key, s]));
   for (const [slotKey, entry] of madeRunBySlot) {
@@ -1005,5 +1015,6 @@ export async function progress(libraryId: string, username: string): Promise<Pro
     const count = step === "look" && routes.look.route === "none" ? flying.length : n;
     parts.push({ step, route, seconds: (p.seconds * count) / p.at });
   }
-  return { done, left, clips: clips + toCome, share, seconds: total(parts), canStop, waiting, stages };
+  return { done, left, clips: clips + toCome, share, seconds: total(parts), canStop, waiting, stages,
+    ...(activeLook && transfer ? { lookDownload: { title: activeLook.title, ...transfer } } : {}) };
 }

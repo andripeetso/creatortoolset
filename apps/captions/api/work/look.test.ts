@@ -3,7 +3,7 @@
 // server's own picture code, sends the signal and the sheets, and the look lane writes the lines from them. A path the
 // server names off the computer's shares is never read.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -33,7 +33,7 @@ const { stretchesOf } = await import("../library/stretches");
 const { MAC_WAITS } = await import("../library/shots");
 const { completeVisionWithFallback } = await import("../ai-vision");
 const { client } = await import("./computer");
-const { claimLook, readable, Refused } = await import("./look");
+const { claimLook, readable, Refused, sweepLookScratch } = await import("./look");
 const { balanceFile } = await import("../lib/balance");
 
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -89,7 +89,32 @@ const boxSeen = () => {
   setDeviceKinds(box.device.id, ["library-look"]);
 };
 
+function answerShots(sent: number[] = []) {
+  vi.mocked(completeVisionWithFallback).mockImplementation((async (_s: string, user: string, images: { jpegBase64: string }[], _x: unknown, parse: (t: string) => unknown) => {
+    for (const i of images) expect(Buffer.from(i.jpegBase64, "base64").subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
+    const tiles = [...user.matchAll(/(\d+) \(\d+:\d\d–\d+:\d\d\)/g)].map((m) => Number(m[1]));
+    sent.push(...tiles);
+    return { value: parse(JSON.stringify({ shots: tiles.map((n) => ({ n, text: `shot ${n}`, action: 2, clear: true, tags: ["pattern"] })) })), provider: "test" };
+  }) as never);
+}
+
 describe("a look on a Linux computer's worker", () => {
+  it("cleans interrupted downloads on restart, leaving other workers and unrelated files alone", async () => {
+    const root = path.join(dir, "data", "looks");
+    const active = `9-${process.pid}`;
+    const stopped = execFileSync(process.execPath, ["-p", "process.pid"]).toString().trim();
+    for (const name of ["8", `9-${stopped}`, active, "other"]) {
+      mkdirSync(path.join(root, name), { recursive: true });
+      writeFileSync(path.join(root, name, "input"), "partial");
+    }
+    try {
+      await sweepLookScratch();
+      expect(readdirSync(root).sort()).toEqual([active, "other"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("goes to the box the balance prefers, which reads the file where it is into the sheets the lane looks at", async () => {
     const v = await seed("ast-w-01", "moo/level-1.mp4");
     expect(job(v)).toMatchObject({ state: "needs_key", error: MAC_WAITS });
@@ -107,12 +132,7 @@ describe("a look on a Linux computer's worker", () => {
     expect(job(v).state).toBe("queued"); // its part done: back to the lane
     expect(readdirSync(path.join(dir, "data", "looks"))).toEqual([]);
     const sent: number[] = [];
-    vi.mocked(completeVisionWithFallback).mockImplementation((async (_s: string, user: string, images: { jpegBase64: string }[], _x: unknown, parse: (t: string) => unknown) => {
-      for (const i of images) expect(Buffer.from(i.jpegBase64, "base64").subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
-      const tiles = [...user.matchAll(/(\d+) \(\d+:\d\d–\d+:\d\d\)/g)].map((m) => Number(m[1]));
-      sent.push(...tiles);
-      return { value: parse(JSON.stringify({ shots: tiles.map((n) => ({ n, text: `shot ${n}`, action: 2, clear: true, tags: ["pattern"] })) })), provider: "test" };
-    }) as never);
+    answerShots(sent);
     await runLooks();
     expect(job(v)).toMatchObject({ state: "done", error: null });
     const found = stretchesOf(libraryDb(), v);
@@ -123,6 +143,80 @@ describe("a look on a Linux computer's worker", () => {
     expect(found[0]!.camera).toBe("static");
     expect(found[0]!.quality).toBeGreaterThan(0);
     expect(sent.length).toBe(found.length);
+  });
+
+  it("downloads a server-only video for its look with server work off, drops the file and returns the sheets", async () => {
+    const { blobs } = await import("../library/db");
+    const { writeServerWork } = await import("./server-work");
+    const { forgetPlaces } = await import("../library/worker");
+    const { takeMacSheets } = await import("../library/mac-look");
+    const v = await seed("ast-w-server", "moo/level-1.mp4");
+    const file = path.join(dir, "for-server.mp4");
+    copyFileSync(path.join(share, "moo", "level-1.mp4"), file);
+    const size = statSync(file).size;
+    await blobs.put("video/server", file);
+    libraryDb().prepare("UPDATE asset_versions SET source_key = 'video/server', bytes = ?, mac_path = NULL, mac_device = NULL, root = NULL, root_rel = NULL WHERE id = ?").run(size, v);
+    libraryDb().prepare("UPDATE jobs SET state = 'queued', error = NULL WHERE version_id = ? AND kind = 'look'").run(v);
+    writeServerWork({ on: false });
+    try {
+      boxSeen();
+      await runLooks();
+      expect(job(v).state).toBe("queued"); // old computers can't read a remote file
+      expect(await claimLook(c, [share])).toBe(false); // announces support
+      forgetPlaces();
+      await runLooks();
+      expect(job(v)).toMatchObject({ state: "needs_key", error: MAC_WAITS });
+      expect(await macClaim()).toBeNull(); // an old Mac still only accepts a local path
+      expect(await claimLook(c, [share])).toBe(true);
+      expect(job(v)).toMatchObject({ state: "queued", error: null });
+      expect(readdirSync(path.join(dir, "data", "looks"))).toEqual([]);
+      expect(takeMacSheets(v)?.length).toBeGreaterThan(0);
+      expect(statSync(await blobs.localCopy("video/server")).size).toBe(size);
+    } finally {
+      writeServerWork({ on: true });
+      libraryDb().prepare("DELETE FROM jobs WHERE version_id = ?").run(v);
+      forgetPlaces();
+    }
+  });
+
+  it("reclaims a parked server video when its workspace allows video work again", async () => {
+    const { blobs } = await import("../library/db");
+    const { writeServerWork, SERVER_PLACE } = await import("./server-work");
+    const { forgetPlaces } = await import("../library/worker");
+    const db = libraryDb();
+    const v = await seed("ast-w-reclaim", "moo/level-1.mp4");
+    const local = await seed("ast-w-local", "moo/level-1.mp4");
+    const file = path.join(dir, "reclaim.mp4");
+    copyFileSync(path.join(share, "moo", "level-1.mp4"), file);
+    const size = statSync(file).size;
+    await blobs.put("video/reclaim", file);
+    db.prepare("UPDATE asset_versions SET source_key = 'video/reclaim', bytes = ?, mac_path = NULL, mac_device = NULL, root = NULL, root_rel = NULL WHERE id = ?").run(size, v);
+    db.prepare("UPDATE jobs SET state = 'queued', attempts = 0, error = NULL WHERE version_id = ?").run(v);
+    setDeviceKinds(box.device.id, ["library-look", "library-look-download"]);
+    writeServerWork({ on: false });
+    try {
+      forgetPlaces();
+      await runLooks();
+      expect(job(v)).toEqual({ state: "needs_key", error: MAC_WAITS });
+      writeServerWork({ on: true, projectIds: ["other"] });
+      await runLooks();
+      expect(job(v).state).toBe("needs_key");
+      writeServerWork({ on: true });
+      writeFileSync(balanceFile("local"), JSON.stringify({ on: true, weights: { [SERVER_PLACE]: 0 } }));
+      await runLooks();
+      expect(job(v).state).toBe("needs_key");
+      writeFileSync(balanceFile("local"), "{}");
+      answerShots();
+      await runLooks();
+      expect(job(v)).toEqual({ state: "done", error: null });
+      expect(job(local)).toEqual({ state: "needs_key", error: MAC_WAITS });
+      expect(stretchesOf(db, v).some((s) => s.text?.startsWith("shot "))).toBe(true);
+    } finally {
+      db.prepare("DELETE FROM jobs WHERE version_id IN (?, ?)").run(v, local);
+      writeServerWork({ on: true });
+      writeFileSync(balanceFile("local"), JSON.stringify({ on: true, weights: { [box.device.id]: 100, [mac.device.id]: 50 } }));
+      forgetPlaces();
+    }
   });
 
   it("refuses a path off its shares, a link out of them and anything not a video, and says why", async () => {

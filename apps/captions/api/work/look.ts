@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
-import { createReadStream, realpathSync, statSync } from "node:fs";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { createReadStream, createWriteStream, realpathSync, statSync } from "node:fs";
+import { mkdir, readdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
-import { LIBRARY_LOOK_KIND, type DeviceClaim, type DeviceJob } from "../../contracts/devices";
+import { pipeline } from "node:stream/promises";
+import { LIBRARY_LOOK_KIND, LOOK_DOWNLOAD, type DeviceClaim, type DeviceJob } from "../../contracts/devices";
 import { ffmpegCommand } from "../ffmpeg-runtime";
 import { env } from "../lib/env";
 import { cameraOf, qualityOf, readPicture, SHEET_STRETCHES, stretchSheet } from "../library/look";
@@ -61,12 +62,32 @@ export function readable(p: string, roots: string[] = machineDisks().map((d) => 
 
 type Client = ReturnType<typeof client>;
 
+const lookScratch = () => path.join(env.dataDir, "looks");
+
+/** A killed worker can't run its finally block. Older workers used only the numeric job id. */
+export async function sweepLookScratch(): Promise<void> {
+  const root = lookScratch();
+  for (const entry of await readdir(root, { withFileTypes: true }).catch(() => [])) {
+    const match = /^(\d+)(?:-(\d+))?$/.exec(entry.name);
+    if (!entry.isDirectory() || !match) continue;
+    if (match[2]) {
+      try {
+        process.kill(Number(match[2]), 0); // still in use by a running worker
+        continue;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ESRCH") continue;
+      }
+    }
+    await rm(path.join(root, entry.name), { recursive: true, force: true });
+  }
+}
+
 /**
  * Claims a look waiting for this computer and makes it. True when there was one. `roots`: the shares it reads (tests).
  * A refused token throws (computer.ts Unauthorized), so the worker backs off as it does for its own claims.
  */
 export async function claimLook(c: Client, roots?: string[], signal?: AbortSignal): Promise<boolean> {
-  const job = (await claimPost<DeviceClaim>(c, "editor/claim", { kinds: [LIBRARY_LOOK_KIND] }, signal)).job;
+  const job = (await claimPost<DeviceClaim>(c, "editor/claim", { kinds: [LIBRARY_LOOK_KIND, LOOK_DOWNLOAD] }, signal)).job;
   if (job?.kind !== LIBRARY_LOOK_KIND) return false;
   await runLook(c, job, roots);
   return true;
@@ -88,11 +109,39 @@ export async function runLook(c: Client, job: DeviceJob, roots?: string[]): Prom
   };
   // the server holds the look 5 minutes without a word
   const beat = setInterval(() => void send({ beat: true }).catch(() => {}), 60_000);
-  const dir = path.join(env.dataDir, "looks", String(job.id));
+  const dir = path.join(lookScratch(), `${job.id}-${process.pid}`);
   try {
     const o = job.options ?? {};
     if (o.format !== SHEET_FORMAT) throw new Refused("The server asks for sheets this Creator Toolset does not make: update it.");
-    const src = readable(o.path ?? "", roots);
+    await mkdir(dir, { recursive: true });
+    let src: string;
+    if (o.downloadBytes !== undefined) {
+      const size = Number(o.downloadBytes);
+      if (!Number.isSafeInteger(size) || size <= 0) throw new Refused("The video size is missing.");
+      src = path.join(dir, "input");
+      let received = 0;
+      let last = Date.now();
+      try {
+        const res = await c.raw(`${base}/file`, { signal: ctl.signal });
+        if (!res.ok || !res.body) throw new Refused("The server could not send the video for shot descriptions.");
+        await pipeline(Readable.fromWeb(res.body as never), async function* (chunks) {
+          for await (const chunk of chunks) {
+            received += chunk.length;
+            if (received > size) throw new Refused("Unexpected video size.");
+            if (Date.now() - last >= 3000) {
+              last = Date.now();
+              await send({ beat: true, downloaded: received });
+            }
+            yield chunk;
+          }
+        }, createWriteStream(src, { flags: "wx" }), { signal: ctl.signal });
+        if (received !== size) throw new Refused("The video download was incomplete.");
+        await send({ beat: true, downloaded: received });
+      } catch (e) {
+        if (e instanceof Refused || e === GONE) throw e;
+        throw new Refused("Could not download the video for shot descriptions. Check the connection and free space.");
+      }
+    } else src = readable(o.path ?? "", roots);
     const p = await probe(src);
     let stretches = (JSON.parse(o.stretches || "[]") as [number, number][]).map(([a, b], seg) => ({ seg, a, b }));
     let measures: { seg: number; quality?: number; flaws?: string[]; camera?: string }[] | undefined;
@@ -111,7 +160,6 @@ export async function runLook(c: Client, job: DeviceJob, roots?: string[]): Prom
     const duration = Number(o.duration) > 0 ? Number(o.duration) : p.duration;
     const turned = p.rotation === 90 || p.rotation === 270;
     const landscape = (turned ? p.height : p.width) >= (turned ? p.width : p.height);
-    await mkdir(dir, { recursive: true });
     for (let i = 0; i < stretches.length; i += SHEET_STRETCHES) {
       const these = stretches.slice(i, i + SHEET_STRETCHES);
       const out = path.join(dir, `${i}.jpg`);

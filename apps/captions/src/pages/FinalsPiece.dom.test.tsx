@@ -92,6 +92,18 @@ afterEach(() => {
 });
 
 describe("PieceEditor interactions", () => {
+  it("matches the player to the selected version while the badge follows the winner", async () => {
+    const piece: Piece = { id: "movie", label: "Promo", collectionId: "col_f", createdBy: "owner",
+      items: [item("i1", "v1", 1, "Full"), item("i2", "v2", 2, "Short")] };
+    const cards = [{ ...card("v1", "Full"), width: 1920, height: 1080 }, { ...card("v2", "Short"), width: 1080, height: 1920 }];
+    activeRoot = createRoot(host);
+    await act(async () => activeRoot!.render(<PieceEditor libraryId="lib_tiny" piece={piece} cards={cards} onPiece={() => {}} onGone={() => {}} />));
+    expect(host.querySelector("video")?.parentElement?.style.aspectRatio).toBe("1920 / 1080");
+    await act(async () => host.querySelectorAll<HTMLButtonElement>("[data-pick]")[1]!.click());
+    expect(host.querySelector("video")?.parentElement?.style.aspectRatio).toBe("1080 / 1920");
+    expect(host.querySelector("header")?.textContent).toContain("YouTube");
+  });
+
   it("Download asks the server for the one version's file first, and says its refusal in place of saving it", async () => {
     const piece: Piece = { id: "pce_dl", label: "Promo", collectionId: "col_f", createdBy: "owner", items: [item("i1", "v1", 1, "Promo cut.mp4")] };
     const refusal = "Upload is off for this workspace.";

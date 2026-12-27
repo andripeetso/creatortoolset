@@ -16,7 +16,6 @@ import {
   notOnComputers,
   notStarted,
   notTaking,
-  onlyOnServerMember,
   notThisLibrary,
   offline,
   offInBalancing,
@@ -667,25 +666,34 @@ describe("G3 classes: waits.ts (CT-3a)", () => {
     }
     expect(notOnComputers).toBe("This server's video work is off and your computers can't do this step. Turn on Settings → Video work");
 
-    // 2) A look of a browser upload with the Mac online -> grey onlyOnServer
+    // 2) A computer that can only read paths needs an update, regardless of who administers the server.
     const vBrowser = addVersion({}); // source_key not mac:, no from_device/mac_device, no place row
     const jobBrowserLook = enqueue("lib_tiny", vBrowser, "look");
     resetWaitsForTest(Date.now() - 10 * 60_000);
     expect(status("lib_tiny").byJob.get(jobBrowserLook.id)).toEqual({
-      wait: "cannot",
-      reason: "Only the server has this clip, and its video work is off. Turn on Settings → Video work, or add the clip's folder on your Mac",
-      href: "/settings/policies",
+      wait: "set",
+      reason: "Update Creator Toolset to analyse videos stored on the server",
       actor: "tiny",
     });
-    // a member can't turn on the server's video work: told the folder fix, linked to Folders
+    // A member sees the same fix.
     const tinyUser = findUser("tiny")!;
     setRole(tinyUser, "user");
     try {
       resetWaitsForTest(Date.now() - 10 * 60_000);
-      expect(status("lib_tiny").byJob.get(jobBrowserLook.id)).toEqual({ wait: "cannot", reason: onlyOnServerMember, href: "/settings/folders", actor: "tiny" });
+      expect(status("lib_tiny").byJob.get(jobBrowserLook.id)).toMatchObject({ wait: "set", reason: "Update Creator Toolset to analyse videos stored on the server", actor: "tiny" });
     } finally {
       setRole(tinyUser, "admin");
     }
+
+    // A computer that supports temporary copies can take the same job without a local path.
+    libraryDb().prepare("UPDATE jobs SET state = 'needs_key', error = ? WHERE id = ?").run(MAC_WAITS, jobBrowserLook.id);
+    await pollWait(mac.token, { blobs: true, editor: [LIBRARY_LOOK_KIND, "library-look-download"], work: 1 });
+    resetWaitsForTest(Date.now() - 10 * 60_000);
+    expect(status("lib_tiny").byJob.get(jobBrowserLook.id)).toMatchObject({ wait: "queued", actor: "tiny" });
+    await writeBalance("tiny", { on: true, weights: {}, originals: { [mac.device.id]: false } });
+    resetWaitsForTest();
+    expect(status("lib_tiny").byJob.get(jobBrowserLook.id)).toMatchObject({ wait: "needs", reason: noOriginals("Mac Studio") });
+    await writeBalance("tiny", { on: true, weights: {}, originals: {} });
 
     // 3) A look or proxy of a mac: file whose device resolves to nothing and that is in no folder -> grey "Where the file is: not checked yet", and one log line naming the identity gap while the Mac is online
     const vEvicted = addVersion({ sourceKey: "mac:ev1", macPath: "/Users/tiny/Desktop/evicted.mov", macDevice: "dev_evicted_old" });
@@ -719,6 +727,26 @@ describe("G3 classes: waits.ts (CT-3a)", () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  it("the worker and Activity can see a server download behind 200 clips kept on another computer", async () => {
+    const { nextFor } = await import("../library/mac-look");
+    const mac = pairDevice("tiny", "Mac Studio", "0.17.6", "hw-queue");
+    const laptop = pairDevice("tiny", "Laptop", "0.17.6", "hw-away");
+    await report(mac.token, MAC_MACHINE);
+    await claimWork(mac.token, { machine: MAC_MACHINE });
+    await post(mac.token, "/api/devices/relay/editor/claim", { kinds: [LIBRARY_LOOK_KIND, "library-look-download"] });
+    notePoll(mac.device.id, Date.now());
+    for (let i = 0; i < 200; i++) {
+      const v = addVersion({ lib: "other", sourceKey: `mac:away-${i}`, macPath: `/Users/tiny/${i}.mov`, macDevice: laptop.device.id });
+      enqueue("other", v, "look");
+    }
+    const ready = enqueue("lib_tiny", addVersion({}), "look");
+    libraryDb().prepare("UPDATE jobs SET state = 'needs_key', error = ? WHERE kind = 'look'").run(MAC_WAITS);
+    expect(nextFor(mac.device.id, "tiny")).toMatchObject({ id: ready.id, download: { bytes: 1000 } });
+    since.set(ready.id, Date.now() - STUCK_MS);
+    freeSince.set(mac.device.id, Date.now() - STUCK_MS);
+    expect(status("lib_tiny").byJob.get(ready.id)).toMatchObject({ wait: "stuck", device: mac.device.id });
   });
 
   it("16. another person's job: look whose created_by is anna and actor tiny uses anna's computers; ownerKeeps wording", async () => {
@@ -1460,11 +1488,11 @@ describe("G3 classes: waits.ts (CT-3a)", () => {
     expect(off.p.left).toBe(0);
     expect(off.p.waiting).toEqual([
       { step: "files", count: 2, missing: "Mac Studio is offline", away: true, wait: "offline", reason: "Mac Studio is offline", mine: true, device: mac.device.id, devices: [mac.device.id] },
-      { step: "look", count: 1, missing: "Mac Studio is offline", away: true, wait: "offline", reason: "Mac Studio is offline", mine: true, device: mac.device.id, devices: [mac.device.id] },
+      { step: "look", count: 1, clip: vl, missing: "Mac Studio is offline", away: true, wait: "offline", reason: "Mac Studio is offline", mine: true, device: mac.device.id, devices: [mac.device.id] },
     ]);
     expect(off.rows.map((r) => [r.detail, r.reason, r.state, r.mark])).toEqual([
       ["2 files", "Mac Studio is offline", "working", "waits"],
-      ["1 shot description", "Mac Studio is offline", "working", "waits"],
+      [`Shot descriptions · ${vl}`, "Mac Studio is offline", "working", "waits"],
     ]);
     expect(off.ready).toEqual([]);
 

@@ -207,7 +207,7 @@ const STEP: Record<string, [string, string]> = {
  * The app's own rows. The Media Library: uploads, clips being prepared (a footage folder's clips still to come among
  * them), AI descriptions held back by the plan's limit (running, with the limit as the reason: nothing for the person to
  * do), steps that wait for a key or an AI (waiting on you: a few words, opening the page that gives it), and steps held
- * for one of the person's computers (`mark`: running, unless only the person can unblock them). Then edits
+ * for one of the person's computers (`mark`: Waiting, unless only the person can unblock them). Then edits
  * with a step queued or running, the other tools' running work (Content Analyzer, Video Notes, Audio Enhancer, Review,
  * Guide Builder, the assistant's captions, Workshop sources being read), then renders.
  */
@@ -219,7 +219,15 @@ export function appRows(w: AppWork): ActivityRow[] {
     const up = lib.uploading;
     if (up) add("upload", `Uploading ${count(up.files, "file")} · ${pct(up.received / Math.max(1, up.size))}`, { progress: up.received / Math.max(1, up.size) });
     const p = lib.progress;
-    if (p.left > 0) add("prepare", `Preparing ${count(p.clips, "clip")} · ${pct(p.share)}`, { progress: p.share, ...(p.canStop === false ? {} : stopAt(`/api/library/${enc(lib.id)}/stop`)) });
+    if (p.left > 0) {
+      const download = p.lookDownload;
+      const look = p.clips === 1 && p.stages?.find((s) => s.kind === "look" && s.now)?.now;
+      const progress = download ? download.downloaded / download.bytes : p.share;
+      const detail = download
+        ? `Downloading ${download.title} for shot descriptions · ${Math.ceil(download.bytes / 1e6)} MB · ${pct(progress)}`
+        : look ? `Describing shots in ${look}` : `Preparing ${count(p.clips, "clip")} · ${pct(progress)}`;
+      add("prepare", detail, { progress, ...(p.canStop === false ? {} : stopAt(`/api/library/${enc(lib.id)}/stop`)) });
+    }
     const ids = new Set<string>();
     for (const x of p.waiting) {
       const [one, many] = STEP[x.step] ?? ["file", "files"];
@@ -235,7 +243,7 @@ export function appRows(w: AppWork): ActivityRow[] {
         let id = `${mark}:${x.step}${x.device ? `:${x.device}` : ""}`;
         for (let n = 2; ids.has(id); n++) id = `${mark}:${x.step}${x.device ? `:${x.device}` : ""}:${n}`;
         ids.add(id);
-        add(id, stepCount(x), {
+        add(id, x.clip ? `Shot descriptions · ${x.clip}` : stepCount(x), {
           state: mark === "computer" ? "ready" : "working",
           href: waitingLine(x).href,
           // a group the status did not classify (an older server, beyond its window) keeps the plain line

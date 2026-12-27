@@ -362,6 +362,13 @@ describe("what's made", () => {
     d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_m', ?, 'look', 'queued', 'local')").run(look);
     stopQueued("lib_m", "timeline", "local");
     expect(job(look, "look")?.state).toBe("queued");
+    const { MAC_WAITS } = await import("./shots");
+    d.prepare("UPDATE jobs SET state = 'needs_key', error = ? WHERE version_id = ? AND kind = 'look'").run(MAC_WAITS, look);
+    expect((await libraryMade("lib_m", "local")).find((m) => m.kind === "look")!.queued).toBeGreaterThan(0);
+    stopQueued("lib_m", "look", "local");
+    expect(job(look, "look")?.state).toBe("stopped");
+    d.prepare("UPDATE jobs SET state = 'failed', error = ? WHERE version_id = ? AND kind = 'look'").run("Could not download the video for shot descriptions · private detail", look);
+    expect((await row("look")).failure).toBe("Video download failed. Check the connection and free space on your computer");
   });
 
   it("blurred copies that wait say why and where it is changed, as the slot that covers them says", async () => {

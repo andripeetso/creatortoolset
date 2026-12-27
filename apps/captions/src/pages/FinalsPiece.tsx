@@ -92,7 +92,7 @@ import {
 } from "@/lib/library";
 import { useCachedLoad } from "@/lib/local-cache";
 import { createSession, listSessions, sessionPath, type SessionRow } from "@/lib/workshop";
-import { finalsTiles, KIND_BADGE, KIND_LABEL, TYPE_CHOICES, typeOf } from "./FinalsPage";
+import { finalsTiles, KIND_BADGE, KIND_LABEL, TYPE_CHOICES, typeOf, wideVideo } from "./FinalsPage";
 import { confirmDialog } from "@/lib/dialogs";
 import { undoable } from "@/lib/undo";
 import { localOf } from "@/lib/here";
@@ -262,9 +262,9 @@ export function PieceEditor({
   // the version on show (the player, its post): the one picked in the list, else the winner
   const pick = piece.items.find((i) => i.id === pickId) ?? cover;
   const pickVersion = pick?.versionId ?? null;
-  const pickIsVideo = pickVersion ? byVersion.get(pickVersion)?.kind !== "image" : false;
   const pickCard = pickVersion ? byVersion.get(pickVersion) : undefined;
-  const wide = kind !== "carousel" && (pickCard?.width ?? 0) > (pickCard?.height ?? 0);
+  const pickIsVideo = !!pickVersion && pickCard?.kind !== "image";
+  const wide = pickIsVideo && wideVideo(pickCard, kind);
   // a video this computer has plays from it (lib/play-here.ts): its original or cached proxy, as the library's player
   const play = usePlayFrom(`/api/library/media/${pickVersion}/play`, pickVersion ? () => localOf(libraryId, pickVersion) : undefined);
 
@@ -689,7 +689,7 @@ export function PieceEditor({
             <div
               key={pickVersion}
               className="relative mx-auto max-h-[55dvh] w-full overflow-hidden rounded-lg bg-black"
-              style={{ aspectRatio: pickCard?.width && pickCard.height ? `${pickCard.width} / ${pickCard.height}` : "9 / 16" }}
+              style={{ aspectRatio: pickCard?.width && pickCard.height ? `${pickCard.width} / ${pickCard.height}` : wide ? "16 / 9" : "9 / 16" }}
             >
               <ThumbImg src={thumbOf(pickVersion, byVersion)!} className="absolute inset-0 h-full w-full object-contain" />
               {pickIsVideo ? (

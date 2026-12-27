@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { MadeVoice, VoicesView } from "../../contracts/editor";
+import { VOICE_LIMITS } from "../../contracts/voice-direction";
 import { ACTION_NEEDED } from "../../contracts/library";
 
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "editor-voice-"));
@@ -40,6 +41,7 @@ const read = async <T = { error: string }>(r: Response | Promise<Response>): Pro
 /** ElevenLabs as the docs describe it: the voice list (v2) and text to speech (v1, audio bytes back). Every call is kept. */
 const calls: { url: string; key: string; body?: unknown }[] = [];
 let speech: () => Response = () => new Response(new Uint8Array([0x49, 0x44, 0x33, calls.length]), { headers: { "content-type": "audio/mpeg" } });
+const professionalVoice = "vTXE4HycltDRUu5VX8bb";
 let lookupStatus = 200;
 const elevenLabs = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
   const url = String(input);
@@ -64,7 +66,7 @@ const elevenLabs = vi.fn(async (input: string | URL | Request, init?: RequestIni
   }
   if (url.includes("/v1/voices/vTXE4HycltDRUu5VX8bb")) {
     if (lookupStatus !== 200) return Response.json({ detail: { message: "refused" } }, { status: lookupStatus });
-    return Response.json({ voice_id: "vTXE4HycltDRUu5VX8bb", name: "Mateo", category: "professional", labels: { accent: "polish" } });
+    return Response.json({ voice_id: professionalVoice, name: "Mateo", category: "professional", labels: { accent: "polish" } });
   }
   if (url.includes("/v1/voices/")) {
     return Response.json({ detail: { status: "voice_not_found", message: "Voice not found" } }, { status: 404 });
@@ -183,7 +185,7 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
 
   it("rejects invalid directions before a provider call and empty audio before import", async () => {
     for (const bad of [{ clone_strength: -0.1 }, { clone_strength: 1.3 }, { clone_strength: "1" }, { stability: 1.3 }, { stability: -0.1 }, { stability: "high" }, { next_text: 7 }, { previous_text: "a".repeat(5001) }]) {
-      expect((await read(call("jordan", "POST", "/api/editor/voice", { text: "Hello", voice: "Sam", ...bad }))).status).toBe(400);
+      expect((await read(call("jordan", "POST", "/api/editor/voice", { text: "Hello", voice: professionalVoice, ...bad }))).status).toBe(400);
     }
     expect(calls).toHaveLength(0);
     speech = () => new Response(null);
@@ -194,7 +196,7 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     speech = () => Response.json({ audio_base64: Buffer.from([73, 68, 51, calls.length]).toString("base64"),
       alignment: { characters: ["G", "o", " ", "on"], character_start_times_seconds: [0, 0.1, 0.2, 0.6], character_end_times_seconds: [0.1, 0.2, 0.6, 0.9] } });
     const make = (options = {}, user = "jordan") => read<MadeVoice>(call(user, "POST", "/api/editor/voice", {
-      text: "Go on", voice: "Jordan", timestamps: true, reuse: true, ...options,
+      text: "Go on", voice: professionalVoice, timestamps: true, reuse: true, ...options,
     }));
     const first = (await make()).body;
     expect(calls.at(-1)?.url).toMatch(/with-timestamps$/);
@@ -380,21 +382,24 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     expect(planned.value).toMatchObject({ take: { text: "Chapter 1: Warm up\nRoll the mat out." }, warnings: [expect.stringContaining("headings")] });
     expect(calls.some((c) => c.url.includes("text-to-speech"))).toBe(false);
     const context = { previous_text: "Ready?", next_text: "Then step forward." };
-    const made = await tool("voice_make", { text: "Roll the mat out.", voice: "Sam", name: "Tiny Acrobatics mat", stability: 0, clone_strength: 0.5, ...context });
+    const made = await tool("voice_make", { text: "Roll the mat out.", voice: professionalVoice, name: "Tiny Acrobatics mat", stability: 0, clone_strength: 0.5, ...context });
     expect(calls.find(c => c.url.includes("text-to-speech"))?.body).toEqual({
       model_id: "eleven_v4", text: "Roll the mat out.", voice_settings: { stability: 0, clone_strength: 0.5 }, ...context,
     });
-    expect(made.value?.voice_id).toBe("v_stock");
+    expect(made.value?.voice_id).toBe(professionalVoice);
     expect(made.error).toBe(false);
-    expect(made.value).toMatchObject({ name: "Tiny Acrobatics mat", voice: "Sam", next: expect.stringContaining("editor_create") });
+    expect(made.value).toMatchObject({ name: "Tiny Acrobatics mat", voice: "Mateo", next: expect.stringContaining("editor_create") });
     expect(made.value!.link).toMatch(/\/library\?library=[^&]+&asset=[^&]+$/);
-    expect(calls.find((c) => c.url.includes("text-to-speech"))).toMatchObject({ url: "https://api.elevenlabs.io/v1/text-to-speech/v_stock", key: "robins-own" });
-    // a shared voice id returned by voice_list works directly in voice_make without hardcoding
-    calls.length = 0;
-    const fromLibrary = await tool("voice_make", { text: "Step right up.", voice: "vTXE4HycltDRUu5VX8bb" });
-    expect(fromLibrary.error).toBe(false);
-    expect(fromLibrary.value).toMatchObject({ voice: "Mateo", voice_id: "vTXE4HycltDRUu5VX8bb" });
-    expect(calls.find((c) => c.url.includes("text-to-speech"))).toMatchObject({ url: "https://api.elevenlabs.io/v1/text-to-speech/vTXE4HycltDRUu5VX8bb" });
+    expect(calls.find((c) => c.url.includes("text-to-speech"))).toMatchObject({ url: `https://api.elevenlabs.io/v1/text-to-speech/${professionalVoice}`, key: "robins-own" });
+    // Each setting must also work on its own, including an explicit zero.
+    for (const setting of Object.keys(VOICE_LIMITS)) {
+      for (const value of [0, 1]) {
+        calls.length = 0;
+        const take = await tool("voice_make", { text: "Step right up.", voice: professionalVoice, [setting]: value });
+        expect(take.value).toMatchObject({ voice: "Mateo", voice_id: professionalVoice });
+        expect(calls.find(c => c.url.includes("text-to-speech"))?.body).toMatchObject({ voice_settings: { [setting]: value } });
+      }
+    }
     const repeat = await tool("voice_make", { text: "One more line." });
     expect(repeat.value).toMatchObject({ voice: "Mateo", voice_id: "vTXE4HycltDRUu5VX8bb" });
     const picker = await read<VoicesView>(call("robin", "GET", "/api/editor/voice"));

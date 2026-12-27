@@ -27,6 +27,7 @@ import { macAtLeast } from "../../contracts/voice";
 import { MAC_WORK_SINCE, WORK_MIN, WORK_V, type LibraryPackage, type LibraryResult, type LibraryTranscript, type WorkFile } from "../../contracts/work";
 import { computers, either, fileFor, foldersForDevice, foldersOf, ONLINE_MS, type FileRow } from "../editor/reach";
 import { folderFor } from "../lib/storage";
+import { clearMissedLocal, missedOn, noteMissedLocal } from "./missed-local";
 import { allowsLibrary, claimsFresh, mayClaim, offOf, readBalanceSync, takesOriginals, type WorkerSeen } from "../lib/balance";
 import { canClaimFor, deviceForToken, deviceOf, devicesForActor, isOnline, isSharedDevice, isThisMachine, setDeviceWork, touchDevice } from "../lib/devices";
 import { env } from "../lib/env";
@@ -180,28 +181,6 @@ lookReach.at = (device, r, folders) => {
   return f && "path" in f ? f.path : null;
 };
 
-/** Computers that just failed to find a job's local file on disk (job id → device id → at): skipped for 10 min so another peer with the file takes it instead of looping. */
-const MISSED_MS = 10 * 60_000;
-const missedLocal = new Map<number, Map<string, number>>();
-const missedOn = (jobId: number | undefined, deviceId: string, now = Date.now()): boolean => {
-  if (!jobId) return false;
-  const m = missedLocal.get(jobId);
-  const at = m?.get(deviceId);
-  if (at === undefined) return false;
-  if (now - at <= MISSED_MS) return true;
-  m!.delete(deviceId);
-  if (!m!.size) missedLocal.delete(jobId);
-  return false;
-};
-const noteMissedLocal = (jobId: number, deviceId: string, now = Date.now()): void => {
-  for (const [id, m] of missedLocal) {
-    for (const [dev, at] of m) if (now - at > MISSED_MS) m.delete(dev);
-    if (!m.size) missedLocal.delete(id);
-  }
-  let m = missedLocal.get(jobId);
-  if (!m) missedLocal.set(jobId, (m = new Map()));
-  m.set(deviceId, now);
-};
 const isMissingLocalError = (err: string): boolean =>
   err.includes("is not on this computer") || err.includes("is not a media file on a share this computer reads");
 
@@ -908,7 +887,7 @@ export async function applyLibraryResult(jobId: number, deviceId: string, r: Lib
       libraryChanged(job.library_id);
       return "done";
     }
-    missedLocal.delete(job.id);
+    clearMissedLocal(job.id);
     finishJob(db, job.id, true, undefined, Date.now(), "jobs", job.claim_id);
     try {
       recordJobEstimateSamples(db, job, sink?.byLabel);
@@ -944,7 +923,7 @@ function failLibrary(job: JobRow, error: string): true {
   void rm(incomingFor(job), { recursive: true, force: true }); // what it sent (a description's stills): not kept past the try
   finishJob(db, job.id, false, error, Date.now(), "jobs", job.claim_id);
   const after = db.prepare("SELECT state FROM jobs WHERE id = ?").get(job.id) as { state: string } | undefined; // gone when the clip was removed meanwhile
-  if (!after || after.state === "failed") missedLocal.delete(job.id);
+  if (!after || after.state === "failed") clearMissedLocal(job.id);
   if (after?.state === "failed" && (job.kind === "send" || job.kind === "proxy")) {
     db.prepare(`UPDATE asset_versions SET state = 'failed' WHERE id = ?${job.kind === "send" ? " AND state != 'ready'" : ""}`).run(job.version_id);
   }

@@ -1,4 +1,4 @@
-// Shot descriptions of a Media Library file that stays on this Mac, nothing of it uploaded (the server's
+// Shot descriptions of a Media Library file on this Mac or temporarily downloaded from the server (the server's
 // api/library/mac-look.ts, its device job "library-look"). The server asks the Mac the file is on when its look waits
 // for it, one at a time. The claim's options: path (the file on this Mac), version (its library version), duration
 // (seconds), format (the sheets' format) and stretches (JSON [[a, b], …]; [] when the picture is still to be read).
@@ -44,6 +44,22 @@ struct LibraryLookJob {
     var granted: [String] = []
     /// the cut model for the picture read (CutModel.swift), nil: the server measures the cuts
     var cuts: () -> CutModel? = { CutModel.shared() }
+    /// The app supplies its selected Download location. Tests keep all files in the fixture's scratch folder.
+    var downloadFolder: (() throws -> URL)?
+
+    /// A crash releases the file lock even when the job never reaches its cleanup.
+    static func removeAbandonedDownloads(in folder: URL) {
+        let fm = FileManager.default
+        for file in (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [] {
+            let name = file.lastPathComponent
+            guard name.hasPrefix("input-"), name.hasSuffix(".mp4"),
+                  UUID(uuidString: String(name.dropFirst(6).dropLast(4))) != nil else { continue }
+            let fd = open(file.path, O_RDONLY | O_EXLOCK | O_NONBLOCK | O_NOFOLLOW)
+            guard fd >= 0 else { continue } // a running download holds its lock
+            defer { close(fd) }
+            unlink(file.path)
+        }
+    }
 
     /// What this Mac keeps of a version: the stretches its sheets show, and the sheets.
     struct Kept: Codable, Equatable {
@@ -71,6 +87,42 @@ struct LibraryLookJob {
             var kept = Self.load(file)
             let same = { kept?.format == LookSheets.format && kept?.stretches == stretches }
             let beat = Beat(api: api, path: base, stopped: stopped)
+            let watch = Double(step.options["watch"] ?? "") ?? 0
+            let download = step.options["downloadBytes"] != nil && (stretches.isEmpty || !same() || watch > 0)
+            let scratch = download ? try downloadFolder?() ?? folder : folder
+            let temporary = scratch.appendingPathComponent("input-\(UUID().uuidString).mp4")
+            var inputLock: Int32 = -1
+            defer {
+                if inputLock >= 0 {
+                    try? FileManager.default.removeItem(at: temporary)
+                    close(inputLock)
+                }
+            }
+            if download {
+                guard let size = Int64(step.options["downloadBytes"] ?? ""), size > 0 else {
+                    throw LibraryLookRefused(why: "The video size is missing.")
+                }
+                try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+                Self.removeAbandonedDownloads(in: scratch)
+                inputLock = open(temporary.path, O_RDWR | O_CREAT | O_EXCL | O_EXLOCK | O_NONBLOCK, 0o600)
+                guard inputLock >= 0 else { throw LibraryLookRefused(why: "Could not create a temporary video in the Download location.") }
+                if let free = ProxyCacheMove.freeSpace(scratch), free < size {
+                    throw LibraryLookRefused(why: "Not enough space in the Download location for shot descriptions.")
+                }
+                let input = EditorJob(id: step.id, kind: libraryLookKind, options: ["url": "\(base)/file"])
+                let copy = LibraryCopyJob(api: api, step: input)
+                do {
+                    let got = try copy.fetch(into: temporary, size: size, paths: [], progress: { count in
+                        guard count <= size else { throw LibraryLookRefused(why: "Unexpected video size.") }
+                        try beat.progress(count, total: size)
+                    }, halt: stopped)
+                    guard got.size == size else { throw LibraryLookRefused(why: "The video download was incomplete.") }
+                } catch is LookGone { throw LookGone() }
+                catch {
+                    if stopped() { throw LookGone() }
+                    throw LibraryLookRefused(why: "Could not download the video for shot descriptions. \(error.localizedDescription)")
+                }
+            }
             // the sheets this Mac kept show the stretches the server has: sent again, the video unread
             if stretches.isEmpty || !same() {
                 guard let ffmpeg else {
@@ -78,12 +130,16 @@ struct LibraryLookJob {
                 }
                 let path = step.options["path"] ?? ""
                 let src: URL
-                switch MediaFiles.gate(path, granted: granted) {
-                case .file(let real, _): src = URL(fileURLWithPath: real)
-                case .status(404): throw LibraryLookRefused(why: "The file is not on this Mac at \(path).")
-                case .status(415): throw LibraryLookRefused(why: "\(path) is not a video this Mac reads.")
-                case .diskAway(let disk): throw LibraryLookRefused(why: "\(disk) isn't connected")
-                case .status: throw LibraryLookRefused(why: "\(path) is not in a folder Creator Toolset was given on this Mac (dropped on its window or chosen).")
+                if download {
+                    src = temporary
+                } else {
+                    switch MediaFiles.gate(path, granted: granted) {
+                    case .file(let real, _): src = URL(fileURLWithPath: real)
+                    case .status(404): throw LibraryLookRefused(why: "The file is not on this Mac at \(path).")
+                    case .status(415): throw LibraryLookRefused(why: "\(path) is not a video this Mac reads.")
+                    case .diskAway(let disk): throw LibraryLookRefused(why: "\(disk) isn't connected")
+                    case .status: throw LibraryLookRefused(why: "\(path) is not in a folder Creator Toolset was given on this Mac (dropped on its window or chosen).")
+                    }
                 }
                 let reading = stretches.isEmpty
                 let opened = try waitAsync { try await LookPicture.open(src, reading: reading) }
@@ -104,13 +160,18 @@ struct LibraryLookJob {
                 if stopped() { throw LookGone() }
                 try send(base, ["sheet": ["segs": sheet.segs, "jpeg": sheet.jpeg, "ph": sheet.ph]], timeout: 120)
             }
-            if let fps = Double(step.options["watch"] ?? ""), fps > 0, let ffmpeg,
-               case .file(let real, _) = MediaFiles.gate(step.options["path"] ?? "", granted: granted) {
+            let watchSource: URL? = {
+                guard watch > 0 else { return nil }
+                if download { return temporary }
+                guard case .file(let real, _) = MediaFiles.gate(step.options["path"] ?? "", granted: granted) else { return nil }
+                return URL(fileURLWithPath: real)
+            }()
+            if let src = watchSource, let ffmpeg {
                 let copy = folder.appendingPathComponent("\(version).watch.mp4")
                 defer { try? FileManager.default.removeItem(at: copy) }
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 do {
-                    try Self.watchCopy(ffmpeg: ffmpeg, src: URL(fileURLWithPath: real), fps: fps, out: copy, beat: beat.check)
+                    try Self.watchCopy(ffmpeg: ffmpeg, src: src, fps: watch, out: copy, beat: beat.check)
                 } catch is LookGone {
                     throw LookGone()
                 } catch {
@@ -252,6 +313,14 @@ private final class Beat: @unchecked Sendable {
         self.api = api
         self.path = path
         self.stopped = stopped
+    }
+
+    func progress(_ bytes: Int64, total: Int64) throws {
+        if stopped() { throw LookGone() }
+        guard bytes == total || Date().timeIntervalSince(last) >= 3 else { return }
+        last = Date()
+        let reply = try api.call("POST", path, ["beat": true, "downloaded": bytes], tries: 3)
+        if reply.status == 404 || reply.status == 401 { throw LookGone() }
     }
 
     func check() throws {

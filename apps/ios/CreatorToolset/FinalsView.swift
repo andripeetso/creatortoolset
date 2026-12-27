@@ -24,8 +24,10 @@ struct Piece: Decodable, Identifiable, Hashable {
     let label: String
     let items: [Item]
     let coverUrl: String?
-    /// "carousel" when its Workshop project is one; nil: told by its files
+    /// An explicit choice takes precedence over the type inferred from visible versions.
     let kind: String?
+    let automaticKind: String?
+    let landscape: Bool?
 
     /// The winner, else the first version the library holds.
     var main: Item? { items.first { $0.winner && $0.versionId != nil } ?? items.first { $0.versionId != nil } }
@@ -100,6 +102,7 @@ struct FinalsData: Codable, Equatable {
         @FlexID var id: String
         let title: String
         let kind: String?
+        var landscape: Bool?
         let folderId: FlexID?
         let winnerClipId: FlexID?
         let hasCover: FlexBool?
@@ -171,7 +174,8 @@ extension FinalsData {
     init(core pieces: [ToolsetFinalsPiece]) {
         folders = []
         stacks = pieces.map { piece in
-            Piece(id: piece.id, title: piece.label, kind: piece.kind, folderId: nil,
+            Piece(id: piece.id, title: piece.label, kind: piece.kind ?? piece.automaticKind,
+                  landscape: piece.landscape, folderId: nil,
                   winnerClipId: piece.main?.versionId.map(FlexID.init(wrappedValue:)), hasCover: nil,
                   coverUrl: piece.coverUrl, createdAt: nil, updatedAt: nil,
                   versions: piece.items.compactMap { item in
@@ -228,19 +232,33 @@ struct FlexBool: Codable, Hashable {
 
 extension FinalsData.Piece {
     enum Kind: String, CaseIterable, Identifiable {
-        case reel, carousel, story
+        case reel, youtube, carousel, story, ad, other
         var id: String { rawValue }
-        var label: String { rawValue.capitalized }
-        var plural: String { rawValue == "story" ? "Stories" : rawValue.capitalized + "s" }
+        var label: String { self == .youtube ? "YouTube" : rawValue.capitalized }
+        var plural: String { self == .youtube ? label : self == .story ? "Stories" : label + "s" }
     }
 
-    var type: Kind? { kind.flatMap(Kind.init(rawValue:)) }
+    var type: Kind? { kind.flatMap(Kind.init(rawValue:)) ?? (kind == nil && wideVideo == true ? .youtube : nil) }
+
+    /// The core library supplies the rotated shape. A plug-in may supply only the version dimensions.
+    private var wideVideo: Bool? {
+        if let landscape { return landscape }
+        guard let video = winningVersion, !video.isImage,
+              let width = video.width, let height = video.height, width > 0, height > 0 else { return nil }
+        return width > height
+    }
+
+    var wideCover: Bool { type != .carousel && (wideVideo ?? (type == .youtube)) }
+
+    private var winningVersion: FinalsData.Version? {
+        versions.first { $0.clipId == winnerClipId?.wrappedValue } ?? versions.last
+    }
     var folder: String? { folderId?.wrappedValue }
 
     /// A carousel starts with its first slide; else the chosen version, else the newest.
     var cover: FinalsData.Version? {
         if type == .carousel { return slides.first }
-        return versions.first { $0.clipId == winnerClipId?.wrappedValue } ?? versions.last
+        return winningVersion
     }
 
     var slides: [FinalsData.Version] {
@@ -702,7 +720,6 @@ struct FinalsView: View {
 
     private var filters: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // a list whose pieces have no kind (the core library's) has no kind to pick
             if let counts = model.catalog?.counts, !counts.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -785,8 +802,8 @@ struct FinalCell: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             Color.clear
-                .aspectRatio(4 / 5, contentMode: .fit)
-                .overlay { ToolsetImage(path: piece.coverPath, maxPixels: 360, api: api) }
+                .aspectRatio(piece.wideCover ? 16 / 9 : 4 / 5, contentMode: .fit)
+                .overlay { ToolsetImage(path: piece.coverPath, maxPixels: 360, contentMode: piece.wideCover ? .fit : .fill, api: api) }
                 .overlay(alignment: .bottomLeading) {
                     HStack(spacing: 4) {
                         if piece.versions.count > 1 {

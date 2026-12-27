@@ -181,7 +181,7 @@ const exportHref = (j: ExportJob) => (j.projectId ? `/captions?project=${encodeU
 const exportFmt = (j: ExportJob) => FORMAT_LABELS[j.format] ?? j.format;
 
 /**
- * The list's parts. Running: the server's working rows, any in-window screen recording export, active exports, and
+ * The list's parts. Waiting: work held for a computer. Running: active work, any in-window screen recording export, exports and
  * Workshop replies being written. Waiting on you: videos to review, edits that failed or need a key, failed exports,
  * Workshop replies you haven't read, then the server's ready rows. Exports: finished exports still ready to download
  * or send to the Media Library. A row with buttons is the menu bar's own (they start and stop things on the Mac): it is
@@ -196,7 +196,7 @@ export function activityLines(
   screenExport?: ScreenExportJob | null,
   exportJobs: ExportJob[] = [],
   exportOpts?: ExportLineOpts,
-): { running: Line[]; waiting: Line[]; exports: Line[] } {
+): { running: Line[]; paused: Line[]; waiting: Line[]; exports: Line[] } {
   const exportIds = new Set(exportJobs.map((j) => `export:${j.id}`));
   const rows = server
     .filter((r) => !r.actions?.length && !exportIds.has(r.id))
@@ -288,9 +288,10 @@ export function activityLines(
     running: [
       ...screenLine,
       ...activeExportLines,
-      ...rows.filter((r) => r.state === "working").map((r) => line(r, "running")),
+      ...rows.filter((r) => r.state === "working" && r.mark !== "waits" && r.mark !== "stuck").map((r) => line(r, "running")),
       ...sessions.filter((s) => s.working).map((s) => session(s, "Content Workshop · writing a reply", "running")),
     ],
+    paused: rows.filter((r) => r.state === "working" && (r.mark === "waits" || r.mark === "stuck")).map((r) => line(r, "waits")),
     waiting: [
       ...todo.map((t): Line => ({ key: t.key, to: t.to, title: t.text, detail: "", icon: t.icon, ...(t.asset ? { asset: t.asset } : {}), ...choicesIn(t.choices, t), ...wsOf(t) })),
       ...failedExportLines,
@@ -474,7 +475,7 @@ function ActivityButton({ me, compact }: { me: Me; compact: boolean }) {
     );
   };
 
-  const { running, waiting, exports: readyExports } = activityLines(
+  const { running, paused, waiting, exports: readyExports } = activityLines(
     server.data ?? [],
     canUse(me, "workshop") ? sessions : [],
     todoRows(edits, assets, canChange(me, "editor")),
@@ -495,6 +496,7 @@ function ActivityButton({ me, compact }: { me: Me; compact: boolean }) {
   const label = [
     "Activity",
     running.length && `${running.length} running`,
+    paused.length && `${paused.length} waiting`,
     waiting.length && `${waiting.length} waiting on you`,
     readyExports.length && `${readyExports.length} export${readyExports.length === 1 ? "" : "s"} ready`,
   ].filter(Boolean).join(", ");
@@ -561,11 +563,12 @@ function ActivityButton({ me, compact }: { me: Me; compact: boolean }) {
       <PopoverContent align="end" collisionPadding={12} className="w-96 max-w-[calc(100vw-24px)] p-0">
         <p className="border-b px-3 py-2 text-sm font-medium">Activity</p>
         <div className="max-h-96 overflow-y-scroll pb-1">
-          {!running.length && !waiting.length && !readyExports.length && (
+          {!running.length && !paused.length && !waiting.length && !readyExports.length && (
             <p className="px-3 py-8 text-center text-xs text-muted-foreground">No activity</p>
           )}
           {/* a plain browser is for viewing: the rows are there, their mutation buttons are not */}
           <Part label="Running" lines={running} onChoice={actChoice} onFollow={close} />
+          <Part label="Waiting" lines={paused} onChoice={actChoice} onFollow={close} />
           <Part
             label="Waiting on you"
             lines={waiting}

@@ -71,6 +71,41 @@ describe("Finals pieces", () => {
     expect(finalsTiles([reel], [card("a", { width: 1080, height: 1920 })], false)[0]).toMatchObject({ kind: "reel", wide: false });
   });
 
+  it("uses the winner's orientation and keeps layout independent of the chosen type", () => {
+    const wide = card("wide", { width: 1920, height: 1080 });
+    const tall = card("tall", { width: 1080, height: 1920 });
+    const movie = piece("movie", [item("v-tall"), item("v-wide", { winner: true })]);
+    const tiles = finalsTiles([
+      movie, { ...movie, kind: "other" }, { ...movie, kind: "ad" }, { ...movie, kind: "carousel" },
+      { ...piece("short", [item("v-tall")]), kind: "youtube" }, { ...reel, kind: "youtube" },
+    ], [wide, tall, ...cards], false);
+    expect(tiles.map((t) => [t.kind, t.wide])).toEqual([
+      ["youtube", true], ["other", true], ["ad", true], ["carousel", false], ["youtube", false], ["youtube", true],
+    ]);
+  });
+
+  it("keeps the wide winner when only the portrait alternative matches a filter", () => {
+    const movie: Piece = { ...piece("movie", [item("v-short"), item("v-wide", { winner: true })]), automaticKind: "youtube", landscape: true };
+    const matched = [card("short", { width: 1080, height: 1920 })];
+    const tiles = finalsTiles([movie, { ...movie, kind: "other" }, reel], matched, true);
+    expect(tiles.map(({ kind, wide }) => [kind, wide])).toEqual([["youtube", true], ["other", true]]);
+    expect(tiles[0]?.cover).toBe("/api/library/media/v-wide/thumb");
+  });
+
+  it("shows a YouTube filter and an uncropped two-column preview alongside a reel", () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <FinalsView hasFinals pieces={[reel, piece("movie", [item("v-wide")])]}
+          cards={[...cards, card("wide", { width: 3840, height: 2160 })]} picked={{}} onFacets={() => {}} />
+      </MemoryRouter>,
+    );
+    expect(html.match(/>YouTube</g)).toHaveLength(2);
+    expect(html.match(/col-span-2/g)).toHaveLength(1);
+    expect(html).toContain("aspect-video");
+    expect(html).toContain("object-contain");
+    expect(html).toContain("aspect-[4/5]");
+  });
+
   it("a type set by hand wins over the files: a video set as Other, two pictures set as a Reel", () => {
     const shots = { ...piece("shots", [item("v-b"), item("v-b2")]), kind: "reel" as const };
     const set = finalsTiles([{ ...reel, kind: "other" }, shots], [...cards, card("b2", { kind: "image" })], false);

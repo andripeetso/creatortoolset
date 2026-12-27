@@ -36,7 +36,8 @@ import { folderListJob } from "./lib/folder-list";
 import { folderImportJob } from "./lib/folder-import";
 import { browseOn, folderBrowseJob } from "./lib/folder-browse";
 import { checkComputer, helperCheckJob } from "./lib/helper-check";
-import { lookSheetsClaim, macLookJob } from "./library/mac-look";
+import { lookFile, lookSheetsClaim, macLookJob } from "./library/mac-look";
+import { LOOK_DOWNLOAD } from "../contracts/devices";
 import { copyFile, copyJob, copyRelayIn } from "./library/copies";
 import { env } from "./lib/env";
 import { workWaits } from "./work/place";
@@ -213,7 +214,8 @@ async function declared(d: Device, kinds: string[]): Promise<string[]> {
   const granted = kinds.includes(RESOLVE_KIND) && (await resolveGranted(d.owner));
   const plugin = new Set(deviceJobs().map((j) => j.kind));
   const claimable = [...claimableBy(kinds).filter((k) => k !== RESOLVE_KIND || granted), ...kinds.filter((k) => k === CUTOUT_KIND || k === SPLIT_KIND || k === TRANSCRIBE_KIND || k === ANIMATOR_APP_KIND || plugin.has(k))];
-  setDeviceKinds(d.id, claimable);
+  // A capability, not a separate job. Keep it for placement without claiming an editor step under its name.
+  setDeviceKinds(d.id, claimable.includes(LIBRARY_LOOK_KIND) && kinds.includes(LOOK_DOWNLOAD) ? [...claimable, LOOK_DOWNLOAD] : claimable);
   return balancedKinds(d, claimable);
 }
 /**
@@ -338,6 +340,13 @@ devicesApp.get("/relay/job/:kind/:id", async (c) => {
   if (!d) return c.json({ error: "Unauthorized" }, 401);
   const input = await slotOf(c)?.input(d.id, jobId(c));
   return input ? new Response(Readable.toWeb(createReadStream(input.file)) as ReadableStream, { headers: { "content-type": input.type } }) : c.json({ error: "Not found" }, 404);
+});
+// Read-only, like a library copy. Never send a server file for a local-path claim.
+devicesApp.get(`/relay/job/${LIBRARY_LOOK_KIND}/:id/file`, async (c) => {
+  const d = deviceCaller(c);
+  if (!d) return c.json({ error: "Unauthorized" }, 401);
+  const key = await lookFile(d.id, jobId(c));
+  return key ? serveBlob(c, key, "application/octet-stream") : c.json({ error: "Not found" }, 404);
 });
 // a copy's file (library/copies.ts): the stored original, Range allowed, only to the computer that holds the job
 devicesApp.get(`/relay/job/${COPY_KIND}/:id/file`, async (c) => {

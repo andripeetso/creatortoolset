@@ -67,6 +67,39 @@ final class FinalsTests: XCTestCase {
         WorkshopSession(id: id, title: title, status: status, kinds: kinds, projectName: nil, updatedAt: 0, posted: nil)
     }
 
+    func testYouTubeHasItsOwnBadgeAndFilter() throws {
+        let kind = try XCTUnwrap(FinalsData.Piece.Kind(rawValue: "youtube"))
+        XCTAssertEqual(kind.label, "YouTube")
+        XCTAssertEqual(kind.plural, "YouTube")
+    }
+
+    func testAutomaticAndExplicitTypesUseTheVisibleWinnersShape() throws {
+        let json = #"""
+        [
+          {"id":"a","label":"Film","automaticKind":"youtube","landscape":true,"items":[{"id":"1","versionId":"v1","winner":true}]},
+          {"id":"b","label":"Promo","kind":"ad","automaticKind":"youtube","landscape":true,"items":[{"id":"2","versionId":"v2","winner":true}]},
+          {"id":"c","label":"Short","kind":"youtube","automaticKind":"reel","landscape":false,"items":[{"id":"3","versionId":"v3","winner":true}]}
+        ]
+        """#
+        let data = FinalsData(core: try JSONDecoder().decode([Piece].self, from: Data(json.utf8)))
+        XCTAssertEqual(data.stacks.map(\.summary), ["YouTube", "Ad", "YouTube"])
+        XCTAssertEqual(data.stacks.map(\.wideCover), [true, true, false])
+        let catalog = FinalsCatalog(data)
+        XCTAssertEqual(catalog.counts[.youtube], 2)
+        XCTAssertEqual(catalog.matching(query: "", kind: .youtube, folder: nil).flatMap(\.pieces).map(\.id), ["a", "c"])
+    }
+
+    func testPluginUsesTheWinningVideosDimensionsForItsThumbnail() throws {
+        let json = #"""
+        {"id":"a","title":"Film","winner_clip_id":"1","versions":[
+          {"clip_id":"1","width":1920,"height":1080},{"clip_id":"2","width":1080,"height":1920}
+        ]}
+        """#
+        let film = try ToolsetAPI.snake.decode(FinalsData.Piece.self, from: Data(json.utf8))
+        XCTAssertTrue(film.wideCover)
+        XCTAssertEqual(film.type, .youtube)
+    }
+
     func testTheFinalsListReadsAndSurvivesTheSavedCopy() throws {
         let data = try ToolsetAPI.snake.decode(FinalsData.self, from: finals)
         XCTAssertEqual(data.stacks.map(\.id), ["1256809450198422", "1169117380430094"])   // above 2^50, whole

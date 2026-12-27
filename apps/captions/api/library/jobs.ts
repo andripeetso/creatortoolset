@@ -42,7 +42,7 @@ export const JOB_MOVES: Moves<JobState> = {
   running: ["done", "queued", "failed", "needs_key"], // finished, tried again, lease ran out, parked, failed for good
   done: ["queued"], // queued again (enqueueJob's `again`)
   failed: ["queued", "done"], // Retry; done when the output is there already (enqueueJob)
-  needs_key: ["queued", "done", "failed", "running"], // queued again, taken by the Mac (mac-look), failed once unseen
+  needs_key: ["queued", "done", "failed", "running", "stopped"], // also cancelled while waiting for a computer to read a clip
   stopped: ["queued", "done"], // Retry or asked by name (enqueueJob's `again`); done when the output is there already
 };
 

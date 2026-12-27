@@ -62,7 +62,7 @@ type Tone = "done" | "queued" | "waiting" | "failed" | "off";
  */
 export function stateOf(m: LibraryMade, on: boolean, auto = false): { tone: Tone; text: string } {
   if (!on) return { tone: "off", text: m.missing ? `Off · ${n(m.missing)} missing` : "Off" };
-  if (m.failed) return { tone: "failed", text: `${files(m.failed)} failed` };
+  if (m.failed) return { tone: "failed", text: [`${files(m.failed)} failed`, m.failure].filter(Boolean).join(" · ") };
   if (m.stopped) return { tone: "waiting", text: `${files(m.stopped)} stopped` };
   if (m.queued) {
     if (m.by) return { tone: "queued", text: `${files(m.queued)} queued for ${m.by}` };
