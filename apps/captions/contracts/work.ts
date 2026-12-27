@@ -215,6 +215,9 @@ export interface LibraryTranscript {
   words: { w: string; s: number; e: number; c?: number }[];
 }
 
+/** Maximum stills a computer sends for a library description. */
+export const DESCRIPTION_FRAMES = 4;
+
 /** What came of a library job: the files PUT before (by name), and the small results inline. */
 export interface LibraryResult {
   v: number;

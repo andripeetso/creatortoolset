@@ -6,7 +6,7 @@ import { env } from "../lib/env";
 import { blobs, fileBlur, libraryDb, librarySetting, type ProxyAnswer } from "./db";
 import { emitEvent } from "../lib/events";
 import { enqueueJob } from "./jobs";
-import { FRAMES } from "./describe";
+import { DESCRIPTION_FRAMES } from "../../contracts/work";
 import { followUpload } from "./upload-work";
 import { countryOf, looksLikeSong, type ProbeSummary } from "./media/probe";
 import { readHere } from "./shoots";
@@ -97,7 +97,7 @@ export function parseOnMac(body: unknown): OnMacIndex | string {
   if (!Number.isSafeInteger(size) || size <= 0) return "Invalid size";
   if (typeof b.quick !== "string" || !/^[0-9a-f]{64}$/.test(b.quick)) return "Invalid fingerprint";
   for (const [k, max] of [["thumb", MB], ["sprite", 2 * MB]] as const) if (b[k] !== undefined && !jpeg(b[k], max)) return `The ${k} is not a JPEG under ${max / MB} MB`;
-  const frames = Array.isArray(b.frames) ? b.frames.slice(0, FRAMES) : [];
+  const frames = Array.isArray(b.frames) ? b.frames.slice(0, DESCRIPTION_FRAMES) : [];
   if (frames.some((f) => !jpeg(f, MB))) return "A still is not a JPEG under 1 MB";
   const modified = modifiedOf(b.modified);
   const rawAudioCodec = typeof b.audioCodec === "string" ? b.audioCodec : typeof b.acodec === "string" ? b.acodec : "";

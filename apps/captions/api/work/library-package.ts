@@ -24,7 +24,7 @@ import { isWindowsPath } from "../../contracts/places";
 import type { Balance, Device } from "../../contracts/providers";
 import { sourcesOf } from "../../contracts/storage";
 import { macAtLeast } from "../../contracts/voice";
-import { MAC_WORK_SINCE, WORK_MIN, WORK_V, type LibraryPackage, type LibraryResult, type LibraryTranscript, type WorkFile } from "../../contracts/work";
+import { DESCRIPTION_FRAMES, MAC_WORK_SINCE, WORK_MIN, WORK_V, type LibraryPackage, type LibraryResult, type LibraryTranscript, type WorkFile } from "../../contracts/work";
 import { computers, either, fileFor, foldersForDevice, foldersOf, ONLINE_MS, type FileRow } from "../editor/reach";
 import { folderFor } from "../lib/storage";
 import { clearMissedLocal, missedOn, noteMissedLocal } from "./missed-local";
@@ -39,7 +39,7 @@ import { fileProxy, libraryDb, libraryProxyQuality, librarySetting, sendUpload, 
 import { mayReceive, provesProxies, proxyTooBig, refuse, REFUSED_PROOF, type Received } from "../library/upload-gate";
 import { recordDerived, type DerivedFile } from "../library/derived";
 import { canEmbed } from "../library/embed";
-import { FRAMES, workspaceIdOf } from "../library/describe";
+import { workspaceIdOf } from "../library/describe";
 import { NEEDS_DISK } from "./cache";
 import { claimJob, defer, enqueueJob, extendLease, finishJob, NOT_TRASHED, parkJob, type JobRow } from "../library/jobs";
 import { lookHeldOn, lookReach, type PlaceRow } from "../library/mac-look";
@@ -61,8 +61,8 @@ import { libraryWorkspaceIds } from "./server-work";
 export const LIBRARY_ON_COMPUTER: readonly string[] = ["probe", "thumb", "proxy", "wave", "sprite", "fingerprint", "transcribe", "describe"];
 const KINDS = ["send", ...LIBRARY_ON_COMPUTER];
 const LEASE_S = 300;
-/** The stills a describe job sends (describe.ts FRAMES at most). */
-const STILLS = Array.from({ length: FRAMES }, (_, i) => `still${i}`);
+/** The stills a describe job sends (DESCRIPTION_FRAMES at most). */
+const STILLS = Array.from({ length: DESCRIPTION_FRAMES }, (_, i) => `still${i}`);
 /** The files each kind may send back. */
 const SENDS: Record<string, string[]> = {
   send: ["original", "proxy", "thumb", "wave", "sprite"],

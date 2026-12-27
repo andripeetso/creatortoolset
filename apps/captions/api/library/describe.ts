@@ -1,3 +1,4 @@
+import { DESCRIPTION_FRAMES } from "../../contracts/work";
 import { readFile, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -35,7 +36,6 @@ import { asTurn, turned, turnVersion } from "./turn";
  * On unless the library's owner switched it off (settings.describe; db.ts SETTING_DEFAULTS): a big upload says first what it spends.
  */
 
-export const FRAMES = 4;
 /** What the usage tally counts a description as: estimate.ts reads its average cost back. */
 export const DESCRIBE_LABEL = "Media Library describe";
 /** The describe prompt's version, in its context stamp: a change to the prompt that should describe clips again bumps it. */
@@ -303,7 +303,7 @@ export async function refreshDescription(db: DatabaseSync, versionId: string, ac
 }
 
 /** Frame times spread over the clip (the middle of each quarter); one frame for a still or a very short clip. */
-export const frameTimes = (duration: number) => (duration > 1 ? Array.from({ length: FRAMES }, (_, i) => (duration * (i + 0.5)) / FRAMES) : [0]);
+export const frameTimes = (duration: number) => (duration > 1 ? Array.from({ length: DESCRIPTION_FRAMES }, (_, i) => (duration * (i + 0.5)) / DESCRIPTION_FRAMES) : [0]);
 
 /**
  * The stills a description shows the AI, cut from `src` turned `turn` degrees into `dir`: here where the server runs the

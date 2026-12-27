@@ -153,7 +153,7 @@ describe("skills from a Community pack", () => {
     expect(await skillText("ana", [style], null, KEY)).toBe("");
   });
 
-  it("preserves pack precedence and which eight shared skills fit when updating the first pack", async () => {
+  it("keeps all nine shared skills in order when updating the first pack", async () => {
     await clear();
     const add = (i: number, version: string) => install({ id: "order-" + i, version,
       skills: [{ slot: "workshop.review", name: "Review", text: "Note number " + i }] });
@@ -163,8 +163,7 @@ describe("skills from a Community pack", () => {
     expect((await add(1, "1.1.0")).status).toBe(201);
     expect(await order()).toEqual(before);
     const text = await packInstructions("ana", "workshop.review", null, KEY);
-    expect(text).toContain("Note number 1");
-    expect(text).not.toContain("Note number 9");
+    expect(text.match(/Note number \d+/g)).toEqual(Array.from({ length: 9 }, (_, i) => `Note number ${i + 1}`));
   });
 
   it("a pack kept to some projects brings no skill for a job that has no project (the caption lines, the script step)", async () => {
@@ -216,7 +215,7 @@ describe("a run with tools on the person's computer", () => {
     expect(withTools).not.toMatch(/CAPTION-SKILL|PLUGIN-SKILL/);
     await install({ skills: [{ slot: "editor.script", name: "Script hooks", text: "SCRIPT-SKILL" }] });
     const own = (await call<Skill>("/api/skills", "POST", { name: "Own script", body: "OWN-SCRIPT", place: "editor.script" })).body;
-    expect(await skillText("ana", ["pack:tiny-hooks:script-hooks", own.id], null, KEY)).toMatch(/OWN-SCRIPT[\s\S]*SCRIPT-SKILL/);
+    expect(await skillText("ana", ["pack:tiny-hooks:script-hooks", own.id], null, KEY)).toMatch(/SCRIPT-SKILL[\s\S]*OWN-SCRIPT/);
     const picked = await skillText("ana", ["pack:tiny-hooks:script-hooks", own.id], null, WITH_TOOLS);
     expect(picked).toContain("OWN-SCRIPT");
     expect(picked).not.toContain("SCRIPT-SKILL");
@@ -247,7 +246,7 @@ describe("skills from a plug-in", () => {
 });
 
 describe("a person's own skills at the plain places", () => {
-  it("reach the job beside the pack text, never more than eight, and the pack text is never cut for them", async () => {
+  it("keep enabled skills beyond eight within the prompt budget and preserve the pack text", async () => {
     await clear();
     await install({ instructions: EVERY_SLOT, skills: [{ slot: "captions.lines", name: "From the pack", text: "PACK-SKILL" }] });
     const packText = renderPackInstructions(await listInstalled("ana"), "captions.lines", null);
@@ -260,10 +259,10 @@ describe("a person's own skills at the plain places", () => {
     expect(await captionSplit()).toContain("OWN-LINES One idea a line.");
 
     for (let i = 2; i <= 8; i++) await call("/api/skills", "POST", { name: `Own ${i}`, body: `OWN-${i}`, place: "captions.lines" });
-    expect((await call<Skill>("/api/skills", "POST", { name: "Own 9", body: "OWN-9", place: "captions.lines" })).body.on).toBe(false);
-    const eight = await packInstructions("ana", "captions.lines", null, KEY);
-    expect(eight.match(/\[Skill "/g)).toHaveLength(8);
-    expect(eight).not.toMatch(/PACK-SKILL|OWN-9/);
+    expect((await call<Skill>("/api/skills", "POST", { name: "Own 9", body: "OWN-9", place: "captions.lines" })).body.on).toBe(true);
+    const all = await packInstructions("ana", "captions.lines", null, KEY);
+    expect(all.match(/\[Skill "/g)).toHaveLength(10);
+    expect(all).toMatch(/OWN-9[\s\S]*PACK-SKILL/);
 
     // a skill as long as an own one may be still leaves the whole at INSTRUCTIONS_MAX, and the pack text whole
     await call(`/api/skills/${one.id}`, "PATCH", { body: "z".repeat(20_000) });
@@ -273,7 +272,7 @@ describe("a person's own skills at the plain places", () => {
     expect(long.endsWith("…[shortened]")).toBe(true);
   });
 
-  it("refuses switching on a shared skill when that place already has 8 enabled skills, and allows it once one is turned off", async () => {
+  it("allows a shared skill alongside eight enabled personal skills", async () => {
     await clear();
     // Ensure plugin skill starts off
     await call("/api/skills/shared/plugin%3Atiny-studio%3Ashort-lines", "PATCH", { on: false });
@@ -283,18 +282,14 @@ describe("a person's own skills at the plain places", () => {
     }
     expect(created.every((s) => s.on)).toBe(true);
 
-    // 8 own skills are on: turning on the shared plugin skill must fail with 409 and leave it off
-    const over = await call<{ error?: string }>("/api/skills/shared/plugin%3Atiny-studio%3Ashort-lines", "PATCH", { on: true });
-    expect(over.status).toBe(409);
-    expect(over.body.error).toContain("8");
-    expect((await mine()).shared.find((s) => s.id === "plugin:tiny-studio:short-lines")?.on).toBe(false);
-
-    // Switching one own skill off frees a slot, so the shared skill can now be switched on
-    expect((await call(`/api/skills/${created[0]!.id}`, "PATCH", { on: false })).status).toBe(200);
     const ok = await call<{ on?: boolean }>("/api/skills/shared/plugin%3Atiny-studio%3Ashort-lines", "PATCH", { on: true });
     expect(ok.status).toBe(200);
     expect(ok.body.on).toBe(true);
     expect((await mine()).shared.find((s) => s.id === "plugin:tiny-studio:short-lines")?.on).toBe(true);
+
+    const text = await packInstructions("ana", "captions.lines", null, KEY);
+    expect(text.match(/CAP-\d/g)).toHaveLength(8);
+    expect(text).toContain("PLUGIN-SKILL");
 
     // Clean up shared plugin skill state for following tests
     await call("/api/skills/shared/plugin%3Atiny-studio%3Ashort-lines", "PATCH", { on: false });
