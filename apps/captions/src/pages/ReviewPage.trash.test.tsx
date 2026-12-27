@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DialogOpts } from "@/lib/dialogs";
-import type { ReviewAsset, ReviewProject } from "@/lib/review";
+import { thumbUrl, type ReviewAsset, type ReviewProject } from "@/lib/review";
 
 // Review's bulk trash and drag-to-trash: inside projects too, never trashing hidden picks,
 // settling partial failures without losing Undo, and keeping unrelated picks when trashing one card.
@@ -145,6 +145,40 @@ async function mount(route = "/review") {
 const cardOf = (el: HTMLElement, id: string) => el.querySelector(`a[href="/review/${id}"]`)!.closest("[draggable]") as HTMLElement;
 
 describe("ReviewPage bulk trash and drag-to-trash", () => {
+  it("keeps folder covers and counts in sync through trash and undo", async () => {
+    state.projects = [{ id: "p1", name: "Series", createdAt: 1 }, { id: "p2", name: "Archived", createdAt: 2 }];
+    const clips = ["a", "b", "c", "d", "e", "f"].map((id) => ({
+      ...asset(id, id, "p1"),
+      versions: [{ n: 1, createdAt: 1, status: "ready" } as ReviewAsset["versions"][number]],
+    }));
+    clips[1].versions.push({ n: 2, createdAt: 2, status: "processing" } as ReviewAsset["versions"][number]);
+    const done = { finished: true, at: 3 };
+    state.assets = [
+      ...clips,
+      { ...asset("done", "Finished", "p1"), done },
+      { ...asset("out", "Rejected", "p2"), approval: { status: "rejected" } },
+      { ...asset("loose", "Orphan", "gone"), done },
+    ];
+    const el = await mount();
+    const folder = () => el.querySelector('a[href="/review?p=p1"]')!;
+    const covers = () => [...folder().querySelectorAll("img")].map((img) => img.getAttribute("src"));
+    const urls = clips.map((a) => thumbUrl(a));
+    expect(el.querySelector('a[href="/review?done=1"]')!.textContent).toBe("Finished2");
+    expect(el.querySelector('a[href="/review?rejected=1"]')!.textContent).toBe("Rejected1");
+    expect(folder().textContent).toContain("7 videos · 1 finished");
+    expect(covers()).toEqual([urls[0], urls[2], urls[3], urls[4]]);
+
+    const trash = el.querySelector('a[aria-label="Trash"]')!;
+    await act(async () => void trash.dispatchEvent(dragEvent("drop", { "application/x-review-asset": "a" })));
+    await flush();
+    expect(folder().textContent).toContain("6 videos · 1 finished");
+    expect(covers()).toEqual(urls.slice(2));
+    expect(undoLatest()).toBe(true);
+    await flush();
+    expect(folder().textContent).toContain("7 videos · 1 finished");
+    expect(covers()).toEqual([urls[0], urls[2], urls[3], urls[4]]);
+  });
+
   it("inside a folder the rejected videos sit in a folded section under the ones being worked on, and Review's top level keeps them under Rejected", async () => {
     state.projects = [{ id: "p1", name: "Tiny Acrobatics series", createdAt: 1 } as ReviewProject];
     state.assets = [asset("live", "Episode one", "p1"), { ...asset("out", "Episode two", "p1"), approval: { status: "rejected" } }];
