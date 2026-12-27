@@ -573,19 +573,25 @@ export function reviewApi(base: string) {
   return {
     get: async (current?: ReviewView | null): Promise<ReviewView> => {
       const tag = current && tags.get(current);
-      const res = await fetch(base, {
-        // A stalled poll must eventually let the next interval try again.
-        signal: current ? AbortSignal.timeout(30_000) : undefined,
-        headers: { "x-review-key": reviewerKey(), ...(tag ? { "If-None-Match": tag } : {}) },
-      });
-      if (res.status === 304 && current && tag) return current;
-      if (res.status === 404 || res.status === 410) throw new Error(REVIEW_NOT_FOUND);
-      if (res.status === 401 || res.status === 403) throw new Error(REVIEW_ACCESS_DENIED);
-      if (!res.ok) return responseJson<ReviewView>(res);
-      const view: ReviewView = await res.json();
-      const next = res.headers.get("etag");
-      if (next) tags.set(view, next);
-      return view;
+      // Also time out stalled bodies in browsers without AbortSignal.timeout.
+      const controller = current && typeof AbortController !== "undefined" ? new AbortController() : undefined;
+      const timer = controller ? setTimeout(() => controller.abort(), 30_000) : undefined;
+      try {
+        const res = await fetch(base, {
+          signal: controller?.signal,
+          headers: { "x-review-key": reviewerKey(), ...(tag ? { "If-None-Match": tag } : {}) },
+        });
+        if (res.status === 304 && current && tag) return current;
+        if (res.status === 404 || res.status === 410) throw new Error(REVIEW_NOT_FOUND);
+        if (res.status === 401 || res.status === 403) throw new Error(REVIEW_ACCESS_DENIED);
+        if (!res.ok) return await responseJson<ReviewView>(res);
+        const view: ReviewView = await res.json();
+        const next = res.headers.get("etag");
+        if (next) tags.set(view, next);
+        return view;
+      } finally {
+        clearTimeout(timer);
+      }
     },
     media: (v: FileRef, file: "play" | "thumb" | "sprite" | "download") => mediaUrl(base, v, file),
     stem: (v: FileRef, file: string) => mediaUrl(base, v, `stems/${file}`),

@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
@@ -107,7 +108,7 @@ import { ReviewCompare } from "./ReviewCompare";
 import { VoiceMix } from "@/components/VoiceMix";
 import { saveVoiceMix } from "@/lib/editor";
 import { ScreenRecordingEditor } from "@/components/ScreenRecordingEditor";
-import { currentWorkspace } from "@/lib/current-workspace";
+import { currentWorkspace, onWorkspaceChange } from "@/lib/current-workspace";
 import { openInWorkspace } from "@/lib/page-workspace";
 import { reviewSource } from "@/lib/screen-source";
 import { reviewSlotsFor, reviewTimelineOf, type ReviewActionEntry } from "@/lib/plugin";
@@ -172,7 +173,10 @@ export default function ReviewAssetPage() {
       ? `/api/review/s/${token}`
       : `/api/review/assets/${assetId}`;
   const username = useMe()?.username;
-  return <ReviewScreen key={`${base}:${username ?? ""}`} base={base} shared={!!(ptoken || token)} />;
+  const workspace = useSyncExternalStore(onWorkspaceChange, currentWorkspace, currentWorkspace);
+  const shared = !!(ptoken || token);
+  // A denial on the previous link or workspace must never clear the next screen's saved view.
+  return <ReviewScreen key={JSON.stringify([base, username, shared && workspace])} base={base} shared={shared} />;
 }
 
 function ReviewScreen({ base, shared }: { base: string; shared: boolean }) {

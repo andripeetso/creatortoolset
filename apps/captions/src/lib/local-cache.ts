@@ -189,7 +189,7 @@ const inflightAt = new Map<string, Meta>();
  * answer: a running fetch that started before it runs once more after (a plain join never does).
  * A confirmed local write may arrive before its seq is known.
  */
-function fetchInto<T>(k: string, load: () => Promise<T>, changedAt?: number | "write"): Promise<T> {
+function fetchInto<T>(k: string, load: () => Promise<T>, changedAt?: number | "write", check?: (value: T) => Promise<T>): Promise<T> {
   const running = inflight.get(k);
   if (running) {
     if (running.next) return running.next as Promise<T>;
@@ -204,15 +204,20 @@ function fetchInto<T>(k: string, load: () => Promise<T>, changedAt?: number | "w
   }
   const s = stamp(k); // taken now: a Clear while this waits for the stream must still win
   const ws = currentWorkspace(); // a per-workspace list answers for the workspace at send time: after a switch it is the other one's
+  const account = check && useAuth.getState().me?.username;
+  const left = () => account !== useAuth.getState().me?.username || ws !== currentWorkspace();
   const p = (async () => {
     await syncReady();
+    if (check && left()) throw new DOMException("Account or workspace changed", "AbortError");
     const at = { seq: seqNow(), boot: boot() };
     inflightAt.set(k, at);
     const sentIn = currentWorkspace();
-    const next = await load();
+    const previous = check ? read<T>(k) : null;
+    const next = await checkedLoad(previous, load, check);
+    if (check && left()) return next;
     if (stamp(k) === s && (sentIn === ws || !k.includes("#ws="))) {
       // A conditional read can confirm the existing object without repainting or persisting it again.
-      if (next != null && typeof next === "object" && next === mem.get(k)) meta.set(k, at);
+      if (check && previous !== null && next === previous) meta.set(k, at);
       else write(k, next, at);
     }
     return next;
@@ -298,10 +303,14 @@ export function useCachedLoad<T>(url: string | null, load: () => Promise<T>, opt
     const ticket = ++latestRequest.current;
     const active = () => ticket === latestRequest.current && loader.current.k === k && loader.current.url === url;
     try {
-      if (k) await fetchInto(k, () => checkedLoad(read<T>(k), current.load, check), changedAt);
+      if (k) await fetchInto(k, current.load, changedAt, check);
       else {
         const next = await checkedLoad(current.local, current.load, check);
-        if (active() && next !== current.local) setLocal(next);
+        if (active()) {
+          if (!check) setLocal(next);
+          // An edit supersedes poll data, but must never hide a later denial of access.
+          else if (next !== current.local) setLocal((prev) => prev === current.local ? next : prev);
+        }
       }
       if (active() && (!check || current.error)) setError("");
     } catch (e) {
@@ -348,10 +357,7 @@ export function useCachedLoad<T>(url: string | null, load: () => Promise<T>, opt
     (next: T | null | ((prev: T | null) => T | null)) => {
       const apply = (prev: T | null) => (typeof next === "function" ? (next as (p: T | null) => T | null)(prev) : next);
       if (k) write(k, apply(read<T>(k)));
-      else {
-        ++latestRequest.current; // a pending public read must not undo this edit either
-        setLocal((prev) => apply(prev));
-      }
+      else setLocal((prev) => apply(prev));
     },
     [k],
   );

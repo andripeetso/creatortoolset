@@ -38,3 +38,27 @@ describe("conditional review reads", () => {
     expect(fetch.mock.calls.map(([, init]) => new Headers(init.headers).get("if-none-match"))).toEqual([null, '"one"', null, null]);
   });
 });
+
+it("times out a stalled poll without AbortSignal.timeout and can validate again", async () => {
+  const api = reviewApi("/api/review/s/link");
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(Response.json({ comments: [] }, { headers: { ETag: '"a"' } }))
+    .mockImplementationOnce((_, { signal }) => new Promise((_, reject) => {
+      signal.addEventListener("abort", () => reject(new Error("aborted")));
+    }))
+    .mockResolvedValueOnce(new Response(null, { status: 304 }));
+  vi.useFakeTimers();
+  vi.stubGlobal("fetch", fetch);
+  vi.stubGlobal("AbortSignal", {});
+  try {
+    const current = await api.get();
+    const stalled = expect(api.get(current)).rejects.toThrow("aborted");
+    await vi.advanceTimersByTimeAsync(30_000);
+    await stalled;
+    await expect(api.get(current)).resolves.toBe(current);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});
