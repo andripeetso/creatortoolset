@@ -9,10 +9,10 @@ import type { TimelineItem, TimelineView } from "@contracts/edit-timeline";
 import type { Grade } from "@contracts/grade";
 import {
   find, handlesAt, isPlain, isVideo, lengthOf, maxLen, move, NO_MARKS, partsOf, processingOf, putParts, rateOf, resetFields, setClipProcessing, setFades,
-  setItems, setSpeed, setTimelineProcessing, slip, timecode, trim, withLinked, type Flip, type NleItem, type NleTimeline,
+  setItems, setSpeed, setTimelineProcessing, slip, timecode, trim, type Flip, type NleItem, type NleTimeline,
 } from "@/lib/nle/model";
 import { runAll, type NleRun } from "@/lib/nle/commands";
-import { fileCurveOf, onKey, soundsAtCut } from "@/lib/nle/inspector-commands";
+import { fileCurveOf, soundsAtCut } from "@/lib/nle/inspector-commands";
 import { keysIn, valueOn } from "@/lib/nle/keyframes";
 import type { Hist } from "@/lib/edit-history";
 import type { Autosave } from "@/lib/nle/autosave";
@@ -83,6 +83,43 @@ export type NleProcessingView = {
   playhead: number;
 };
 
+type Hit = NonNullable<ReturnType<typeof find>>;
+
+/** Resolve once for this render. Keep find's first match in track and clip order, even on locked tracks. */
+function inspectorSelection(tl: NleTimeline, keys: string[]) {
+  let byKey: Map<string, Hit> | undefined;
+  const resolve = (wanted: string[]) => {
+    if (!byKey && wanted.length > 1) {
+      byKey = new Map();
+      for (const [track, t] of Object.entries(tl.tracks)) {
+        for (const item of t.items) if (!byKey.has(item._k!)) byKey.set(item._k!, { track, item });
+      }
+    }
+    return wanted.map((k) => byKey ? byKey.get(k) : find(tl, k)).filter((h): h is Hit => !!h);
+  };
+  const hits = resolve(keys);
+  const videos = hits.filter((h) => isVideo(h.track));
+  // As in withLinked, selected clips come first, then linked clips in timeline order.
+  const all = new Map(hits.map((h) => [h.item._k!, h]));
+  const links = new Set(hits.map((h) => h.item.link).filter((l) => l !== undefined));
+  if (links.size) {
+    const linked = new Set<string>();
+    for (const t of Object.values(tl.tracks)) for (const item of t.items) {
+      if (item.link !== undefined && links.has(item.link) && !all.has(item._k!)) linked.add(item._k!);
+    }
+    for (const h of resolve([...linked])) all.set(h.item._k!, h);
+  }
+  return { hits, videos, sounds: [...all.values()].filter((h) => !isVideo(h.track)) };
+}
+
+function clipProps(hits: Hit[]) {
+  return {
+    keys: hits.map((h) => h.item._k!),
+    items: hits.map((h) => h.item),
+    tracks: [...new Set(hits.map((h) => h.track))],
+  };
+}
+
 export function NleInspector({ tl, keys, nameOf, onLive, onCommit, notes, playhead = 0, transKey = null, onRun, hist, onHistory, autosaves = [], onAutosave, text, audio, processing = [], readOnly = false }: {
   /** the timeline as committed (what a change is made from) */
   tl: NleTimeline;
@@ -114,11 +151,7 @@ export function NleInspector({ tl, keys, nameOf, onLive, onCommit, notes, playhe
   readOnly?: boolean;
 }) {
   const [pref, setPref] = useState<Tab>(lastTab);
-  const fps = tl.timeline.fps;
-  const hits = keys.map((k) => find(tl, k)).filter((h): h is NonNullable<typeof h> => !!h);
-  const videos = hits.filter((h) => isVideo(h.track)).map((h) => h.item._k!);
-  // the sound of the selection: its sound clips and the ones linked to its pictures
-  const sounds = withLinked(tl, hits.map((h) => h.item._k!)).filter((k) => !isVideo(find(tl, k)!.track));
+  const { hits, videos, sounds } = inspectorSelection(tl, keys);
   const trans = transKey && find(tl, transKey)?.item.trans ? transKey : null;
   const can: Record<Tab, boolean> = {
     video: videos.length > 0 || !!trans, audio: sounds.length > 0, color: videos.length > 0, file: hits.length > 0, timeline: true, history: !!hist,
@@ -131,14 +164,13 @@ export function NleInspector({ tl, keys, nameOf, onLive, onCommit, notes, playhe
   };
   const first = hits[0];
   const pe: ProcEdit = { tl, onLive, onCommit, playhead, readOnly, toTimeline: () => pick("timeline") };
-  const own = (t: "video" | "audio", on: string[]) => processing.filter((p) => p.tab === t).map((p) => (
+  const own = (t: "video" | "audio", on: Hit[]) => processing.filter((p) => p.tab === t).map((p) => (
     // a clip that has its own setting keeps the section (moved off the clips it applies to, it can still go back to the timeline's)
-    <ClipProcessing key={p.name} p={p} e={pe} keys={on.filter((k) => {
-      const h = find(tl, k);
-      return !!h && (h.item.processing?.[p.name] !== undefined || (p.applies?.(h.item, h.track, tl) ?? true));
-    })} />
+    <ClipProcessing key={p.name} p={p} e={pe} hits={on.filter(({ item, track }) =>
+      item.processing?.[p.name] !== undefined || (p.applies?.(item, track, tl) ?? true))} />
   ));
 
+  const selected = clipProps(tab === "video" || tab === "color" ? videos : tab === "audio" ? sounds : hits);
   return (
     <Panel title="Inspector" className="flex-1" bar={first ? (
       <span className="min-w-0 truncate text-zinc-200" title={nameOf(first.item)}>
@@ -163,19 +195,19 @@ export function NleInspector({ tl, keys, nameOf, onLive, onCommit, notes, playhe
           </TimelineTab>
         )
           : tab === "history" ? <HistoryTab hist={hist!} onHistory={onHistory ?? (() => {})} autosaves={autosaves} onAutosave={onAutosave ?? (() => {})} />
-          : tab === "video" ? (trans ? <TransitionTab {...e} k={trans} /> : <>{text}{own("video", videos)}<VideoTab {...e} keys={videos} /></>)
-          : tab === "audio" ? <>{audio?.({ tl, keys: sounds, onLive, onCommit })}{own("audio", sounds)}<AudioTab {...e} keys={sounds} /></>
-          : tab === "color" ? <ColorTab {...e} keys={videos} nameOf={nameOf} onClose={() => pick("video")} />
-          : <FileTab {...e} item={first!.item} keys={hits.map((h) => h.item._k!)} fps={fps} />}
+          : tab === "video" ? (trans ? <TransitionTab {...e} k={trans} /> : <>{text}{own("video", videos)}<VideoTab {...e} {...selected} /></>)
+          : tab === "audio" ? <>{audio?.({ tl, keys: selected.keys, onLive, onCommit })}{own("audio", sounds)}<AudioTab {...e} {...selected} /></>
+          : tab === "color" ? <ColorTab {...e} keys={selected.keys} nameOf={nameOf} onClose={() => pick("video")} />
+          : <FileTab {...e} {...selected} />}
       </div>
     </Panel>
   );
 }
 
-/** Controls of clip field `field` on clips `keys`, greyed with why where the server's renders don't draw it (NleGate);
+/** Controls of clip field `field` on the selected tracks, greyed with why where the server's renders don't draw it (NleGate);
  *  `line`: the why written under them too. */
-function Gated({ e, keys, field, line, children }: { e: Edit; keys: string[]; field: string; line?: boolean; children: ReactNode }) {
-  const off = useContext(NleGate).field([...new Set(keys.flatMap((k) => find(e.tl, k)?.track ?? []))], field);
+function Gated({ tracks, field, line, children }: { tracks: string[]; field: string; line?: boolean; children: ReactNode }) {
+  const off = useContext(NleGate).field(tracks, field);
   if (!off) return <>{children}</>;
   return (
     <fieldset disabled title={off} className="min-w-0 opacity-40">
@@ -190,21 +222,23 @@ type Edit = {
   playhead: number; onRun: (list: NleRun[], on?: string[]) => void;
 };
 
+type ClipEdit = Edit & ReturnType<typeof clipProps>;
+
 /** A row's ◆: its props keyed on clips `keys` at the playhead. */
 type KeyCtl = { on: boolean; ease?: KeyEase; toggle: () => void; setEase: (how: KeyEase) => void; del: () => void; prev: (() => void) | null; next: (() => void) | null };
-function keyCtl(e: Edit, keys: string[], props: KeyProp[]): KeyCtl {
-  const s = { tl: e.tl, sel: keys, playhead: e.playhead };
-  const on = onKey(s, props[0]);
-  const frames = keys.flatMap((k) => keysIn(e.tl, k, props[0]).map((x) => Math.round(x.f)));
+function keyCtl(e: ClipEdit, props: KeyProp[]): KeyCtl {
+  const { keys } = e;
+  const frames = e.items.flatMap((item) => keysIn(e.tl, item, props[0]));
+  const on = frames.find((x) => Math.abs(x.f - e.playhead) < 1e-2);
   const all = (id: string, more: Record<string, string> = {}) => e.onRun(props.map((prop) => ({ id, params: { prop, ...more } })), keys);
   return {
-    on: on.length > 0,
-    ease: on.length ? keysIn(e.tl, on[0], props[0]).find((x) => Math.abs(x.f - e.playhead) < 1e-2)?.key[2] : undefined,
-    toggle: () => all(on.length ? "deleteKey" : "key"),
+    on: !!on,
+    ease: on?.key[2],
+    toggle: () => all(on ? "deleteKey" : "key"),
     setEase: (ease) => all("key", { ease }),
     del: () => all("deleteKey"),
-    prev: frames.some((f) => f < e.playhead) ? () => e.onRun([{ id: "prevKey", params: { prop: props[0] } }], keys) : null,
-    next: frames.some((f) => f > e.playhead) ? () => e.onRun([{ id: "nextKey", params: { prop: props[0] } }], keys) : null,
+    prev: frames.some(({ f }) => Math.round(f) < e.playhead) ? () => e.onRun([{ id: "prevKey", params: { prop: props[0] } }], keys) : null,
+    next: frames.some(({ f }) => Math.round(f) > e.playhead) ? () => e.onRun([{ id: "nextKey", params: { prop: props[0] } }], keys) : null,
   };
 }
 /** Whether clips `keys` key any of `props`. */
@@ -215,9 +249,10 @@ const keyAt = (e: Edit, keys: string[], values: Partial<Record<KeyProp, number>>
 type NumOpts = { step: number; min?: number; max?: number; unit?: string; digits?: number };
 
 /** A section's switch and reset over clip `fields` (see the top of the file). `bump` redraws when nothing was committed. */
-function part(e: Edit, keys: string[], id: string, fields: string[], bump: () => void): { sw: Sw; reset: (() => void) | null } {
+function part(e: ClipEdit, id: string, fields: string[], bump: () => void): { sw: Sw; reset: (() => void) | null } {
+  const { keys } = e;
   const pk = `${id}|${keys.join(",")}`;
-  const plain = isPlain(e.tl, keys, fields);
+  const plain = isPlain(e.tl, e.items, fields);
   const on = !(plain && parked.has(pk));
   return {
     reset: plain ? null : () => {
@@ -253,10 +288,10 @@ const fadeRows = (e: Edit, keys: string[], item: NleItem) => {
   ));
 };
 
-function VideoTab({ keys, ...e }: Edit & { keys: string[] }) {
-  const { tl, onCommit } = e;
+function VideoTab(e: ClipEdit) {
+  const { tl, keys, tracks, onCommit } = e;
   const [, bump] = useReducer((n: number) => n + 1, 0);
-  const item = find(tl, keys[0])!.item;
+  const item = e.items[0];
   const set = (patch: Partial<NleItem>) => setItems(tl, keys, patch);
   const crop = item.crop ?? [0, 0, 0, 0];
   const cropAt = (i: number) => (v: number) => {
@@ -271,7 +306,6 @@ function VideoTab({ keys, ...e }: Edit & { keys: string[] }) {
     onCommit(set({ flip: f }));
   };
   const gate = useContext(NleGate);
-  const tracks = [...new Set(keys.flatMap((k) => find(tl, k)?.track ?? []))];
   const panOff = gate.field(tracks, "pan");
   const tiltOff = gate.field(tracks, "tilt");
   const posProps: KeyProp[] = [
@@ -296,19 +330,19 @@ function VideoTab({ keys, ...e }: Edit & { keys: string[] }) {
   const posRow = (
     <PairRow label="Position" tags={["X", "Y"]} value={[at("pan"), at("tilt")]} def={[0, 0]} step={1} digits={3}
       disabled={[panOff, tiltOff]} onLive={(v) => e.onLive(v && pos(v))} onCommit={(v) => onCommit(pos(v), "Position")}
-      k={keyCtl(e, keys, posProps.length ? posProps : ["pan", "tilt"])} />
+      k={keyCtl(e, posProps.length ? posProps : ["pan", "tilt"])} />
   );
   return (
     <>
-      <Section title="Transform" {...part(e, keys, "transform", ["zoom", "pan", "tilt", "rot", "flip"], bump)}>
+      <Section title="Transform" {...part(e, "transform", ["zoom", "pan", "tilt", "rot", "flip"], bump)}>
         <NumberRow edit={e} label="Zoom" tags={["X", "Y"]} value={at("zoom")} def={1} step={0.01} min={0.05} max={10} digits={3}
-          make={(v) => (has("zoom") ? keyAt(e, keys, { zoom: v }) : set({ zoom: v === 1 ? undefined : v }))} k={keyCtl(e, keys, ["zoom"])} />
+          make={(v) => (has("zoom") ? keyAt(e, keys, { zoom: v }) : set({ zoom: v === 1 ? undefined : v }))} k={keyCtl(e, ["zoom"])} />
         {panOff && tiltOff ? <fieldset disabled title={panOff} className="min-w-0 opacity-40">{posRow}</fieldset> : posRow}
-        <Gated e={e} keys={keys} field="rot">
+        <Gated tracks={tracks} field="rot">
           <NumberRow edit={e} label="Rotation Angle" slider value={at("rot")} def={0} step={0.1} min={-360} max={360} digits={3}
-            make={(v) => (has("rot") ? keyAt(e, keys, { rot: v }) : set({ rot: v || undefined }))} k={keyCtl(e, keys, ["rot"])} />
+            make={(v) => (has("rot") ? keyAt(e, keys, { rot: v }) : set({ rot: v || undefined }))} k={keyCtl(e, ["rot"])} />
         </Gated>
-        <Gated e={e} keys={keys} field="flip">
+        <Gated tracks={tracks} field="flip">
         <Row label="Flip" reset={item.flip ? () => onCommit(set({ flip: undefined })) : null}>
           <div className="flex gap-1.5">
             {(["h", "v"] as const).map((a) => (
@@ -321,49 +355,52 @@ function VideoTab({ keys, ...e }: Edit & { keys: string[] }) {
         </Row>
         </Gated>
       </Section>
-      <Section title="Cropping" {...part(e, keys, "crop", ["crop"], bump)}>
-        <Gated e={e} keys={keys} field="crop" line>
+      <Section title="Cropping" {...part(e, "crop", ["crop"], bump)}>
+        <Gated tracks={tracks} field="crop" line>
           {([["Crop Left", 0], ["Crop Right", 2], ["Crop Top", 1], ["Crop Bottom", 3]] as const).map(([l, i]) => (
             <NumberRow key={l} edit={e} label={l} slider value={Math.round(crop[i] * 10000) / 100} def={0} step={0.5} min={0} max={95} unit="%" digits={2} make={cropAt(i)} />
           ))}
         </Gated>
       </Section>
-      <Section title="Composite" {...part(e, keys, "composite", ["opacity", "fade_in", "fade_out"], bump)}>
-        <Gated e={e} keys={keys} field="opacity">
+      <Section title="Composite" {...part(e, "composite", ["opacity", "fade_in", "fade_out"], bump)}>
+        <Gated tracks={tracks} field="opacity">
           <NumberRow edit={e} label="Opacity" slider value={Math.round(at("opacity") * 10000) / 100} def={100} step={1} min={0} max={100} digits={2}
             make={(v) => (has("opacity") ? keyAt(e, keys, { opacity: Math.max(0, v) / 100 }) : set({ opacity: v >= 100 ? undefined : Math.max(0, v) / 100 }))}
-            k={keyCtl(e, keys, ["opacity"])} />
+            k={keyCtl(e, ["opacity"])} />
         </Gated>
-        <Gated e={e} keys={keys} field="fade_in">{fadeRows(e, keys, item)}</Gated>
+        <Gated tracks={tracks} field="fade_in">{fadeRows(e, keys, item)}</Gated>
       </Section>
-      <Section title="Speed Change" {...part(e, keys, "speed", ["speed"], bump)}>
-        <Gated e={e} keys={keys} field="speed" line>
+      <Section title="Speed Change" {...part(e, "speed", ["speed"], bump)}>
+        <Gated tracks={tracks} field="speed" line>
           <NumberRow edit={e} label="Speed" value={(item.speed ?? 1) * 100} def={100} step={1} min={10} max={1600} unit="%" digits={2}
             make={(v) => setSpeed(tl, keys, v / 100)} />
         </Gated>
       </Section>
-      <CameraSection {...e} keys={keys} />
+      <CameraSection {...e} />
     </>
   );
 }
 
-function AudioTab({ keys, ...e }: Edit & { keys: string[] }) {
+function AudioTab(e: ClipEdit) {
+  const { keys, tracks } = e;
   const [, bump] = useReducer((n: number) => n + 1, 0);
-  const item = find(e.tl, keys[0])!.item;
+  const item = e.items[0];
   return (
-    <Section title="Volume" {...part(e, keys, "volume", ["gain_db", "fade_in", "fade_out"], bump)}>
-      <Gated e={e} keys={keys} field="gain_db">
+    <Section title="Volume" {...part(e, "volume", ["gain_db", "fade_in", "fade_out"], bump)}>
+      <Gated tracks={tracks} field="gain_db">
         <NumberRow edit={e} label="Volume" slider value={valueOn(e.tl, keys[0], "gain_db", e.playhead)} def={0} step={0.1} min={-60} max={24} unit="dB" digits={2}
           make={(v) => (keyed(e.tl, keys, ["gain_db"]) ? keyAt(e, keys, { gain_db: Math.round(v * 100) / 100 })
-            : setItems(e.tl, keys, { gain_db: v ? Math.round(v * 100) / 100 : undefined }))} k={keyCtl(e, keys, ["gain_db"])} />
+            : setItems(e.tl, keys, { gain_db: v ? Math.round(v * 100) / 100 : undefined }))} k={keyCtl(e, ["gain_db"])} />
       </Gated>
-      <Gated e={e} keys={keys} field="fade_in">{fadeRows(e, keys, item)}</Gated>
+      <Gated tracks={tracks} field="fade_in">{fadeRows(e, keys, item)}</Gated>
     </Section>
   );
 }
 
-function FileTab({ item, keys, fps, ...e }: Edit & { item: NleItem; keys: string[]; fps: number }) {
-  const { tl, onCommit } = e;
+function FileTab(e: ClipEdit) {
+  const { tl, keys, tracks, onCommit } = e;
+  const item = e.items[0];
+  const fps = tl.timeline.fps;
   const src = tl.sources[item.src] ?? {};
   const sfps = src.fps || fps;
   const sec = (f: number) => Math.round((f / fps) * 1000) / 1000;
@@ -371,7 +408,7 @@ function FileTab({ item, keys, fps, ...e }: Edit & { item: NleItem; keys: string
   return (
     <>
       <Section title="Timing">
-        <Gated e={e} keys={keys} field="enabled">
+        <Gated tracks={tracks} field="enabled">
           <Row label="On">
             <input type="checkbox" checked={item.enabled !== false} aria-label="Clip on"
               onChange={(ev) => onCommit(setItems(tl, keys, { enabled: ev.target.checked ? undefined : false }))} className="size-3.5 accent-zinc-300" />
@@ -381,7 +418,7 @@ function FileTab({ item, keys, fps, ...e }: Edit & { item: NleItem; keys: string
         <NumberRow edit={e} label="Length" value={sec(item.len)} step={1 / fps} min={1 / fps} unit="s" digits={2} make={(v) => trim(tl, item._k!, "tail", Math.round(v * fps) - item.len)} />
         <NumberRow edit={e} label="Source in" value={Math.round((item.in / sfps) * 1000) / 1000} step={1 / sfps} min={0} unit="s" digits={2}
           make={(v) => slip(tl, item._k!, Math.round((v * sfps - item.in) / rateOf(tl, item)))} />
-        <Gated e={e} keys={keys} field="speed">
+        <Gated tracks={tracks} field="speed">
           <NumberRow edit={e} label="Speed" value={item.speed ?? 1} def={1} step={0.05} min={0.1} max={16} unit="×" digits={2} make={(v) => setSpeed(tl, keys, v)} />
         </Gated>
       </Section>
@@ -452,9 +489,9 @@ function TimelineProcessing({ p, e }: { p: NleProcessing; e: ProcEdit }) {
  * A processing's section in a clip tab, for clips `keys` (the ones it applies to): "Same as timeline" shows the
  * timeline's setting, read only; "This clip only" gives each clip its own, starting from what it followed.
  */
-function ClipProcessing({ p, e, keys }: { p: NleProcessing; e: ProcEdit; keys: string[] }) {
-  if (!keys.length) return null;
-  const items = keys.map((k) => find(e.tl, k)!.item);
+function ClipProcessing({ p, e, hits }: { p: NleProcessing; e: ProcEdit; hits: Hit[] }) {
+  if (!hits.length) return null;
+  const { keys, items } = clipProps(hits);
   const owned = items.filter((i) => i.processing?.[p.name] !== undefined).length;
   const ownAll = owned === items.length;
   const values = items.map((i) => orDef(p, processingOf(e.tl, i, p.name)));

@@ -688,9 +688,9 @@ const plainField = (f: string, v: unknown) =>
   v === undefined || v === PLAIN[f] || (f === "crop" && Array.isArray(v) && v.every((x) => !x));
 
 /** Whether clips' fields all do nothing (an inspector section left as it was). */
-export const isPlain = (tl: NleTimeline, keys: string[], fields: string[]): boolean =>
-  keys.every((k) => {
-    const it = find(tl, k)?.item;
+export const isPlain = (tl: NleTimeline, clips: string[] | NleItem[], fields: string[]): boolean =>
+  clips.every((k) => {
+    const it = typeof k === "string" ? find(tl, k)?.item : k;
     return !it || fields.every((f) => plainField(f, it[f]));
   });
 

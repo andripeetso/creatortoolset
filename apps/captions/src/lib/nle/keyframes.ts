@@ -72,8 +72,8 @@ export function delKey(tl: NleTimeline, key: string, prop: KeyProp, f: number): 
 }
 
 /** The clip's keys of `prop` that fall on it, each at its timeline frame (fractional under speed or another frame rate). */
-export function keysIn(tl: NleTimeline, key: string, prop: KeyProp): { f: number; key: Key }[] {
-  const it = find(tl, key)?.item;
+export function keysIn(tl: NleTimeline, key: string | NleItem, prop: KeyProp): { f: number; key: Key }[] {
+  const it = typeof key === "string" ? find(tl, key)?.item : key;
   if (!it) return [];
   const r = rateOf(tl, it);
   return (it.keys?.[prop] ?? []).map((k) => ({ f: it.rec + (k[0] - it.in) / r, key: k })).filter((k) => k.f >= it.rec - 1e-6 && k.f < it.rec + it.len - 1e-6);

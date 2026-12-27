@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { NleAsk } from "@/lib/editor";
 import { runAll, type NleRun } from "@/lib/nle/commands";
 import { find, NO_MARKS, withKeys, type NleTimeline } from "@/lib/nle/model";
+import { NleGate } from "./NleLayout";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -86,6 +87,68 @@ beforeEach(() => {
   bridge.addLut.mockReset();
   document.body.innerHTML = "";
   window.history.pushState({}, "", "/editor/e1/v2");
+});
+
+describe("Inspector selection", () => {
+  it("keeps the first match, selected track order and linked sound order even on locked tracks", async () => {
+    const tl = cut();
+    const shot = tl.tracks.V1.items[0];
+    Object.assign(shot, { _k: "shot", link: 0, zoom: 2 });
+    tl.tracks.V1.locked = true;
+    tl.tracks.V1.items.push({ ...shot, zoom: 3 });
+    tl.tracks.V2 = { items: [{ ...shot, _k: "other", link: undefined }] };
+    tl.tracks.A1.items = [
+      { ...shot }, { ...shot, _k: "voice" }, { ...shot, _k: "music" }, { ...shot, _k: "extra", link: "0" },
+    ];
+    const field = vi.fn(() => null);
+    const commit = vi.fn();
+    const root = createRoot(document.body.appendChild(document.createElement("div")));
+    const render = (keys: string[]) => act(async () => root.render(
+      <NleGate.Provider value={{ field, v2: null }}>
+        <NleInspector tl={tl} keys={keys} nameOf={(it) => it._k!} onLive={() => {}} onCommit={commit}
+          audio={({ keys }) => <span data-sounds>{keys.join(",")}</span>} />
+      </NleGate.Provider>,
+    ));
+    await render(["gone", "shot", "other", "music", "music"]);
+    await click(tabOf("Video"));
+    expect(document.body.textContent).toContain("shot · 4 clips");
+    expect(field).toHaveBeenCalledWith(["V1", "V2"], "rot");
+    expect(byLabel<HTMLInputElement>("Zoom X").value).toBe("2.000");
+    await click(byLabel("Flip horizontally"));
+    expect(commit.mock.calls.at(-1)?.[0]).toBe(tl);
+    await click(tabOf("Audio"));
+    expect($("[data-sounds]").textContent).toBe("music,voice");
+    await render(["shot"]);
+    expect($("[data-sounds]").textContent).toBe("voice,music");
+    act(() => root.unmount());
+  });
+
+  it("updates the first clip and keyframes after changes and drops deleted clips from a large selection", async () => {
+    const tl = cut();
+    const shot = tl.tracks.V1.items[0];
+    const keys = Array.from({ length: 1000 }, (_, i) => String(i));
+    tl.tracks.V1.items = keys.map((_k, i) => ({ ...shot, _k, rec: i * 100 }));
+    tl.tracks.V1.items.at(-1)!.keys = { zoom: [[0, 2, "linear"]] };
+    const root = createRoot(document.body.appendChild(document.createElement("div")));
+    const render = () => act(async () => root.render(
+      <NleInspector tl={tl} keys={keys} nameOf={(it) => it._k!} onLive={() => {}} onCommit={() => {}} />,
+    ));
+    await render();
+    await click(tabOf("Video"));
+    expect(document.body.textContent).toContain("0 · 1000 clips");
+    expect(byLabel("Zoom: next keyframe").disabled).toBe(false);
+    tl.tracks.V1.items = tl.tracks.V1.items.slice(1, -1);
+    tl.tracks.V1.items[0].zoom = 1.5;
+    await render();
+    expect(document.body.textContent).toContain("1 · 998 clips");
+    expect(byLabel<HTMLInputElement>("Zoom X").value).toBe("1.500");
+    expect(byLabel("Zoom: next keyframe").disabled).toBe(true);
+    tl.tracks.V1.items = [];
+    await render();
+    expect(tabOf("Timeline").getAttribute("aria-selected")).toBe("true");
+    expect(tabOf("Audio").disabled).toBe(true);
+    act(() => root.unmount());
+  });
 });
 
 describe("Inspector keyframes", () => {
