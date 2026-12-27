@@ -31,16 +31,39 @@ export const folderTo = (id: string | null) => (id ? `/library?f=${encodeURIComp
 export const clipHref = (libraryId: string | null | undefined, assetId: string) =>
   `/library?clip=${encodeURIComponent(assetId)}${libraryId ? `&library=${encodeURIComponent(libraryId)}` : ""}`;
 
+/** Share one parent index and the answers for common ancestors across all matches in this search. */
+function inFolder(all: Collection[], open: string) {
+  const parents = new Map(all.map((f) => [f.id, f.parentId]));
+  const inside = new Map<string, boolean>([[open, parents.has(open)]]);
+  return (id: string) => {
+    const path: string[] = [];
+    let current: string | null | undefined = id;
+    while (current && !inside.has(current)) {
+      // A cycle that comes back here without reaching the open folder is outside it.
+      inside.set(current, false);
+      path.push(current);
+      current = parents.get(current);
+    }
+    if (!current || !inside.get(current)) return false;
+    for (const step of path) inside.set(step, true);
+    return true;
+  };
+}
+
 /**
  * The folders on screen in the folder `open` (null: the top): the ones in it, or while searching every one below it whose
  * name matches. Folders first, then saved searches, each A to Z. A folder whose parent is gone shows at the top.
  */
 export function foldersAt(all: Collection[], open: string | null, q: string): Collection[] {
-  const ids = new Set(all.map((f) => f.id));
-  const parentOf = (f: Collection) => (f.parentId && ids.has(f.parentId) ? f.parentId : null);
-  const here = q.trim()
-    ? all.filter((f) => f.id !== open && matches(q, f.name) && (!open || folderPath(all, f.id).some((p) => p.id === open)))
-    : all.filter((f) => parentOf(f) === open);
+  let here: Collection[];
+  if (q.trim()) {
+    const inScope = open ? inFolder(all, open) : null;
+    here = all.filter((f) => f.id !== open && matches(q, f.name) && (!inScope || inScope(f.id)));
+  } else {
+    const ids = new Set(all.map((f) => f.id));
+    const parentOf = (f: Collection) => (f.parentId && ids.has(f.parentId) ? f.parentId : null);
+    here = all.filter((f) => parentOf(f) === open);
+  }
   return here.sort((a, b) => Number(a.kind === "smart") - Number(b.kind === "smart") || byName(a, b));
 }
 

@@ -33,6 +33,31 @@ describe("Media Library folders", () => {
     expect(names(foldersAt(all, "beach", "beach"))).toEqual([]); // not the open one itself
   });
 
+  it("searches through nonmatching parents and keeps ties in input order, with saved searches last", () => {
+    const list = [
+      f("saved", "Take 1", "trip", "smart"),
+      f("ten", "Take 10", "trip"),
+      f("first", "Take 2", "beach"),
+      f("second", "Take 2", "trip"),
+      f("outside", "Take 3", "lost"),
+      ...all,
+    ];
+    expect(foldersAt(list, "trip", "  TAKE ").map((c) => c.id)).toEqual(["first", "second", "ten", "saved"]);
+  });
+
+  it("only searches below an existing folder, even when its own parent is gone", () => {
+    const list = [...all, f("child", "Lost clip", "lost")];
+    expect(foldersAt(list, "gone", "lost")).toEqual([]);
+    expect(names(foldersAt(list, "lost", "lost"))).toEqual(["Lost clip"]);
+    expect(names(foldersAt(list, null, "lost"))).toEqual(["Lost clip", "Lost parent"]);
+  });
+
+  it("stops at cycles and still finds descendants when the open folder is in the cycle", () => {
+    const list = [f("a", "Shot A", "b"), f("b", "Shot B", "a"), f("c", "Shot C", "b"), f("d", "Shot D", "d")];
+    expect(names(foldersAt(list, "a", "shot"))).toEqual(["Shot B", "Shot C"]);
+    expect(foldersAt(list, "d", "shot")).toEqual([]);
+  });
+
   it("a drop puts the clips in the folder and takes them out of the one open; the top level takes them out only", () => {
     expect(moveSteps(null, "trip")).toEqual({ add: "trip" });
     expect(moveSteps("trip", "beach")).toEqual({ add: "beach", remove: "trip" });
