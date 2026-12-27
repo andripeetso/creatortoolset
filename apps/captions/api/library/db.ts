@@ -80,6 +80,8 @@ export function ensureLibraryIndexes(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_versions_full_sha ON asset_versions(full_sha256) WHERE full_sha256 IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_versions_unrooted ON asset_versions(root_tried_report, mac_device, from_device, created_by) WHERE root IS NULL;
     CREATE INDEX IF NOT EXISTS idx_versions_root_created_id ON asset_versions(root, created_at DESC, id DESC) WHERE root IS NOT NULL;
+    -- The timeline sweep checks for versions covered by its -1 fallback even when no library requested a watch.
+    CREATE INDEX IF NOT EXISTS idx_versions_pre_epoch ON asset_versions(created_at) WHERE created_at <= -1;
     CREATE INDEX IF NOT EXISTS idx_jobs_state_kind_run ON jobs(state, kind, run_after);
     CREATE INDEX IF NOT EXISTS idx_jobs_library_state ON jobs(library_id, state);
     CREATE INDEX IF NOT EXISTS idx_embeddings_model_version ON embeddings(model, version_id);
