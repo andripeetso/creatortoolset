@@ -72,6 +72,7 @@ import {
   openInCaptionStudio,
   patchReviewAsset,
   reviewApi,
+  REVIEW_ACCESS_DENIED,
   REVIEW_NOT_FOUND,
   reviewerName,
   setReviewerName,
@@ -170,7 +171,8 @@ export default function ReviewAssetPage() {
     : token
       ? `/api/review/s/${token}`
       : `/api/review/assets/${assetId}`;
-  return <ReviewScreen key={base} base={base} shared={!!(ptoken || token)} />;
+  const username = useMe()?.username;
+  return <ReviewScreen key={`${base}:${username ?? ""}`} base={base} shared={!!(ptoken || token)} />;
 }
 
 function ReviewScreen({ base, shared }: { base: string; shared: boolean }) {
@@ -178,10 +180,14 @@ function ReviewScreen({ base, shared }: { base: string; shared: boolean }) {
   const [params] = useSearchParams();
   // the video's saved view shows at once; the fetch below refreshes it (signed in: kept on this device, lib/local-cache)
   const shown = useCachedLoad<ReviewView>(base, () => api.get());
-  const view = shown.data;
+  const denied = shown.error === REVIEW_NOT_FOUND || shown.error === REVIEW_ACCESS_DENIED;
+  const view = denied ? null : shown.data;
   const loaded = !!view;
   const setView = shown.set;
-  const { refresh: refreshShown } = shown;
+  const { refresh: refreshShown, poll } = shown;
+  useEffect(() => {
+    if (denied && shown.data) setView(null);
+  }, [denied, shown.data, setView]);
   const [retrying, setRetrying] = useState(false);
   // a version picked here wins until the link itself changes
   const [picked, setPicked] = useState<{ n: number; search: string } | null>(null);
@@ -195,11 +201,14 @@ function ReviewScreen({ base, shared }: { base: string; shared: boolean }) {
     // the first load is the hook's. Signed in, change notices keep it live (lib/local-cache); a link opened without
     // this server's stream (a share link's reviewer) asks again every 5 s while shown
     if (!shared || !loaded) return;
+    let polling = false;
     const t = window.setInterval(() => {
-      if (document.visibilityState === "visible") void load();
+      if (polling || document.visibilityState !== "visible") return;
+      polling = true;
+      void poll(api.get).catch(() => {}).finally(() => { polling = false; });
     }, 5000);
     return () => window.clearInterval(t);
-  }, [load, shared, loaded]);
+  }, [api, poll, shared, loaded]);
 
   if (!view) {
     const missing = shown.error === REVIEW_NOT_FOUND;
@@ -208,6 +217,7 @@ function ReviewScreen({ base, shared }: { base: string; shared: boolean }) {
         <p role="status" className="max-w-sm">
           {!shown.error || retrying ? "Loading review…" : missing
             ? shared ? "This review link is turned off or not found. Ask the person who shared it for a new link." : REVIEW_NOT_FOUND
+            : denied ? "Could not open this review. Ask the owner for access."
             : "The review didn’t load. Check your connection and try again."}
         </p>
         {shown.error && !retrying && (

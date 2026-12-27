@@ -155,6 +155,45 @@ describe("review", () => {
     expect((await readMeta(id))!.name).toBe("Golden window B");
   });
 
+  it("validates only the current reviewer's visible comments and checks link access on every poll", async () => {
+    const { id } = await up("Review.mp4");
+    const share = (changes: object) => read(app.request(`/assets/${id}`, patch({ share: changes })));
+    const url = `/s/${(await share({ enabled: true })).share.token}`;
+    const guest = { "x-review-key": "g".repeat(24) };
+    const poll = (tag: string, headers = guest) => app.request(url, { headers: { ...headers, "If-None-Match": tag } });
+    const first = await app.request(url, { headers: guest });
+    expect(first.headers.get("cache-control")).toBe("no-store");
+    const empty = first.headers.get("etag")!;
+    expect(empty).toBeTruthy();
+    const same = await poll(empty);
+    expect(same.status).toBe(304);
+    expect(same.headers.get("etag")).toBe(empty);
+    expect(same.headers.get("cache-control")).toBe("no-store");
+    expect(await same.text()).toBe("");
+
+    const cm = await read(app.request(`${url}/comments`, json({ version: 1, author: "Reviewer", text: "Cut" }, guest)));
+    const added = await poll(empty);
+    expect(added.status).toBe(200);
+    expect((await read(added)).comments).toMatchObject([{ mine: true }]);
+    const tag = added.headers.get("etag")!;
+    expect((await poll(tag)).status).toBe(304);
+    const other = await poll(tag, { "x-review-key": "b".repeat(24) });
+    expect(other.status).toBe(200);
+    expect((await read(other)).comments).toMatchObject([{ mine: false }]);
+
+    await app.request(`${url}/comments/${cm.id}`, { ...json({ text: "New" }, guest), method: "PATCH" });
+    const changed = await poll(tag);
+    expect((await read(changed)).comments).toMatchObject([{ text: "New" }]);
+    await share({ download: true });
+    const downloadable = await poll(changed.headers.get("etag")!);
+    expect((await read(downloadable)).asset.download).toBe(true);
+    const latest = downloadable.headers.get("etag")!;
+    await share({ expiresAt: Date.now() - 1000 });
+    expect((await poll(latest)).status).toBe(410);
+    await share({ enabled: false });
+    expect((await poll(latest)).status).toBe(404);
+  });
+
   it("tells the owner's open screens about a reviewer's comment on a share link", async () => {
     const { syncApp } = await import("./lib/sync");
     // the review topic's newest change for `user`, from the hello of their change stream
@@ -450,6 +489,9 @@ describe("review", () => {
     const { share } = await read(app.request(`/projects/${project.id}`, patch({ share: { enabled: true } })));
     const p = `/p/${share.token}`;
 
+    const video = `${p}/a/${inside.id}`;
+    const tag = (await app.request(video)).headers.get("etag")!;
+    expect((await app.request(video, { headers: { "If-None-Match": tag } })).status).toBe(304);
     const listed = await read(app.request(p));
     expect(listed).toMatchObject({ name: "Client cut", assets: [{ id: inside.id, download: false }] });
     expect((await app.request(`${p}/a/${outside.id}`)).status).toBe(404);
