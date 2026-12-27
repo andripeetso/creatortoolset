@@ -51,16 +51,33 @@ export function useToolFolders<T extends { id: string }>(tool: FolderTool, items
   // the tool on Read for this account: folders open, nothing in them changes
   const editable = canChange(useMe(), tool);
   const data = load.data ?? EMPTY;
-  const byId = new Map(data.folders.map((f) => [f.id, f]));
+  const folderIds = new Set<string>();
+  const childCounts = new Map<string, number>();
+  for (const { id, parentId } of data.folders) {
+    folderIds.add(id);
+    if (parentId !== null) childCounts.set(parentId, (childCounts.get(parentId) ?? 0) + 1);
+  }
   /** the folder an item is in; null at the top (or when its folder is gone) */
   const folderOf = (id: string) => {
     const f = data.items[id];
-    return f && byId.has(f) ? f : null;
+    return f && folderIds.has(f) ? f : null;
   };
   const asked = params.get("f");
-  const open = asked && byId.has(asked) ? asked : null;
+  const open = asked && folderIds.has(asked) ? asked : null;
   const searching = !!q.trim();
-  const inside = (fid: string) => items.filter((i) => folderOf(i.id) === fid);
+  // Cards need both pictures and counts. Group this render's items once, in the order the tool supplied.
+  const contents = new Map<string, T[]>();
+  const here: T[] = [];
+  items.forEach((item) => {
+    const fid = folderOf(item.id);
+    if (!searching && fid === open) here.push(item);
+    if (fid === null) return;
+    const group = contents.get(fid);
+    if (group) group.push(item);
+    else contents.set(fid, [item]);
+  });
+  const inside = (fid: string) => contents.get(fid)?.slice() ?? [];
+  let destinations: ReturnType<typeof folderOptions<ToolFolder>> | undefined;
   const set = (change: (d: ToolFolders) => ToolFolders) => load.set((d) => change(d ?? EMPTY));
   const again = () => void load.refresh().catch(() => {});
 
@@ -70,16 +87,19 @@ export function useToolFolders<T extends { id: string }>(tool: FolderTool, items
     /** the folders on screen: in the open one, or every one whose name matches the search */
     folders: (searching ? data.folders.filter((f) => matches(q, f.name)) : data.folders.filter((f) => f.parentId === open)).sort(byName),
     /** the items on screen: in the open folder, or every match when searching */
-    here: searching ? items : items.filter((i) => folderOf(i.id) === open),
+    here: searching ? items : here,
     inside,
     /** "3 items", the folders inside counted too */
-    countOf: (fid: string) => inside(fid).length + data.folders.filter((f) => f.parentId === fid).length,
+    countOf: (fid: string) => (contents.get(fid)?.length ?? 0) + (childCounts.get(fid) ?? 0),
     to: (fid: string | null) => (fid ? `${pathname}?f=${fid}` : pathname),
     /** "Move to": the top, then every folder under its parent; not the one it is in */
-    options: (current: string | null) => [
-      ...(current ? [{ id: null, name: "Top level", depth: 0 }] : []),
-      ...folderOptions(data.folders).filter((f) => f.id !== current),
-    ],
+    options: (current: string | null) => {
+      destinations ??= folderOptions(data.folders);
+      return [
+        ...(current ? [{ id: null, name: "Top level", depth: 0 }] : []),
+        ...destinations.filter((f) => f.id !== current).map((f) => ({ ...f })),
+      ];
+    },
     folderOf,
     /** the dataTransfer type this tool's items carry when dragged onto a folder */
     dragType: `application/x-ct-${tool}-item`,
@@ -103,10 +123,10 @@ export function useToolFolders<T extends { id: string }>(tool: FolderTool, items
     },
     /** No question first: what was in it moves up one level (or is deleted, with `trash`), and ⌘Z makes the folder again with all of it back inside. */
     remove: async (f: ToolFolder) => {
-      const items = Object.keys(data.items).filter((id) => data.items[id] === f.id);
+      const assigned = Object.keys(data.items).filter((id) => data.items[id] === f.id);
       const kids = data.folders.filter((x) => x.parentId === f.id);
-      // with `trash` its items leave the screen with it, rather than showing at the top while they are deleted
-      const doomed = trash ? inside(f.id).map((i) => i.id) : [];
+      // Check membership at deletion time in case the tool changed its list since the cards rendered.
+      const doomed = trash ? items.filter((i) => folderOf(i.id) === f.id).map((i) => i.id) : [];
       set((d) => ({ ...d, folders: d.folders.filter((x) => x.id !== f.id), items: Object.fromEntries(Object.entries(d.items).filter(([id]) => !doomed.includes(id))) }));
       const tried = trash ? await Promise.allSettled(doomed.map((id) => trash.del(id))) : [];
       const gone = doomed.filter((_, n) => tried[n]?.status === "fulfilled");
@@ -120,7 +140,7 @@ export function useToolFolders<T extends { id: string }>(tool: FolderTool, items
         await Promise.allSettled(gone.map((id) => trash!.restore(id)));
         try {
           const back = await makeFolder(tool, f.name, f.parentId);
-          await Promise.all([items.length ? moveItems(tool, items, back.id) : null, ...kids.map((k) => patchFolder(tool, k.id, { parentId: back.id }))]);
+          await Promise.all([assigned.length ? moveItems(tool, assigned, back.id) : null, ...kids.map((k) => patchFolder(tool, k.id, { parentId: back.id }))]);
         } finally {
           again();
           if (trash) void trash.changed();
