@@ -3,7 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthVars } from "../auth";
 
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "library-uploads-"));
@@ -11,7 +11,7 @@ process.env.DATA_DIR = dir;
 // the reserve has its own tests below; the test disk may be a small one others fill meanwhile (a /tmp in memory)
 process.env.LIBRARY_DISK_RESERVE_GB = "0";
 const { libraryDb } = await import("./db");
-const { libraryApp } = await import("./routes");
+const { libraryApp, recordVersion } = await import("./routes");
 
 afterAll(() => {
   delete process.env.LIBRARY_DISK_RESERVE_GB;
@@ -51,6 +51,45 @@ const patch = (user: string, id: string, offset: number, body: Buffer | Readable
 
 const head = (user: string, id: string) => app.request(`/api/library/uploads/${id}`, { method: "HEAD", headers: who(user) });
 const finish = (user: string, id: string) => app.request(`/api/library/uploads/${id}/finish`, { method: "POST", headers: who(user) });
+
+describe("recordVersion search indexing", () => {
+  const version = (id: string) => ({ libraryId: "lib_a", versionId: id, sourceKey: id, filename: `${id}.mp4`, size: 1, sha256: id, by: "owner-a" });
+  const rows = (id: string) => libraryDb().prepare("SELECT title, tags FROM search_assets WHERE asset_id = ?").all(id);
+
+  beforeEach(() => {
+    libraryDb().exec("BEGIN");
+    return () => libraryDb().exec("ROLLBACK");
+  });
+
+  it("indexes a generated ID without scanning for a previous row", () => {
+    const d = libraryDb();
+    const prepare = vi.spyOn(d, "prepare");
+    try {
+      const id = recordVersion(d, { ...version("Sunrise"), assetId: null });
+      expect(rows(id)).toEqual([{ title: "Sunrise", tags: "" }]);
+      expect(prepare).not.toHaveBeenCalledWith(expect.stringMatching(/DELETE FROM search_assets/i));
+    } finally {
+      prepare.mockRestore();
+    }
+  });
+
+  it("keeps one row with the clip's title and tags across replacements and linked blur versions", () => {
+    const d = libraryDb();
+    const id = recordVersion(d, version("Beach"));
+    d.prepare("INSERT INTO asset_tags (asset_id, tag, source) VALUES (?, 'summer', 'user')").run(id);
+    expect(recordVersion(d, { ...version("Retake"), assetId: id })).toBe(id);
+    expect(rows(id)).toEqual([{ title: "Beach", tags: "summer" }]);
+    expect(recordVersion(d, { ...version("Blurred"), blurredOf: "Retake" })).toBe(id);
+    expect(rows(id)).toEqual([{ title: "Beach", tags: "summer" }]);
+  });
+
+  it("clears stale search rows even when the supplied ID is empty", () => {
+    const d = libraryDb();
+    d.exec("INSERT INTO search_assets (asset_id, library_id, title) VALUES ('', 'lib_a', 'Old')");
+    expect(recordVersion(d, { ...version("New"), assetId: "" })).toBe("");
+    expect(rows("")).toEqual([{ title: "New", tags: "" }]);
+  });
+});
 
 describe("library uploads", () => {
   it("resumes after a cut connection: the stored bytes give the offset, and the retry from it succeeds", async () => {
@@ -113,6 +152,7 @@ describe("library uploads", () => {
     expect((await patch("owner-a", second.id, 0, data, data.length)).status).toBe(204);
     expect(await read(finish("owner-a", second.id))).toEqual({ duplicateOf: made.assetId });
     expect(count()).toBe(before);
+    expect(libraryDb().prepare("SELECT title FROM search_assets WHERE asset_id = ?").all(made.assetId)).toEqual([{ title: "Clip" }]);
   });
 
   it("downloads the original under its own name, letters like õ included; the picture to play has no name", async () => {
@@ -484,7 +524,9 @@ describe("upload races and failures", () => {
 
   it("removes the moved original when the finish's transaction fails, and the upload is marked failed", async () => {
     const data = clip(1300, 40);
-    const init = await read(create("owner-a", data.length));
+    const upload = () => read(create("owner-a", data.length, { filename: "Sunset.mp4" }));
+    const matches = () => libraryDb().prepare("SELECT asset_id FROM search_assets WHERE search_assets MATCH 'Sunset'").all();
+    const init = await upload();
     await patch("owner-a", init.id, 0, data, data.length);
     const before = sources().length;
     libraryDb().exec("CREATE TRIGGER test_boom BEFORE UPDATE OF state ON uploads WHEN NEW.state = 'done' BEGIN SELECT RAISE(ABORT, 'boom'); END");
@@ -495,6 +537,12 @@ describe("upload races and failures", () => {
     }
     expect(sources()).toHaveLength(before);
     expect(libraryDb().prepare("SELECT state FROM uploads WHERE id = ?").get(init.id)).toEqual({ state: "failed" });
+    expect(matches()).toEqual([]);
+
+    const retry = await upload();
+    await patch("owner-a", retry.id, 0, data, data.length);
+    const { assetId } = await read(finish("owner-a", retry.id));
+    expect(matches()).toEqual([{ asset_id: assetId }]);
   });
 
   it("answers a cancel with 409 while a chunk is being written, and drops the file once the chunk has ended", async () => {
