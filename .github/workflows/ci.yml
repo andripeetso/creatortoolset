@@ -73,20 +73,21 @@ jobs:
           cp /usr/bin/ffmpeg /usr/bin/ffprobe ~/ffmpeg-tools/lib/
           ldd /usr/bin/ffmpeg /usr/bin/ffprobe | awk '$2 == "=>" && $3 ~ /^\// {print $3}' |
             sort -u | xargs cp -Lt ~/ffmpeg-tools/lib/
-          # Scope the library search path to these two commands.
+      - name: Prepare and check FFmpeg and ffprobe
+        run: |
+          # The sandbox changes HOME. Resolve the libraries relative to each wrapper
+          # and refresh both wrappers even when restoring an older cache entry.
           for tool in ffmpeg ffprobe; do
             cat > ~/ffmpeg-tools/bin/"$tool" <<'SH'
           #!/bin/bash
-          export LD_LIBRARY_PATH="$HOME/ffmpeg-tools/lib"
-          exec "$HOME/ffmpeg-tools/lib/${0##*/}" "$@"
+          export LD_LIBRARY_PATH="${0%/*}/../lib"
+          exec "$LD_LIBRARY_PATH/${0##*/}" "$@"
           SH
             chmod +x ~/ffmpeg-tools/bin/"$tool"
           done
-      - name: Check FFmpeg and ffprobe
-        run: |
           echo "$HOME/ffmpeg-tools/bin" >> "$GITHUB_PATH"
-          ~/ffmpeg-tools/bin/ffmpeg -version | head -1
-          ~/ffmpeg-tools/bin/ffprobe -version | head -1
+          env -u HOME ~/ffmpeg-tools/bin/ffmpeg -version | head -1
+          env -u HOME ~/ffmpeg-tools/bin/ffprobe -version | head -1
       - run: pnpm install --frozen-lockfile
       # the test browser is kept too, until the packages change
       - id: browser
