@@ -1,0 +1,223 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { afterEach, expect, it, vi } from "vitest";
+import type { BatchPlan, CalendarPost, SocialHome } from "@contracts/social";
+import SocialPage from "./SocialPage";
+import { when } from "./shared";
+
+vi.mock("@/components/AppBar", () => ({ AppBar: () => null }));
+vi.mock("@/lib/auth", () => ({ canChange: () => true, useMe: () => ({}) }));
+vi.mock("@/lib/workspace", () => ({ useWorkspace: () => "workspace" }));
+vi.mock("@/lib/workshop", () => ({}));
+vi.mock("@/lib/library", () => ({}));
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+let root: Root;
+afterEach(() => {
+  act(() => root.unmount());
+  document.body.replaceChildren();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+const video = { itemId: "first", versionId: "v1", pieceId: "piece", libraryId: "lib", title: "Tiny rolls", label: "A", caption: "First", winner: 0 };
+const post: CalendarPost = {
+  ...video,
+  account: "ig2",
+  handle: "second",
+  platform: "instagram",
+  trial: "manual",
+  state: "scheduled",
+  at: +new Date("2090-01-01T10:00"),
+  id: "post",
+  revision: "one",
+};
+const home: SocialHome = {
+  accounts: [
+    { key: "ig", handle: "tiny", platform: "instagram", here: true },
+    { key: "ig2", handle: "second", platform: "instagram", here: true },
+    { key: "fb", handle: "page", platform: "facebook", here: true },
+  ],
+  videos: [video, { ...video, label: "B", itemId: "second", versionId: "v2", caption: "Second" }],
+  posts: [],
+  rules: [],
+};
+async function show(handler: (url: string, body?: string) => unknown) {
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => Response.json(await handler(url, init?.body as string | undefined)));
+  root = createRoot(document.body.appendChild(document.createElement("div")));
+  await act(async () =>
+    root.render(
+      <MemoryRouter initialEntries={["/scheduler"]}>
+        <Routes>
+          <Route path="/scheduler/:tab?" element={<SocialPage />} />
+        </Routes>
+      </MemoryRouter>,
+    ),
+  );
+}
+const button = (label: string) =>
+  [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === label || b.getAttribute("aria-label") === label)!;
+const click = (element: HTMLElement) => act(async () => element.click());
+const press = (name: string) => click(button(name));
+const expand = () => click(document.querySelector<HTMLButtonElement>("article button[aria-expanded]")!);
+const select = (index: number, value: string) =>
+  act(async () => {
+    const el = document.querySelectorAll<HTMLSelectElement>('[role="dialog"] select')[index]!;
+    el.value = value;
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+const input = (el: HTMLInputElement | HTMLTextAreaElement, value: string) =>
+  act(async () => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value")!.set!.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+const refresh = () =>
+  act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+
+it("keeps the requested action exclusive while the actual video list loads", async () => {
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await show(async (url) => {
+    if (url.endsWith("tab=composer")) await wait;
+    return { ...home, posts: [post] };
+  });
+  await expand();
+  await press("Publish now");
+  for (const label of ["Edit", "Plan series", "Cancel schedule", "New post"]) expect(button(label).disabled).toBe(true);
+  await press("Edit");
+  await act(async () => release());
+  expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1);
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Publish a Reel");
+});
+
+it("uses the clicked trial's account and piece even when a different account comes first", async () => {
+  const requests: string[] = [];
+  await show((url) => {
+    requests.push(url);
+    if (url.includes("/trials?")) return [];
+    return { ...home, posts: [post] };
+  });
+  await expand();
+  await click(document.querySelector<HTMLAnchorElement>('article a[href*="trials"]')!);
+  expect(document.querySelector<HTMLSelectElement>('select[aria-label="Account"]')?.value).toBe("ig2");
+  expect(document.querySelector<HTMLSelectElement>('select[aria-label="Piece to test"]')?.value).toBe("piece");
+  expect(requests.at(-1)).toContain("/trials?account=ig2&piece=piece");
+});
+
+it("does not substitute another account for a disconnected trial", async () => {
+  const requests: string[] = [];
+  await show((url) => {
+    requests.push(url);
+    return { ...home, accounts: home.accounts.slice(0, 1), posts: [post] };
+  });
+  await expand();
+  await click(document.querySelector<HTMLAnchorElement>('article a[href*="trials"]')!);
+  expect(document.body.textContent).toContain("no longer connected");
+  expect(requests.some((url) => url.includes("/trials?"))).toBe(false);
+});
+
+it("keeps audiences separate across accounts and never sends a trial to Facebook", async () => {
+  const plans: BatchPlan[] = [];
+  await show((url, body) => {
+    if (!url.endsWith("/batch")) return home;
+    plans.push(...JSON.parse(body!).plans);
+    return { results: [{ id: "a" }, { id: "b" }] };
+  });
+  await press("Plan series");
+  await press("Add available");
+  await select(1, "manual");
+  await select(0, "ig2");
+  await select(1, "auto");
+  await select(0, "fb");
+  expect(document.querySelectorAll('[role="dialog"] select')).toHaveLength(1);
+  await select(0, "ig");
+  await press("Schedule 2 posts");
+  expect(plans.map((p) => [p.account, p.trial])).toEqual([
+    ["ig", "manual"],
+    ["ig", "manual"],
+  ]);
+  await press("Plan series");
+  await press("Add available");
+  await select(1, "manual");
+  await select(0, "fb");
+  await press("Schedule 2 posts");
+  expect(plans.slice(2).map((p) => [p.account, p.trial])).toEqual([
+    ["fb", undefined],
+    ["fb", undefined],
+  ]);
+});
+
+it("holds reviewed times through a clock change and moves them only on request", async () => {
+  const first = +new Date("2090-02-01T09:00");
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(first - 1000);
+  await show(() => home);
+  await press("Plan series");
+  await press("Add available");
+  const dialog = document.querySelector('[role="dialog"]')!;
+  expect(dialog.textContent).toContain(when(first));
+  vi.setSystemTime(first);
+  await refresh();
+  expect(dialog.textContent).toContain(when(first));
+  expect(dialog.textContent).toContain("This time has passed");
+  expect(button("Schedule 2 posts").disabled).toBe(true);
+  await press("Recalculate times");
+  expect(dialog.textContent).not.toContain(when(first));
+  expect(button("Schedule 2 posts").disabled).toBe(false);
+});
+
+it("refreshes all conflicts without losing order, edits or the approved times", async () => {
+  let posts: CalendarPost[] = [];
+  let submitted: BatchPlan[] = [];
+  await show((url, body) => {
+    if (!url.endsWith("/batch")) return { ...home, posts };
+    const plans: BatchPlan[] = JSON.parse(body!).plans;
+    if (!submitted.length) {
+      submitted = plans;
+      posts = plans.map((plan, i) => ({ ...post, account: "ig", versionId: "other" + i, id: "job" + i, at: plan.at }));
+      return { results: [{ error: "Conflict A" }, { error: "Conflict B" }] };
+    }
+    expect(plans[0]!.at).toBeGreaterThan(submitted[1]!.at);
+    submitted = plans;
+    return { results: [{ id: "one" }, { id: "two" }] };
+  });
+  await press("Plan series");
+  await press("Add available");
+  await press("Move up B");
+  await input(document.querySelector<HTMLTextAreaElement>("textarea")!, "Edited");
+  await press("Schedule 2 posts");
+  const dialog = document.querySelector('[role="dialog"]')!;
+  expect(dialog.textContent).toContain("Conflict A");
+  expect(dialog.textContent).toContain("Conflict B");
+  expect(dialog.textContent).toContain(when(submitted[0]!.at));
+  expect(button("Schedule 2 posts").disabled).toBe(true);
+  await press("Recalculate times");
+  await press("Schedule 2 posts");
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(submitted.map((p) => p.caption)).toEqual(["Edited", "First"]);
+});
+
+it("surfaces partial publication and searches older posts without polling history", async () => {
+  const calls: string[] = [];
+  await show((url) => {
+    calls.push(url);
+    if (url.endsWith("tab=calendar")) return { ...home, posts: [{ ...post, state: "done", id: "old", label: "Older video" }] };
+    return { ...home, moreHistory: true, posts: [{ ...post, state: "done", error: "Missing caption" }] };
+  });
+  expect(button("Needs attention 1")).toBeTruthy();
+  expect(document.body.textContent).toContain("Missing caption");
+  expect(document.querySelectorAll("article")).toHaveLength(1);
+  expect(calls).toEqual(["/api/library/social?tab=queue"]);
+  await input(document.querySelector<HTMLInputElement>('input[type="search"]')!, "Older video");
+  expect(document.body.textContent).toContain("Older video");
+  await refresh();
+  expect(calls.filter((url) => url.endsWith("tab=calendar"))).toHaveLength(1);
+  expect(calls.at(-1)).toContain("tab=queue");
+});

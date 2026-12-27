@@ -5,20 +5,28 @@ import { destinationName, type BatchPlan, type BatchResult, type SocialHome, typ
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Alert, input, muted, social, useAction, when } from "./shared";
-import { dayKey, fillSlots, thumb, usualTimes, zone } from "./planning";
+import { dayKey, fillSlots, occupiedMinutes, thumb, usualTimes, zone } from "./planning";
 
 type Props = {
   home: SocialHome;
+  live: SocialHome["posts"];
+  refreshing: boolean;
+  reload: () => void;
+  error?: string;
   account: string;
   day: Date;
   close: (at?: number, view?: undefined, accounts?: string[]) => void;
 };
 
-export function Series({ home, account, day, close }: Props) {
+export function Series({ home, live, refreshing, reload, error, account, day, close }: Props) {
   const choices = home.accounts.filter((a) => a.publishingPermission !== "expired" && a.publishingPermission !== "missing");
   const [key, setKey] = useState(account || choices.find((a) => a.here && a.platform === "instagram")?.key || choices[0]?.key || "");
   const target = choices.find((a) => a.key === key);
-  const [trial, setTrial] = useState<Trial | "">("");
+  const [audiences, setAudiences] = useState<Record<string, Trial | "">>({});
+  const trial = target?.platform === "instagram" ? (audiences[key] ?? "") : "";
+  // Freeze the availability used to lay out the plan. Later reads only mark conflicts.
+  const [basis, setBasis] = useState(() => ({ posts: home.posts, now: Date.now() }));
+  const [issues, setIssues] = useState(new Map<string, string>());
   const [search, setSearch] = useState("");
   const [selected, setSelected] = useState<SocialVideo[]>([]);
   const [start, setStart] = useState(dayKey(+day < Date.now() ? new Date() : day));
@@ -27,11 +35,28 @@ export function Series({ home, account, day, close }: Props) {
   const save = useAction();
   const needle = search.toLowerCase().trim();
   const matches = home.videos.filter((v) => (v.title + " " + v.label).toLowerCase().includes(needle));
-  const used = new Set(home.posts.filter((p) => p.account === key && p.state !== "cancelled" && p.state !== "failed").map((p) => p.versionId));
+  const now = Date.now();
+  const occupied = occupiedMinutes(live, key);
+  const used = new Set(
+    [...home.posts.filter((p) => p.state === "done"), ...live]
+      .filter((p) => p.account === key && p.state !== "cancelled" && p.state !== "failed")
+      .map((p) => p.versionId),
+  );
   const picked = new Set(selected.map((v) => v.versionId));
-  const slots = fillSlots(start, times, Math.max(1, selected.length), home.posts, key, Date.now());
+  const slots = fillSlots(start, times, Math.max(1, selected.length), basis.posts, key, basis.now);
+  const conflicts = slots.map((at) =>
+    at <= now ? "This time has passed." : occupied.has(Math.floor(at / 60000)) ? "This time is taken." : undefined,
+  );
+  function recalculate() {
+    setBasis({ posts: live, now: Date.now() });
+    if (start < dayKey(new Date())) setStart(dayKey(new Date()));
+    setIssues(new Map());
+  }
   const valid =
     target &&
+    !refreshing &&
+    !error &&
+    !conflicts.some(Boolean) &&
     slots.length === selected.length &&
     selected.length > 0 &&
     new Set(times).size === times.length &&
@@ -53,14 +78,23 @@ export function Series({ home, account, day, close }: Props) {
       at: slots[i]!,
       trial: trial || undefined,
     }));
+    setIssues(new Map());
     void save.run(
       async () => {
         const { results } = await social<BatchResult>("/batch", { plans, confirm: true });
-        const issue = results.findIndex((r) => r.error);
-        if (issue >= 0) throw new Error(selected[issue]!.label + " · " + results[issue]!.error);
-        if (results.length !== plans.length || results.some((r) => !r.id)) throw new Error("Check the queue before trying again.");
+        const problems = new Map<string, string>();
+        results.forEach((result, i) => {
+          if (result.error && plans[i]) problems.set(plans[i].versionId, result.error);
+        });
+        if (!problems.size && (results.length !== plans.length || results.some((r) => !r.id)))
+          throw new Error("Check the queue before trying again.");
+        return problems;
       },
-      () => close(slots[0], undefined, [key]),
+      (problems) => {
+        if (!problems.size) return close(slots[0], undefined, [key]);
+        setIssues(problems);
+        reload();
+      },
     );
   }
   return (
@@ -85,7 +119,8 @@ export function Series({ home, account, day, close }: Props) {
                   className={input}
                   onChange={(e) => {
                     setKey(e.target.value);
-                    if (choices.find((a) => a.key === e.target.value)?.platform !== "instagram") setTrial("");
+                    setBasis({ posts: live, now: Date.now() });
+                    setIssues(new Map());
                   }}
                 >
                   {!target && <option value={key}>Choose an account</option>}
@@ -99,7 +134,7 @@ export function Series({ home, account, day, close }: Props) {
               {target?.platform === "instagram" && (
                 <label>
                   Reel type
-                  <select className={input} value={trial} onChange={(e) => setTrial(e.target.value as Trial | "")}>
+                  <select className={input} value={trial} onChange={(e) => setAudiences({ ...audiences, [key]: e.target.value as Trial | "" })}>
                     <option value="">Regular Reel</option>
                     <option value="manual">Manual trial</option>
                     <option value="auto">Automatic trial</option>
@@ -239,7 +274,10 @@ export function Series({ home, account, day, close }: Props) {
                         <X />
                       </Button>
                     </div>
-                    {used.has(v.versionId) && <Alert error="Already in the queue or history for this account." />}
+                    <Alert
+                      error={issues.get(v.versionId) ?? (used.has(v.versionId) ? "Already in the queue or history for this account." : undefined)}
+                    />
+                    <Alert error={conflicts[i]} />
                     <details>
                       <summary className="cursor-pointer text-xs text-muted-foreground">
                         Post description · {v.caption.length}/{POST_LIMIT}
@@ -258,7 +296,26 @@ export function Series({ home, account, day, close }: Props) {
           </fieldset>
         </div>
         <div className="shrink-0 space-y-2 border-t bg-background p-4">
-          <Alert error={save.error} />
+          <Alert error={save.error || error} />
+          {error && (
+            <Button variant="outline" disabled={refreshing} onClick={reload}>
+              Retry
+            </Button>
+          )}
+          {refreshing ? (
+            <p role="status" className={muted}>
+              Checking availability…
+            </p>
+          ) : (
+            (selected.some((v) => issues.has(v.versionId)) || conflicts.some(Boolean) || (start && start < dayKey(new Date()))) && (
+              <div className="flex flex-wrap items-center justify-between gap-1 text-sm">
+                <span>Check the highlighted posts before scheduling.</span>
+                <Button size="sm" variant="outline" disabled={save.busy || !!error} onClick={recalculate}>
+                  Recalculate times
+                </Button>
+              </div>
+            )
+          )}
           <div className="flex flex-wrap items-center justify-end gap-2">
             {target && (
               <span className="mr-auto text-sm">

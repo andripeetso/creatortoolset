@@ -541,6 +541,34 @@ describe("social calendar", () => {
     }
   });
 
+  it("limits the live queue to recent successes while keeping older warnings, pending posts and full history", async () => {
+    const f = await final();
+    const { id: itemId, versionId } = f.piece.items[0]!;
+    const insert = libraryDb().prepare(`INSERT INTO publications
+      (id,piece_item_id,version_id,account,platform,handle,state,created_by,created_at,caption,error)
+      VALUES(?,?,?,?,'instagram','tiny','done','ana',?,?,?)`);
+    // Other dispatch tests advance the worker clock. Keep this history newer than their scheduled dates.
+    const now = Date.now() + 7 * 86400000;
+    const queue = async () => (await (await call(root + "?tab=queue")).json()) as SocialHome;
+    const id = (n: number) => "history-" + itemId + "-" + n;
+    try {
+      for (let i=0;i<=41;i++) insert.run(id(i),itemId,versionId,account,now+i,"Saved " + i,i===0 ? "Missing caption" : null);
+      const plan = {itemId, versionId, account, at: now + 600000, caption: "Next"};
+      const { ids } = await (await call(root + "/schedule", {plans:[plan]})).json() as {ids:string[]};
+      const live = await queue();
+      expect(live.moreHistory).toBe(true);
+      const rows = live.posts.filter(p=>p.itemId===itemId);
+      expect(rows.filter(p=>p.state==="done" && !p.error)).toHaveLength(40);
+      expect(rows.some(p=>p.id===id(0) && p.error)).toBe(true);
+      expect(rows.some(p=>p.id===ids[0] && p.state==="scheduled")).toBe(true);
+      expect(rows.some(p=>p.id===id(1))).toBe(false);
+      expect((await home()).posts.find(p=>p.id===id(1))?.caption).toBe("Saved 1");
+    } finally {
+      libraryDb().prepare("DELETE FROM social_schedule WHERE item=?").run(itemId);
+      libraryDb().prepare("DELETE FROM publications WHERE piece_item_id=?").run(itemId);
+    }
+  });
+
   it("replaces only the reviewed pending send and keeps the original file and caption in history", async () => {
     const seen = meta();
     const f = await final();

@@ -27,8 +27,16 @@ export default function SocialPage() {
 
 function Social() {
   const { tab } = useParams();
-  const [query] = useSearchParams();
-  const [selected, setSelected] = useState(query.get("account") ?? "");
+  const [query, setQuery] = useSearchParams();
+  const selected = query.get("account") ?? "";
+  function setSelected(key: string) {
+    const next = new URLSearchParams(query);
+    next.delete("instagram");
+    next.delete("piece");
+    if (key) next.set("account", key);
+    else next.delete("account");
+    setQuery(next, { replace: true });
+  }
   const [page, title] = tabs.find(([id]) => id === tab) ?? tabs[0];
   const editable = canChange(useMe(), "media");
   const showAgenda = useRef(false);
@@ -36,17 +44,20 @@ function Social() {
     const at = Number(query.get("day"));
     return at && Number.isFinite(new Date(at).getTime()) ? new Date(at) : new Date();
   });
-  const start = new Date(day.getFullYear(), day.getMonth(), 1);
-  const from = +start - 7 * 86400000;
-  const until = +new Date(day.getFullYear(), day.getMonth() + 1, 8);
   const planning = page === "calendar" || page === "queue";
-  const path = "?tab=" + (planning ? "calendar" : page) + (page === "calendar" ? "&from=" + from + "&until=" + until : "");
-  const { data: home, error, busy, refresh } = useReport<SocialHome>(path, planning || page === "replies" ? 30000 : undefined);
+  let path = "?tab=" + page;
+  if (page === "calendar") {
+    const from = +new Date(day.getFullYear(), day.getMonth(), -6);
+    const until = +new Date(day.getFullYear(), day.getMonth() + 1, 8);
+    path += "&from=" + from + "&until=" + until;
+  }
+  const { data: home, checked, error, busy, refresh } = useReport<SocialHome>(path, planning || page === "replies" ? 30000 : undefined);
   const accounts = home?.accounts.filter((a) => page !== "trials" || a.platform === "instagram") ?? [];
+  const linkedTrial = page === "trials" && !!selected;
   const account =
     accounts.find((a) => a.key === selected)?.key ??
     ((!selected && accounts.find((a) => a.platform === "instagram" && a.handle === query.get("instagram"))?.key) ||
-      (planning ? "" : (accounts[0]?.key ?? "")));
+      (planning || linkedTrial ? "" : (accounts[0]?.key ?? "")));
   const props = home && { home, editable, account, refresh };
   return (
     <div className="flex min-h-dvh flex-col">
@@ -56,11 +67,19 @@ function Social() {
           {tabs.map(([key, label, Icon]) => (
             <Link
               key={key}
-              to={base + key}
+              to={
+                base +
+                key +
+                (account && (key !== "trials" || accounts.some((a) => a.key === account && a.platform === "instagram"))
+                  ? "?account=" + encodeURIComponent(account)
+                  : "")
+              }
               aria-current={key === page ? "page" : undefined}
               className={
                 "flex shrink-0 justify-center items-center gap-1.5 border-b-2 px-2 py-2 text-xs font-medium sm:gap-2 sm:px-3 sm:py-2.5 sm:text-sm " +
-                (key === page ? "border-violet-500 text-violet-600 dark:text-violet-400" : "border-transparent text-muted-foreground hover:text-foreground")
+                (key === page
+                  ? "border-violet-500 text-violet-600 dark:text-violet-400"
+                  : "border-transparent text-muted-foreground hover:text-foreground")
               }
             >
               <Icon size={16} />
@@ -77,6 +96,7 @@ function Social() {
               onChange={(e) => setSelected(e.target.value)}
               className={input + " max-w-full flex-1 sm:w-auto sm:flex-none sm:max-w-md"}
             >
+              {linkedTrial && !account && accounts.length > 0 && <option value="">Choose Instagram account</option>}
               {planning && <option value="">All accounts</option>}
               {accounts.map((a) => (
                 <option value={a.key} key={a.key}>
@@ -101,6 +121,11 @@ function Social() {
           </div>
         )}
         {!home && !error && <p className={muted}>Loading…</p>}
+        {home && linkedTrial && !account && accounts.length > 0 && (
+          <p role="status" className={muted}>
+            This trial’s Instagram account is no longer connected.
+          </p>
+        )}
         {home && !accounts.length && (
           <p className="rounded-lg border p-4 text-sm">
             {page === "trials" ? "Connect Instagram to compare trials. " : "Connect an Instagram account or Facebook Page for this workspace. "}
@@ -116,6 +141,7 @@ function Social() {
             <Calendar
               key={page}
               queue={page === "queue"}
+              checked={checked}
               {...props}
               day={day}
               setDay={setDay}
@@ -125,7 +151,7 @@ function Social() {
           ) : page === "replies" ? (
             <Replies {...props} key={account} />
           ) : (
-            account && <Reports {...props} key={page + account} page={page} />
+            account && <Reports {...props} key={page + account + query.get("piece")} page={page} initialPiece={query.get("piece")} />
           ))}
       </main>
     </div>

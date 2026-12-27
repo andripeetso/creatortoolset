@@ -15,7 +15,7 @@ export const status = {
 };
 
 export function needsAttention(p: CalendarPost, now: number) {
-  return p.state === "failed" || p.state === "unconfirmed" || (p.state === "scheduled" && p.at < now);
+  return (p.state === "done" && !!p.error) || p.state === "failed" || p.state === "unconfirmed" || (p.state === "scheduled" && p.at < now);
 }
 
 // Only suggest times repeated on different days. A queue describes habits, not audience performance.
@@ -36,14 +36,16 @@ export function usualTimes(posts: CalendarPost[], account: string) {
     .sort();
 }
 
+export function occupiedMinutes(posts: CalendarPost[], account: string) {
+  return new Set(posts.filter((p) => p.account === account && p.state !== "cancelled" && p.state !== "failed").map((p) => Math.floor(p.at / 60000)));
+}
+
 export function fillSlots(start: string, times: string[], count: number, posts: CalendarPost[], account: string, now: number) {
   const slots: number[] = [];
   const hours = [...new Set(times)].sort();
   const date = new Date(start + "T12:00");
   if (dayKey(date) !== start || !hours.length || hours.some((t) => !/^([01]\d|2[0-3]):[0-5]\d$/.test(t))) return slots;
-  const taken = new Set(
-    posts.filter((p) => p.account === account && p.state !== "cancelled" && p.state !== "failed").map((p) => Math.floor(p.at / 60000)),
-  );
+  const taken = occupiedMinutes(posts, account);
   // Step in local calendar days, so a clock change never shifts later posts.
   const today = new Date(now);
   if (start < dayKey(today)) return slots;
@@ -62,4 +64,14 @@ export function trialRates(stats: TrialStats) {
   const rate = (count?: number) =>
     stats.reach && stats.reach > 0 && count !== undefined ? Math.round((count * 10000) / stats.reach) / 10 : undefined;
   return { ...stats, saveRate: rate(stats.saved), shareRate: rate(stats.shares) };
+}
+
+export function postsByDay(posts: CalendarPost[]) {
+  const days = new Map<string, CalendarPost[]>();
+  for (const post of posts) {
+    const key = dayKey(new Date(post.at));
+    if (!days.has(key)) days.set(key, []);
+    days.get(key)!.push(post);
+  }
+  return days;
 }

@@ -65,6 +65,7 @@ export interface ReplyRule extends Omit<RuleInput, "enabled"> {
   lastSent: number | null;
 }
 export interface SocialHome {
+  moreHistory?: boolean;
   accounts: PublishAccount[];
   videos: SocialVideo[];
   posts: CalendarPost[];

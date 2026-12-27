@@ -144,16 +144,40 @@ function rules(s: Scope) {
     .all(s.owner, s.workspace) as unknown as ReplyRule[];
 }
 
+// Keep all outstanding work and warnings. Read only the newest successful posts' captions on each refresh.
+function queuePage(s: Scope, items: SocialVideo[]) {
+  const rows = db().prepare(`
+    WITH visible AS (
+      SELECT q.id, q.at, (q.started IS NOT NULL AND q.error IS NULL AND p.state IS 'done' AND p.error IS NULL) AS completed
+      FROM social_schedule q LEFT JOIN publications p ON p.id=q.id
+      WHERE q.owner=? AND q.workspace=? AND q.cancelled IS NULL
+      UNION ALL
+      SELECT p.id, p.created_at, (p.state='done' AND p.error IS NULL)
+      FROM publications p WHERE p.created_by=? AND p.piece_item_id IN (SELECT value FROM json_each(?))
+        AND NOT EXISTS (SELECT 1 FROM social_schedule q WHERE q.id=p.id)
+    )
+    SELECT id, completed FROM (
+      SELECT *, row_number() OVER (PARTITION BY completed ORDER BY at DESC, id DESC) AS position FROM visible
+    ) WHERE NOT completed OR position <= 41 ORDER BY completed, position
+  `).all(s.owner, s.workspace, s.owner, JSON.stringify(items.map(v => v.itemId)));
+  const moreHistory = rows.filter(row => row.completed).length > 40;
+  if (moreHistory) rows.pop();
+  return { ids: rows.map(row => String(row.id)), moreHistory };
+}
+
 async function home(s: Scope, tab?: string, from?: number, until?: number): Promise<SocialHome> {
   const full = !tab || tab === "composer";
-  const items = full || tab === "trials" || tab === "calendar" || tab === "ads" ? await videos(s, undefined, full) : [];
-  const all = items.length || tab === "calendar" || full ? calendar(s, items) : [];
+  const planning = tab === "queue" || tab === "calendar";
+  const items = full || tab === "trials" || planning || tab === "ads" ? await videos(s, undefined, full) : [];
+  const page = tab === "queue" ? queuePage(s, items) : undefined;
+  const all = page ? calendar(s, items, { posts: page.ids }) : items.length || planning || full ? calendar(s, items) : [];
   const posts = tab === "calendar" && from && until ? all.filter((p) => p.state === "scheduled" || (p.at >= from && p.at < until)) : all;
   const visible = new Set(posts.map((p) => p.itemId));
   return {
     accounts: await destinations(s.owner, s.workspace),
     posts,
-    videos: tab === "calendar" ? items.filter((v) => visible.has(v.itemId)) : items,
+    ...(page && { moreHistory: page.moreHistory }),
+    videos: planning ? items.filter((v) => visible.has(v.itemId)) : items,
     rules: !tab || tab === "replies" ? rules(s) : [],
   };
 }

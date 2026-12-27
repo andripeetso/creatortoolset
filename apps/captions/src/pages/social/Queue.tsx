@@ -2,17 +2,19 @@ import { useState, type ReactNode } from "react";
 import { ChevronDown, CircleAlert, CircleCheck, Clock3, ExternalLink, FlaskConical, Search } from "lucide-react";
 import type { CalendarPost } from "@contracts/social";
 import { Button } from "@/components/ui/button";
-import { dayKey, needsAttention, status, thumb, time, zone } from "./planning";
+import { dayKey, needsAttention, postsByDay, status, thumb, time, zone } from "./planning";
 import { input, muted } from "./shared";
 
 type Props = {
   posts: CalendarPost[];
   details: (post: CalendarPost) => ReactNode;
   actions: ReactNode;
+  older?: () => void;
+  loading?: boolean;
   day: string;
   setDay: (key: string) => void;
 };
-export function Queue({ posts, details, actions, day, setDay }: Props) {
+export function Queue({ posts, details, actions, day, setDay, older, loading }: Props) {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("All");
   const [expanded, setExpanded] = useState("");
@@ -33,18 +35,13 @@ export function Queue({ posts, details, actions, day, setDay }: Props) {
     "Needs attention": (p) => needsAttention(p, now),
   };
   const filtered = matching.filter(checks[filter]!);
-  const days = new Map<string, CalendarPost[]>();
-  for (const p of filtered) {
-    const key = dayKey(new Date(p.at));
-    if (!days.has(key)) days.set(key, []);
-    days.get(key)!.push(p);
-  }
+  const days = postsByDay(filtered);
   const activeDay = week.includes(day) ? day : "";
   const visible = activeDay ? (days.get(activeDay) ?? []) : filtered;
   const sections: [string, CalendarPost[]][] = [
     ["Needs attention", visible.filter((p) => needsAttention(p, now)).reverse()],
     ["Up next", visible.filter((p) => !needsAttention(p, now) && p.state !== "done")],
-    ["Published", visible.filter((p) => p.state === "done").reverse()],
+    ["Published", visible.filter((p) => p.state === "done" && !needsAttention(p, now)).reverse()],
   ];
   return (
     <section className="min-w-0 space-y-5">
@@ -57,7 +54,10 @@ export function Queue({ posts, details, actions, day, setDay }: Props) {
             placeholder="Search posts"
             className={input + " pl-9"}
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              if (e.target.value.trim()) older?.();
+            }}
           />
         </label>
         <div className="flex gap-2">{actions}</div>
@@ -119,7 +119,11 @@ export function Queue({ posts, details, actions, day, setDay }: Props) {
               setLimit(40);
             }}
           >
-            {label} <span className="text-xs tabular-nums text-muted-foreground">{matching.filter(check).length}</span>
+            {label}{" "}
+            <span className="text-xs tabular-nums text-muted-foreground">
+              {matching.filter(check).length}
+              {older && !["Upcoming", "Needs attention"].includes(label) && "+"}
+            </span>
           </Button>
         ))}
         {activeDay && (
@@ -128,7 +132,12 @@ export function Queue({ posts, details, actions, day, setDay }: Props) {
           </Button>
         )}
       </div>
-      {!visible.length && (
+      {loading && (
+        <p role="status" className={muted}>
+          Loading older posts…
+        </p>
+      )}
+      {!loading && !visible.length && (
         <p className={"rounded-xl border border-dashed py-12 text-center " + muted}>{posts.length ? "No matching posts" : "No posts"}</p>
       )}
       {sections.map(
@@ -187,7 +196,11 @@ export function Queue({ posts, details, actions, day, setDay }: Props) {
                               </span>
                             </span>
                           </span>
-                          <span className="hidden w-[35%] text-sm text-muted-foreground lg:line-clamp-2">{p.caption}</span>
+                          {p.state === "done" && p.error ? (
+                            <span className="max-w-[35%] break-words text-xs text-amber-700 dark:text-amber-400">{p.error}</span>
+                          ) : (
+                            <span className="hidden w-[35%] text-sm text-muted-foreground lg:line-clamp-2">{p.caption}</span>
+                          )}
                           <ChevronDown size={16} className={open ? "rotate-180" : ""} />
                         </button>
                         {p.url && (
@@ -215,6 +228,11 @@ export function Queue({ posts, details, actions, day, setDay }: Props) {
               )}
             </section>
           ),
+      )}
+      {older && !loading && (
+        <Button variant="outline" onClick={older}>
+          Load older posts
+        </Button>
       )}
     </section>
   );

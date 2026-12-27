@@ -17,9 +17,9 @@ const explain = {
     "Test different openings by scheduling versions of the same Finals piece as trials. Results cover each trial’s lifetime. Marking a winner only changes Finals.",
 };
 
-export function Reports(props: Panel & { page: keyof typeof explain }) {
+export function Reports(props: Panel & { page: keyof typeof explain; initialPiece?: string | null }) {
   const { page, account } = props;
-  const [piece, setPiece] = useState("");
+  const [piece, setPiece] = useState(() => props.home.videos.find(v=>v.pieceId===props.initialPiece)?.pieceId ?? "");
   const [limit, setLimit] = useState(5);
   const byVersion = new Map(props.home.videos.map((v) => [v.versionId, v.pieceId]));
   const tested = [
