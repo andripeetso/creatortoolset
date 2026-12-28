@@ -179,6 +179,7 @@ it("previews a weekly schedule and saves only on request for the selected accoun
     return home;
   });
   await click(document.querySelector<HTMLAnchorElement>('a[href*="/scheduler/times"]')!);
+  await chooseProfile("tiny");
   await press("Every day");
   await press("Add time");
   expect(document.body.textContent).toContain("Skips times");
@@ -201,6 +202,7 @@ it("expires openings and refreshes occupied times without losing edits", async (
   let posts: CalendarPost[] = [];
   await show(() => ({ ...home, posts }));
   await click(document.querySelector<HTMLAnchorElement>('a[href*="/scheduler/times"]')!);
+  await chooseProfile("tiny");
   await press("Add time");
   const date = () => document.querySelector("aside span")?.textContent;
   const today = date();
@@ -366,4 +368,83 @@ it("changes the calendar day and move field without rewriting a scheduled instan
   await click(event);
   expect(document.querySelector<HTMLInputElement>('input[name="at"]')?.value).toBe("2090-01-01T19:30");
   expect(writes).toEqual([]);
+});
+
+async function chooseProfile(handle: string) {
+  const menu = button("Choose a profile");
+  await act(async () => menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+  await click([...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.includes("@" + handle))!);
+}
+
+it("keeps the sender explicit and restores the calendar scope separately", async () => {
+  await show(() => home, "/scheduler/calendar?account=ig2&view=week");
+  const visit = (tab: string) => click(document.querySelector<HTMLAnchorElement>('nav a[href^="/scheduler/' + tab + '"]')!);
+  await visit("replies");
+  expect(button("Try this example")).toBeUndefined();
+  await chooseProfile("page");
+  expect(button("Try this example")).toBeTruthy();
+  await visit("calendar");
+  expect(button("Week").getAttribute("aria-pressed")).toBe("true");
+  expect(button("Instagram · @second")).toBeTruthy();
+  await visit("replies");
+  expect(button("Facebook · @page")).toBeTruthy();
+});
+
+it("never silently substitutes a disconnected sender", async () => {
+  await show(() => home, "/scheduler/replies?account=gone");
+  expect(document.body.textContent).toContain("no longer connected");
+  expect(button("Try this example")).toBeUndefined();
+});
+
+it("shows recent Queue posts immediately during revalidation and replaces them on response", async () => {
+  let release!: () => void;
+  let slow = false;
+  await show(async (url) => {
+    if (slow && url.endsWith("tab=queue")) {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return home;
+    }
+    return { ...home, posts: [post] };
+  });
+  await click(document.querySelector<HTMLAnchorElement>('nav a[href$="/calendar"]')!);
+  slow = true;
+  await click(document.querySelector<HTMLAnchorElement>('nav a[href$="/queue"]')!);
+  expect(document.querySelector("article")).toBeTruthy();
+  expect(button("Refresh").disabled).toBe(true);
+  await act(async () => release());
+  expect(document.querySelector("article")).toBeNull();
+});
+
+it("allows rapid month changes and ignores superseded history responses", async () => {
+  const waiting: ((data: SocialHome) => void)[] = [];
+  let slow = false;
+  await show(() => (slow ? new Promise<SocialHome>((resolve) => waiting.push(resolve)) : home), "/scheduler");
+  slow = true;
+  await press("Next month");
+  expect(document.body.textContent).toContain("Loading calendar history");
+  await press("Next month");
+  expect(waiting.length).toBe(2);
+  await act(async () => waiting[1]!(home));
+  await act(async () => waiting[0]!({ ...home, accounts: [] }));
+  expect(button("All platforms")).toBeTruthy();
+  expect(document.body.textContent).not.toContain("Loading calendar history");
+});
+
+it("can cancel a slow video picker before the library arrives", async () => {
+  let release!: () => void;
+  await show(async (url) => {
+    if (url.endsWith("tab=composer"))
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    return home;
+  });
+  await press("New post");
+  expect(document.querySelector('[role="status"]')?.textContent).toContain("Loading videos");
+  await press("Cancel");
+  await act(async () => release());
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(button("New post").disabled).toBe(false);
 });

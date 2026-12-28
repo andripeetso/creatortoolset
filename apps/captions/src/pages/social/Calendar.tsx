@@ -37,6 +37,7 @@ export function Calendar(
     queue?: boolean;
     schedules?: PostingTimes[];
     checked?: number;
+    loadingRange?: boolean;
     day?: Date;
     setDay?: (date: Date) => void;
     platform?: CalendarPost["platform"];
@@ -346,18 +347,16 @@ export function Calendar(
           <Button onClick={history.refresh}>Retry</Button>
         </div>
       )}
-      {action && picker.busy && !data && <p role="status">Loading videos…</p>}
-      {action && !data && picker.error && (
-        <div>
-          <Alert error={picker.error} />
-          <Button onClick={picker.refresh}>Retry</Button>
-          <Button variant="ghost" onClick={() => close()}>
-            Cancel
-          </Button>
+      {action && !data && (
+        <div className="fixed inset-x-3 bottom-[max(1rem,env(safe-area-inset-bottom))] z-50 mx-auto flex max-w-md items-center gap-3 rounded-xl border bg-popover p-3 text-sm text-popover-foreground shadow-lg">
+          {!picker.error && <span className="size-4 shrink-0 rounded-full border-2 border-primary border-t-transparent motion-safe:animate-spin" />}
+          <span role="status" className="mr-auto">{picker.error || "Loading videos…"}</span>
+          {picker.error && <Button onClick={picker.refresh}>Retry</Button>}
+          <Button variant="outline" onClick={() => close()}>Cancel</Button>
         </div>
       )}
-
-      {filteredEmpty && props.clearFilter && (
+      {props.loadingRange && <span role="status" className="sr-only">Loading calendar history…</span>}
+      {!props.loadingRange && filteredEmpty && props.clearFilter && (
         <div role="status" className="flex flex-wrap items-center gap-2 rounded-lg bg-muted px-3 py-2 text-sm">
           No posts match this filter{props.queue ? "" : " this " + view}.
           <button className="font-semibold underline underline-offset-4" onClick={props.clearFilter}>

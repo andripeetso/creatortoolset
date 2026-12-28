@@ -60,9 +60,8 @@ export function ZonePicker({
 }) {
   const [open, setOpen] = useState(false);
   const [query, search] = useState("");
-  const zones = [...new Set([value, localZone, "UTC", ...supported])].filter((z) =>
-    zoneName(z).toLowerCase().includes(query.toLowerCase().trim().replaceAll("_", " ")),
-  );
+  const term = query.toLowerCase().trim().replaceAll("_", " ");
+  const zones = open ? [...new Set([value, localZone, "UTC", ...supported])].filter((z) => zoneName(z).toLowerCase().includes(term)) : [];
   return (
     <Popover
       open={open}
@@ -74,7 +73,8 @@ export function ZonePicker({
       <PopoverTrigger asChild>
         <Button variant="outline" size="sm" disabled={disabled} aria-label={label + ", " + zoneName(value)} className="max-w-full">
           <Globe2 />
-          <span className="truncate">{zoneName(value)}</span>
+          <span className="hidden truncate sm:block">{zoneName(value)}</span>
+          <span className="max-w-24 truncate sm:hidden">{zoneName(value).split("/").at(-1)}</span>
           <ChevronDown />
         </Button>
       </PopoverTrigger>

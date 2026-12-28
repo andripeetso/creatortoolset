@@ -1,10 +1,11 @@
-import { PostingEditor } from "./PostingTimes";
+import { PostingDrafts, PostingEditor } from "./PostingTimes";
 import { Insights } from "./Insights";
 import type { WeeklySlot } from "@contracts/posting-times";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
-import { RefreshCw } from "lucide-react";
+import { ChevronDown, RefreshCw } from "lucide-react";
 import type { SocialHome } from "@contracts/social";
+import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { Channels } from "./Channels";
 import { publisherClock, ZoneContext, ZonePicker, localZone } from "./PublisherClock";
 import { validTimezone } from "@contracts/automations";
@@ -30,7 +31,11 @@ const tabs = [
 
 export default function SocialPage() {
   const workspace = useWorkspace((s) => s.currentProjectId);
-  return <Social key={workspace} />;
+  return (
+    <PostingDrafts key={workspace}>
+      <Social />
+    </PostingDrafts>
+  );
 }
 
 function Social() {
@@ -50,6 +55,18 @@ function Social() {
     setQuery(next, { replace: true });
   }
   const [page, title] = tabs.find(([id]) => id === tab) ?? tabs[0];
+  // Remember browsing scope separately from the sender for each task.
+  const [locations, remember] = useState<Record<string, string>>({});
+  useEffect(() => {
+    const saved = new URLSearchParams();
+    for (const key of ["account", "platform", "view"]) {
+      const value = query.get(key);
+      if (value) saved.set(key, value);
+    }
+    const suffix = saved.size ? "?" + saved : "";
+    remember((old) => ((old[page] ?? "") === suffix ? old : { ...old, [page]: suffix }));
+  }, [page, query]);
+  const link = (key: string) => base + key + (locations[key] ?? "");
   const editable = canChange(useMe(), "media");
   const [zone, setZone] = useState(() => {
     let saved;
@@ -60,7 +77,7 @@ function Social() {
     }
     return saved && validTimezone(saved) ? saved : localZone;
   });
-  const clock = publisherClock(zone);
+  const clock = useMemo(() => publisherClock(zone), [zone]);
   const [day, setDay] = useState(() => {
     const at = Number(query.get("day"));
     return at && Number.isFinite(new Date(at).getTime()) ? clock.day(at) : clock.day(Date.now());
@@ -79,58 +96,82 @@ function Social() {
   const {
     data: home,
     checked,
+    partial,
     error,
     busy,
     refresh,
-  } = useReport<SocialHome>(path, planning || page === "times" || page === "replies" ? 30000 : undefined);
+  } = useReport<SocialHome>(path, planning || page === "times" || page === "replies" ? 30000 : undefined, undefined, planning);
   const grid = page === "calendar" && query.get("view") === "grid";
   const instagram = grid || page === "trials" || page === "insights";
   const accounts =
     home?.accounts.filter((a) => (instagram ? a.platform === "instagram" : planning || page === "times" || a.platform !== "youtube")) ?? [];
-  const linkedTrial = page === "trials" && !!selected;
+  const needsProfile = page === "replies" || page === "times";
+  const missing = !!selected && !home?.accounts.some((a) => a.key === selected);
   const account =
     accounts.find((a) => a.key === selected)?.key ??
     ((!selected && accounts.find((a) => a.platform === "instagram" && a.handle === query.get("instagram"))?.key) ||
-      ((planning && !grid) || linkedTrial ? "" : (accounts[0]?.key ?? "")));
+      ((planning && !grid) || missing || (needsProfile && accounts.length > 1) ? "" : (accounts[0]?.key ?? "")));
   const platform = planning
     ? accounts.find((a) => (account ? a.key === account : a.platform === query.get("platform")))?.platform
     : undefined;
 
+  const destination = (key: string) =>
+    key === "times" && planning && account ? base + "times?account=" + encodeURIComponent(account) : link(key);
   const props = home && { home, editable, account, refresh };
   return (
     <ZoneContext.Provider value={zone}>
       <div className="flex min-h-dvh flex-col">
         <AppBar tool="Publisher" to="/scheduler" workspace />
         <main className="mx-auto w-full max-w-[1600px] min-w-0 space-y-4 px-3 pb-8 pt-2 sm:px-6 lg:px-9">
-          <nav aria-label="Publisher" className="flex overflow-x-auto border-b">
-            {tabs.map(([key, label]) =>
-              key === "times" ? null : (
-                <Link
-                  key={key}
-                  to={base + key}
-                  aria-current={key === (page === "times" ? "calendar" : page) ? "page" : undefined}
-                  className={
-                    "flex shrink-0 whitespace-nowrap justify-center items-center gap-1.5 border-b-2 px-3 py-3 text-sm font-medium sm:px-4 " +
-                    (key === (page === "times" ? "calendar" : page)
-                      ? "border-violet-500 text-violet-600 dark:text-violet-400"
-                      : "border-transparent text-muted-foreground hover:text-foreground")
-                  }
-                >
-                  {label}
-                </Link>
-              ),
-            )}
+          <nav aria-label="Publisher" className="flex items-center border-b">
+            {tabs.map(([key, label]) => (
+              <Link
+                key={key}
+                to={destination(key)}
+                aria-current={key === page ? "page" : undefined}
+                className={
+                  (key === "calendar" || key === "queue" ? "flex " : "hidden md:flex ") +
+                  "shrink-0 whitespace-nowrap justify-center items-center gap-1.5 border-b-2 px-3 py-3 text-sm font-medium md:px-2 lg:px-4 " +
+                  (key === page
+                    ? "border-violet-500 text-violet-600 dark:text-violet-400"
+                    : "border-transparent text-muted-foreground hover:text-foreground")
+                }
+              >
+                {label}
+              </Link>
+            ))}
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button variant="ghost" className="ml-auto h-11 min-w-0 md:hidden">
+                  {planning ? "More" : title}
+                  <ChevronDown />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-52">
+                {tabs.slice(2).map(([key, label]) => (
+                  <DropdownMenuItem asChild key={key} className="min-h-11">
+                    <Link to={destination(key)} aria-current={key === page ? "page" : undefined}>
+                      {label}
+                    </Link>
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
           </nav>
           <div className="flex flex-wrap items-center gap-2">
             <h1 className={page === "calendar" ? "sr-only" : "mr-auto text-xl font-semibold"}>{title}</h1>
             {!!accounts.length && (
-              <Channels accounts={accounts} account={account} platform={platform} planning={planning && !grid} choose={setSelected} />
+              <Channels
+                purpose={page === "replies" ? "Reply from" : page === "times" ? "Posting times for" : undefined}
+                accounts={accounts}
+                account={account}
+                platform={platform}
+                planning={planning && !grid}
+                choose={setSelected}
+              />
             )}
             {planning && (
               <div className="ml-auto flex flex-wrap items-center gap-2">
-                <Button asChild variant="ghost" size="sm">
-                  <Link to={base + "times" + (account ? "?account=" + encodeURIComponent(account) : "")}>Posting times</Link>
-                </Button>
                 <ZonePicker
                   value={zone}
                   onChange={(value) => {
@@ -164,9 +205,14 @@ function Social() {
               Loading {title.toLowerCase()}…
             </div>
           )}
-          {home && linkedTrial && !account && accounts.length > 0 && (
+          {home && accounts.length > 0 && !account && (missing || needsProfile) && (
             <p role="status" className={muted}>
-              This trial’s Instagram account is no longer connected.
+              {missing ? "This profile is no longer connected. " : ""}
+              {planning && !grid
+                ? "Showing all available profiles."
+                : page === "replies"
+                  ? "Choose the profile that will send private replies."
+                  : "Choose a profile to continue."}
             </p>
           )}
           {home && !accounts.length && (
@@ -184,6 +230,7 @@ function Social() {
             </p>
           )}
           {props &&
+            (!needsProfile || account || !accounts.length) &&
             (planning ? (
               <Calendar
                 key={page + zone}
@@ -191,8 +238,8 @@ function Social() {
                 schedules={home?.schedules}
                 queue={page === "queue"}
                 checked={checked}
+                loadingRange={partial}
                 {...props}
-
                 day={day}
                 setDay={setDay}
                 clearFilter={() => setSelected("")}

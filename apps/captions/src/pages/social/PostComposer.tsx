@@ -82,7 +82,7 @@ export function PostComposer({
   const [later, setLater] = useState(startLater);
   const [choosing, setChoosing] = useState(!initial);
   const [search, setSearch] = useState("");
-  const [limit, setLimit] = useState(36);
+  const [limit, setLimit] = useState(12);
   const [dirty, setDirty] = useState(false);
   const save = useAction();
   const { confirmation, dismiss } = useDiscardEdits(dirty, save.busy, close);
@@ -276,7 +276,7 @@ export function PostComposer({
                   aria-label="Find a video or cut"
                   onChange={(e) => {
                     setSearch(e.target.value);
-                    setLimit(36);
+                    setLimit(12);
                   }}
                 />
                 {video && (
@@ -309,7 +309,7 @@ export function PostComposer({
                       className="min-w-0 overflow-hidden rounded-xl border text-left hover:border-violet-500 aria-pressed:ring-2 aria-pressed:ring-violet-500"
                     >
                       <span className="relative block aspect-[4/3] bg-muted">
-                        <img alt="" loading="lazy" className="size-full object-contain" src={thumb(v.versionId)} />
+                        <img alt="" loading="lazy" decoding="async" className="size-full object-contain" src={thumb(v.versionId)} />
                         {!!v.winner && (
                           <span className="absolute bottom-2 left-2 rounded-full bg-black/80 px-2 py-1 text-xs font-medium text-white">
                             Winner
@@ -323,7 +323,7 @@ export function PostComposer({
                     </button>
                   ))}
                   {filtered.length > limit && (
-                    <Button className="col-span-full" variant="outline" onClick={() => setLimit(limit + 36)}>
+                    <Button className="col-span-full" variant="outline" onClick={() => setLimit(limit + 24)}>
                       Show more videos · {filtered.length - limit} remaining
                     </Button>
                   )}

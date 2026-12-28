@@ -18,12 +18,14 @@ export function Channels({
   account,
   platform,
   planning,
+  purpose,
   choose,
 }: {
   accounts: Profile[];
   account: string;
   platform?: Profile["platform"];
   planning: boolean;
+  purpose?: string;
   choose: (key: string, platform?: string) => void;
 }) {
   const active = accounts.find((a) => a.key === account);
@@ -51,13 +53,14 @@ export function Channels({
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="outline" size="sm" className="max-w-full" aria-label={label}>
+        <Button variant="outline" size="sm" className="h-10 max-w-full min-w-0 sm:h-9" aria-label={label}>
+          {purpose && active && <span className="text-muted-foreground">{purpose}</span>}
           {content}
           <ChevronDown />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-72 max-w-[92vw] rounded-xl p-1.5">
-        <DropdownMenuLabel>{planning ? "Show posts from" : "Working profile"}</DropdownMenuLabel>
+        <DropdownMenuLabel>{planning ? "Show posts from" : (purpose ?? "Working profile")}</DropdownMenuLabel>
         {planning && (
           <>
             <DropdownMenuItem onSelect={() => choose("")}>All platforms{!platform && <Check className="ml-auto" />}</DropdownMenuItem>

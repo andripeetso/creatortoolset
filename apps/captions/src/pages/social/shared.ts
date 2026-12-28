@@ -33,12 +33,18 @@ async function requestSocial<T>(path: string, body?: string, signal?: AbortSigna
   return data;
 }
 
-export function useReport<T>(path: string | null, poll?: number, body?: object) {
+export function useReport<T>(path: string | null, poll?: number, body?: object, retainView = false) {
   const payload = JSON.stringify(body);
   const query = useMemo(() => ({ path, payload }), [path, payload]);
   const [version, setVersion] = useState(0);
   const [result, setResult] = useState<{ query: typeof query; version: number; data?: T; error?: string; checked?: number }>();
-  const refresh = useCallback(() => setVersion((v) => v + 1), []);
+  // Only the workspace-scoped planning shell opts in. Never reuse composer or report payloads.
+  const [recent, setRecent] = useState<{ path: string; checked: number; data: T }[]>([]);
+  const reload = useCallback(() => setVersion((v) => v + 1), []);
+  const refresh = useCallback(() => {
+    setRecent((old) => (old.length ? [] : old));
+    reload();
+  }, [reload]);
   useEffect(() => {
     const { path, payload } = query;
     if (path === null) return;
@@ -46,13 +52,16 @@ export function useReport<T>(path: string | null, poll?: number, body?: object) 
     let timer: ReturnType<typeof setTimeout>;
     const request = version && path.startsWith("/trials?") ? path + "&refresh=1" : path;
     const resume = () => {
-      if (!document.hidden) refresh();
+      if (!document.hidden) reload();
     };
     if (poll) document.addEventListener("visibilitychange", resume);
     requestSocial<T>(request, payload, controller.signal)
       .then(
         (data) => {
-          if (!controller.signal.aborted) setResult({ query, version, data, checked: Date.now() });
+          if (controller.signal.aborted) return;
+          const checked = Date.now();
+          setResult({ query, version, data, checked });
+          if (retainView) setRecent((old) => [{ path, data, checked }, ...old.filter((v) => v.path !== path)].slice(0, 4));
         },
         (e) => {
           if (!controller.signal.aborted) setResult((old) => ({ ...(old?.query === query && old), query, version, error: message(e) }));
@@ -67,12 +76,19 @@ export function useReport<T>(path: string | null, poll?: number, body?: object) 
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", resume);
     };
-  }, [query, version, refresh, poll]);
+  }, [query, version, reload, poll, retainView]);
   const current = result?.query === query ? result : undefined;
+  const fresh = retainView && !current ? recent.filter((v) => Date.now() - v.checked < 30000) : [];
+  // Month responses include every scheduled post. Keep the arrows and pending posts
+  // usable through rapid month changes while completed history catches up.
+  const calendar = "?tab=calendar&";
+  const preview =
+    fresh.find((v) => v.path === path) ?? (path?.startsWith(calendar) ? fresh.find((v) => v.path.startsWith(calendar)) : undefined);
   return {
-    data: current?.data,
+    partial: !!preview && preview.path !== path,
+    data: current?.data ?? preview?.data,
     error: current?.error,
-    checked: current?.checked,
+    checked: current?.checked ?? preview?.checked,
     busy: path !== null && current?.version !== version,
     refresh,
   };
