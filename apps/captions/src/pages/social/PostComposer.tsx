@@ -1,6 +1,6 @@
 import { DescriptionDraft } from "./DescriptionDraft";
 import { occupiedMinutes, openings, type PostingTimes } from "@contracts/posting-times";
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { PlatformMark } from "./PlatformMark";
 import { thumb, dayKey } from "./planning";
 import { Button } from "@/components/ui/button";
@@ -40,6 +40,27 @@ type Props = {
   close: (at?: number, view?: PublishView, accounts?: string[]) => void;
 };
 
+export function useDiscardEdits(dirty: boolean, busy: boolean, close: () => void) {
+  const [discard, setDiscard] = useState(false);
+  function dismiss() {
+    if (busy) return;
+    if (dirty) setDiscard(!discard);
+    else close();
+  }
+  const confirmation = discard ? (
+    <div role="alert" className="flex flex-wrap items-center justify-end gap-2 text-sm">
+      <span className="mr-auto">Discard your edits?</span>
+      <Button variant="outline" onClick={() => setDiscard(false)}>
+        Keep editing
+      </Button>
+      <Button variant="destructive" onClick={() => close()}>
+        Discard
+      </Button>
+    </div>
+  ) : null;
+  return { confirmation, dismiss };
+}
+
 export function PostComposer({
   videos,
   accounts,
@@ -61,7 +82,10 @@ export function PostComposer({
   const [later, setLater] = useState(startLater);
   const [choosing, setChoosing] = useState(!initial);
   const [search, setSearch] = useState("");
+  const [limit, setLimit] = useState(36);
+  const [dirty, setDirty] = useState(false);
   const save = useAction();
+  const { confirmation, dismiss } = useDiscardEdits(dirty, save.busy, close);
   const video = videos.find((v) => keyOf(v) === selected);
   const choices = accounts
     .filter((a) => !edit || a.key === edit.account)
@@ -115,7 +139,14 @@ export function PostComposer({
   const current = drafts[selected] ?? {};
   function change(key: string, patch: Partial<Draft>) {
     if (!video) return;
-    setDrafts((all) => ({ ...all, [selected]: { ...all[selected], [key]: { ...(all[selected]?.[key] ?? base(video, key)), ...patch } } }));
+    setDirty(true);
+    setDrafts((all) => ({
+      ...all,
+      [selected]: {
+        ...all[selected],
+        [key]: { ...(all[selected]?.[key] ?? base(video, key)), ...patch },
+      },
+    }));
   }
   const keys = Object.keys(current).filter((key) => current[key]?.selected);
   const unavailable = keys.some((key) => !choices.some((a) => a.key === key));
@@ -192,18 +223,25 @@ export function PostComposer({
   function choose(cut: SocialVideo) {
     const next = keyOf(cut);
     const destination = choices.find((a) => a.key === account && !blocked(a));
-    if (destination && !drafts[next] && !trial) setDrafts((all) => ({ ...all, [next]: { [destination.key]: base(cut, destination.key) } }));
+    if (destination && !drafts[next] && !trial)
+      setDrafts((all) => ({
+        ...all,
+        [next]: { [destination.key]: base(cut, destination.key) },
+      }));
     setSelected(next);
     setChoosing(false);
-    setSearch("");
   }
   const picking = !fixed && !edit && (choosing || !video);
-  const filtered = videos.filter((v) => (v.title + " " + v.label).toLowerCase().includes(search.trim().toLowerCase()));
+  const needle = search.trim().toLowerCase();
+  const filtered = useMemo(
+    () => (needle ? videos.filter((v) => (v.title + " " + v.label).toLowerCase().includes(needle)) : videos),
+    [videos, needle],
+  );
   return (
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open && !save.busy) close();
+        if (!open) dismiss();
       }}
     >
       <DialogContent
@@ -236,7 +274,10 @@ export function PostComposer({
                   className={input}
                   placeholder="Search videos and versions"
                   aria-label="Find a video or cut"
-                  onChange={(e) => setSearch(e.target.value)}
+                  onChange={(e) => {
+                    setSearch(e.target.value);
+                    setLimit(36);
+                  }}
                 />
                 {video && (
                   <Button variant="outline" onClick={() => setChoosing(false)}>
@@ -258,7 +299,7 @@ export function PostComposer({
                   aria-label="Finals video"
                   className="grid max-h-[56dvh] grid-cols-2 gap-3 overflow-y-auto p-1 sm:grid-cols-3 md:grid-cols-4"
                 >
-                  {filtered.map((v) => (
+                  {filtered.slice(0, limit).map((v) => (
                     <button
                       type="button"
                       key={keyOf(v)}
@@ -281,11 +322,16 @@ export function PostComposer({
                       </span>
                     </button>
                   ))}
+                  {filtered.length > limit && (
+                    <Button className="col-span-full" variant="outline" onClick={() => setLimit(limit + 36)}>
+                      Show more videos · {filtered.length - limit} remaining
+                    </Button>
+                  )}
                 </div>
               )}
             </div>
           ) : (
-            <fieldset className="grid min-w-0 items-start gap-5 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]" disabled={save.busy}>
+            <fieldset className="grid min-w-0 items-start gap-5 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]" disabled={save.busy || !!confirmation}>
               {video && (
                 <div className="min-w-0 space-y-3 md:sticky md:top-0">
                   <video
@@ -296,7 +342,7 @@ export function PostComposer({
                     controls
                     playsInline
                     preload="metadata"
-                    className="mx-auto block max-h-[32dvh] w-full rounded-xl bg-black object-contain md:max-h-[53dvh]"
+                    className="mx-auto block max-h-[21dvh] w-full rounded-xl bg-black object-contain md:max-h-[53dvh]"
                   />
                   <div className="flex items-center gap-2">
                     <div className="min-w-0 flex-1 text-sm">
@@ -575,26 +621,48 @@ export function PostComposer({
         </div>
         <div className="shrink-0 space-y-2 border-t bg-background px-4 py-3 sm:px-5">
           <Alert error={save.error} />
-          <div className="flex justify-end gap-2">
-            <Button variant="outline" disabled={save.busy} onClick={() => close()}>
-              Cancel
-            </Button>
-            {!picking && (
-              <Button
-                disabled={
-                  save.busy ||
-                  !video ||
-                  !keys.length ||
-                  unavailable ||
-                  keys.some(conflict) ||
-                  choices.some((a) => blocked(a) && current[a.key]?.selected)
-                }
-                onClick={submit}
-              >
-                {save.busy ? "Saving…" : action}
-              </Button>
-            )}
-          </div>
+          {confirmation ?? (
+            <>
+              {!picking && keys.length > 0 && (
+                <div className="max-h-[14dvh] overflow-auto text-xs">
+                  {choices
+                    .filter((a) => current[a.key]?.selected)
+                    .map((a) => {
+                      const draft = current[a.key]!;
+                      const at = draft.instant ?? instant(draft.at);
+                      return (
+                        <p key={a.key} className="break-words">
+                          {destinationName(a)}
+                          {draft.trial ? " · " + (draft.trial === "manual" ? "Manual trial" : "Automatic trial") : ""}
+                          {" · "}
+                          {later ? (Number.isFinite(at) && local(at) === draft.at ? when(at) : "Check time") : "Publish now"}
+                        </p>
+                      );
+                    })}
+                </div>
+              )}
+              <div className="flex justify-end gap-2">
+                <Button variant="outline" disabled={save.busy} onClick={dismiss}>
+                  Cancel
+                </Button>
+                {!picking && (
+                  <Button
+                    disabled={
+                      save.busy ||
+                      !video ||
+                      !keys.length ||
+                      unavailable ||
+                      keys.some(conflict) ||
+                      choices.some((a) => blocked(a) && current[a.key]?.selected)
+                    }
+                    onClick={submit}
+                  >
+                    {save.busy ? "Saving…" : action}
+                  </Button>
+                )}
+              </div>
+            </>
+          )}
         </div>
       </DialogContent>
     </Dialog>

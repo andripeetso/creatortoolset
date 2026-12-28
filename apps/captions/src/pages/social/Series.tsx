@@ -1,3 +1,4 @@
+import { useDiscardEdits } from "./PostComposer";
 import { useClock } from "./PublisherClock";
 import { PlatformMark } from "./PlatformMark";
 import { DescriptionDraft } from "./DescriptionDraft";
@@ -30,14 +31,25 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
   const [audiences, setAudiences] = useState<Record<string, Trial | "">>({});
   const trial = target?.platform === "instagram" ? (audiences[key] ?? "") : "";
   // Freeze the availability used to lay out the plan. Later reads only mark conflicts.
-  const [basis, setBasis] = useState(() => ({ posts: home.posts, now: Date.now() }));
+  const [basis, setBasis] = useState(() => ({
+    posts: home.posts,
+    now: Date.now(),
+  }));
   const [issues, setIssues] = useState(new Map<string, string>());
   const [search, setSearch] = useState("");
+  const [limit, setLimit] = useState(24);
+  const [lastBulk, setLastBulk] = useState<Set<string>>(new Set());
   const [cuts, setSelected] = useState<SocialVideo[]>([]);
   const [copy, setCopy] = useState<Record<string, Record<string, string>>>({});
-  const selected = cuts.map((v) => ({ ...v, caption: copy[key]?.[v.versionId] ?? v.caption }));
+  const selected = cuts.map((v) => ({
+    ...v,
+    caption: copy[key]?.[v.versionId] ?? v.caption,
+  }));
   function editCaption(v: SocialVideo, caption: string) {
-    setCopy((prev) => ({ ...prev, [key]: { ...prev[key], [v.versionId]: caption } }));
+    setCopy((prev) => ({
+      ...prev,
+      [key]: { ...prev[key], [v.versionId]: caption },
+    }));
   }
   const [start, setStart] = useState(dayKey(day) < dateKey(Date.now()) ? dateKey(Date.now()) : dayKey(day));
   const schedule = home.schedules?.find((s) => s.account === key && s.slots.length);
@@ -46,8 +58,12 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
   const suggested = usualTimes(home.posts, key, zone);
   const [times, setTimes] = useState<string[]>(suggested.length ? suggested : ["09:00", "18:00"]);
   const save = useAction();
+  const { confirmation, dismiss } = useDiscardEdits(cuts.length > 0 || Object.keys(copy).length > 0, save.busy, close);
   const needle = search.toLowerCase().trim();
-  const matches = home.videos.filter((v) => (v.title + " " + v.label).toLowerCase().includes(needle));
+  const matches = useMemo(
+    () => (needle ? home.videos.filter((v) => (v.title + " " + v.label).toLowerCase().includes(needle)) : home.videos),
+    [home.videos, needle],
+  );
   const now = Date.now();
   const occupied = occupiedMinutes(live, key);
   const used = new Set(
@@ -56,6 +72,10 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
       .map((p) => p.versionId),
   );
   const picked = new Set(selected.map((v) => v.versionId));
+  const available = new Map<string, SocialVideo>();
+  for (const v of matches) {
+    if (!picked.has(v.versionId) && !used.has(v.versionId) && !available.has(v.versionId)) available.set(v.versionId, v);
+  }
   const slots = useMemo(
     () =>
       weekly
@@ -121,7 +141,7 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open && !save.busy) close();
+        if (!open) dismiss();
       }}
     >
       <DialogContent className="flex max-h-[92dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-4xl">
@@ -132,7 +152,7 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
           </DialogDescription>
         </div>
         <div className="min-h-0 overflow-y-auto">
-          <fieldset disabled={save.busy} className="min-w-0 space-y-4 p-4 text-sm">
+          <fieldset disabled={save.busy || !!confirmation} className="min-w-0 space-y-4 p-4 text-sm">
             <div role="group" aria-label="Post to" className="flex flex-wrap items-center gap-2">
               <h3 className="mr-1 font-medium">Post to</h3>
               {choices.map((a) => (
@@ -240,31 +260,40 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
                   <Button
                     size="sm"
                     variant="ghost"
-                    disabled={!matches.some((v) => !picked.has(v.versionId) && !used.has(v.versionId))}
+                    disabled={!available.size}
+                    aria-describedby="bulk-scope"
                     onClick={() => {
-                      const next = new Map(cuts.map((v) => [v.versionId, v]));
-                      for (const v of matches) if (!next.has(v.versionId) && !used.has(v.versionId)) next.set(v.versionId, v);
-                      setSelected([...next.values()]);
+                      setLastBulk(new Set(available.keys()));
+                      setSelected([...cuts, ...available.values()]);
                     }}
                   >
                     Add available
                   </Button>
                 </div>
+                <p id="bulk-scope" className={muted}>
+                  {available.size} available {needle ? "across all search results" : "across all Finals"}
+                </p>
                 <input
                   type="search"
                   value={search}
                   placeholder="Search Finals"
                   aria-label="Search Finals"
                   className={input}
-                  onChange={(e) => setSearch(e.target.value)}
+                  onChange={(e) => {
+                    setSearch(e.target.value);
+                    setLimit(24);
+                  }}
                 />
                 <div className="max-h-56 divide-y overflow-auto rounded-lg border sm:max-h-80">
                   {!matches.length && <p className="p-3">No videos</p>}
-                  {matches.map((v) => (
+                  {matches.slice(0, limit).map((v) => (
                     <button
                       key={v.itemId}
                       disabled={used.has(v.versionId) || picked.has(v.versionId)}
-                      onClick={() => setSelected([...cuts, v])}
+                      onClick={() => {
+                        setLastBulk(new Set());
+                        setSelected([...cuts, v]);
+                      }}
                       className="flex w-full items-center gap-2 p-2 text-left hover:bg-muted disabled:opacity-50"
                     >
                       <img src={thumb(v.versionId)} loading="lazy" alt="" className="h-12 w-9 shrink-0 rounded bg-muted object-cover" />
@@ -276,10 +305,22 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
                       </span>
                     </button>
                   ))}
+                  {matches.length > limit && (
+                    <Button className="w-full" variant="ghost" onClick={() => setLimit(limit + 24)}>
+                      Show more videos
+                    </Button>
+                  )}
                 </div>
               </div>
               <div className="min-w-0 space-y-2">
-                <h3 className="py-1.5 font-medium">Posting order · {selected.length}</h3>
+                <div className="flex flex-wrap items-center justify-between gap-1">
+                  <h3 className="py-1.5 font-medium">Posting order · {selected.length}</h3>
+                  {cuts.some((v) => lastBulk.has(v.versionId)) && (
+                    <Button size="sm" variant="outline" onClick={() => setSelected(cuts.filter((v) => !lastBulk.has(v.versionId)))}>
+                      Undo bulk add
+                    </Button>
+                  )}
+                </div>
                 {!selected.length && (
                   <p className="rounded-lg border border-dashed p-6 text-center text-muted-foreground">Choose videos from Finals</p>
                 )}
@@ -338,46 +379,57 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
           </fieldset>
         </div>
         <div className="shrink-0 space-y-2 border-t bg-background p-4">
-          <Alert error={save.error || error} />
-          {error && (
-            <Button variant="outline" disabled={refreshing} onClick={reload}>
-              Retry
-            </Button>
-          )}
-          {refreshing ? (
-            <p role="status" className={muted}>
-              Checking availability…
-            </p>
-          ) : (
-            (selected.some((v) => issues.has(v.versionId)) || conflicts.some(Boolean) || (start && start < dateKey(Date.now()))) && (
-              <div className="flex flex-wrap items-center justify-between gap-1 text-sm">
-                <span>Check the highlighted posts before scheduling.</span>
-                <Button size="sm" variant="outline" disabled={save.busy || !!error} onClick={recalculate}>
-                  Recalculate times
+          {confirmation ?? (
+            <>
+              <Alert error={save.error || error} />
+              {error && (
+                <Button variant="outline" disabled={refreshing} onClick={reload}>
+                  Retry
+                </Button>
+              )}
+              {refreshing ? (
+                <p role="status" className={muted}>
+                  Checking availability…
+                </p>
+              ) : (
+                (selected.some((v) => issues.has(v.versionId)) || conflicts.some(Boolean) || (start && start < dateKey(Date.now()))) && (
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-sm">
+                    <span>Check the highlighted posts before scheduling.</span>
+                    <Button size="sm" variant="outline" disabled={save.busy || !!error} onClick={recalculate}>
+                      Recalculate times
+                    </Button>
+                  </div>
+                )
+              )}
+              {selected.length > 1 && slots[0] && slots[selected.length - 1] && (
+                <p className="text-xs">
+                  {when(slots[0])} – {when(slots[selected.length - 1]!)}
+                </p>
+              )}
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                {target && (
+                  <span className="mr-auto text-sm">
+                    @{target.handle} ·{" "}
+                    {target.platform === "youtube"
+                      ? "YouTube Shorts"
+                      : trial === "manual"
+                        ? "Manual trial"
+                        : trial === "auto"
+                          ? "Automatic trial"
+                          : target.platform === "facebook"
+                            ? "Facebook Reel"
+                            : "Instagram Reel"}
+                  </span>
+                )}
+                <Button variant="outline" disabled={save.busy} onClick={dismiss}>
+                  Cancel
+                </Button>
+                <Button disabled={!valid || save.busy} onClick={submit}>
+                  {save.busy ? "Scheduling…" : "Schedule " + selected.length + (selected.length === 1 ? " post" : " posts")}
                 </Button>
               </div>
-            )
+            </>
           )}
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            {target && (
-              <span className="mr-auto text-sm">
-                @{target.handle} ·{" "}
-                {target.platform === "youtube"
-                  ? "YouTube Shorts"
-                  : trial === "manual"
-                    ? "Manual trial"
-                    : trial === "auto"
-                      ? "Automatic trial"
-                      : "Regular Reel"}
-              </span>
-            )}
-            <Button variant="outline" disabled={save.busy} onClick={() => close()}>
-              Cancel
-            </Button>
-            <Button disabled={!valid || save.busy} onClick={submit}>
-              {save.busy ? "Scheduling…" : "Schedule " + selected.length + (selected.length === 1 ? " post" : " posts")}
-            </Button>
-          </div>
         </div>
       </DialogContent>
     </Dialog>

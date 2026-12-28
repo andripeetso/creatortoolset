@@ -120,6 +120,10 @@ it("keeps the edited trial on the reviewed cut through account, time and video c
     await act(async () => {
       caption.dispatchEvent(new Event("input", { bubbles: true }));
     });
+    await act(async () => button("Cancel").click());
+    expect(button("Discard")).toBeTruthy();
+    await act(async () => button("Keep editing").click());
+    expect(dialog.querySelector("textarea")?.value).toBe("My trial");
     await act(async () => account.click());
     await act(async () => account.click());
     await act(async () => button("Now").click());
@@ -241,6 +245,12 @@ it("plans a series in the reviewed order using each video's own description", as
   const page = await queue(true, []);
   try {
     await click("Plan series");
+    expect(document.getElementById("bulk-scope")?.textContent).toContain("2 available");
+    await click("Add available");
+    await click("Cancel");
+    await click("Keep editing");
+    await click("Undo bulk add");
+    expect(document.getElementById("bulk-scope")?.textContent).toContain("2 available");
     await click("Add available");
     await click("Move up Hook A");
     const select = document.querySelector<HTMLSelectElement>('[role="dialog"] select[aria-label="Reel type"]')!;
