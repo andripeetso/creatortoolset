@@ -25,6 +25,7 @@ import { attachmentKey, insertAt, removeAttachment, type AttachmentKind, type In
 export function Composer({
   draft,
   setDraft,
+  onDictate,
   onSend,
   onStop,
   insertion,
@@ -43,6 +44,8 @@ export function Composer({
 }: {
   draft: Draft;
   setDraft: (d: Draft | ((cur: Draft) => Draft)) => void;
+  /** False when the words went to a chat that is no longer open. */
+  onDictate?: (append: (draft: Draft) => Draft) => boolean;
   onSend: (draft: Draft) => void;
   onStop: () => void;
   insertion?: Ref<FileInsertion>;
@@ -77,7 +80,10 @@ export function Composer({
   const [dismissed, setDismissed] = useState<string | null>(null);
   const { text } = draft;
   const v = useChatVoice((said) => {
-    setDraft((d) => ({ ...d, text: d.inline?.length ? d.text + " " + said : d.text.trim() ? `${d.text.trimEnd()} ${said}` : said }));
+    const append = (d: Draft) => ({ ...d, text: d.inline?.length ? d.text + " " + said : d.text.trim() ? `${d.text.trimEnd()} ${said}` : said });
+    if (onDictate) {
+      if (!onDictate(append)) return;
+    } else setDraft(append);
     requestAnimationFrame(() => box.current?.focus());
   });
   const { voice, recording, writing } = v;

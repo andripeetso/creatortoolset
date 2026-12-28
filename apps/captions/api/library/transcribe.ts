@@ -1,4 +1,4 @@
-import { creditBack, creditOut, isOutOfCredits } from "../credits";
+import { creditBack, creditOut } from "../credits";
 import { SpeechFailure, providerReason, readVoicePrefs, speechFor, spokenFor } from "../lib/speech";
 import { promptOf, speechCorrector, termsOf } from "../lib/speech-words";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -182,11 +182,11 @@ async function openaiOne(file: string, key: string, languages?: string[], actor?
   });
   if (!r.ok) {
     const body = await r.text().catch(() => "");
-    const said = body.slice(0, 200);
-    // the whole answer: OpenAI's "insufficient_quota" comes after the first 200 characters
-    if (isOutOfCredits(r.status, body)) creditOut("OPENAI_API_KEY", key, "Media Library transcripts");
-    console.warn(`[transcribe] OpenAI ${r.status}: ${said}`);
-    throw new SpeechFailure(providerReason(r.status, said), "openai");
+    // A quota code can follow a long error message, even on the same 429 as a temporary rate limit.
+    const reason = providerReason(r.status, body);
+    if (reason === "out-of-credit") creditOut("OPENAI_API_KEY", key, "Media Library transcripts");
+    console.warn(`[transcribe] OpenAI ${r.status}: ${reason}`);
+    throw new SpeechFailure(reason, "openai");
   }
   creditBack("OPENAI_API_KEY", key);
   const data = (await r.json()) as OpenAiResponse;

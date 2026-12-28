@@ -175,7 +175,7 @@ function setupApi(opts?: ApiOpts) {
       const payload = body as { text?: string; workspace?: string };
       const chat = {
         ...chatA, id, workspace: payload.workspace ?? "ws-a",
-        messages: [...(saved.get(id)?.messages ?? []), { id: "u-new", role: "user", text: payload.text ?? "", at: 10 }],
+        messages: [...(saved.get(id)?.messages ?? []), { id: `u-new-${calls.length}`, role: "user", text: payload.text ?? "", at: 10 }],
       };
       saved.set(id, chat);
       if (id === current.id) current = chat;
@@ -339,6 +339,64 @@ describe("chat drafts in AssistantDock", () => {
       text: "Please check  here", pasted: [{ name: "words.md", text: "note" }],
       inline: [{ kind: "pasted", index: 0, at: 13 }],
     });
+  });
+
+  const messageBox = () => document.querySelector<HTMLDivElement>('[aria-label="Message the assistant"]')!;
+  const clickButton = (label: string) => act(async () => document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click());
+
+  async function startDictation() {
+    const originalFetch = fetch;
+    let finish!: (r: Response) => void;
+    const transcript = new Promise<Response>((resolve) => { finish = resolve; });
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+      input === "/api/transcribe/mic" ? transcript : originalFetch(input, init));
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [] }) } });
+    vi.stubGlobal("AudioContext", class {
+      createAnalyser() { return { getByteTimeDomainData() {} }; }
+      createMediaStreamSource() { return { connect() {} }; }
+      close() {}
+    });
+    vi.stubGlobal("MediaRecorder", class {
+      state = "recording";
+      onstop!: () => void;
+      start() {}
+      stop() { this.onstop(); }
+    });
+    await clickButton("Dictate");
+    await clickButton("Transcribe");
+    return (text: string) => act(async () => finish(Response.json({ text })));
+  }
+
+  it("parks dictation from an empty new chat when leaving it before the words arrive", async () => {
+    await mountChatMode();
+    await clickButton("New chat");
+    const finish = await startDictation();
+    await clickButton("Alpha launch");
+    await flush();
+    await finish("The opening line");
+    expect(messageBox().textContent).toBe("");
+    expect(useChatDrafts.getState().activeDraftId).toBeNull();
+    expect(useChatDrafts.getState().drafts).toMatchObject([{ draft: { text: "The opening line" } }]);
+  });
+
+  it("puts a late dictation back with the typed reply in its original chat and finds it in search", async () => {
+    await mountChatMode();
+    await act(async () => setMessage(messageBox(), "My first line"));
+    const finish = await startDictation();
+    await clickButton("New chat");
+    await finish("spoken ending");
+    await flush();
+    expect(messageBox().textContent).toBe("");
+    expect(useChatDrafts.getState().replyDrafts["chat-a"]?.text).toBe("My first line spoken ending");
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="Search chats"]')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "spoken");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(document.body.textContent).toContain("Draft · My first line spoken ending");
+    await clickButton("Alpha launch");
+    await flush();
+    expect(messageBox().textContent).toBe("My first line spoken ending");
   });
 
   it("parks a draft in the sidebar, isolates its workspace when switching away, and restores it on click", async () => {

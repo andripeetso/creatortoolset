@@ -130,8 +130,8 @@ type DraftPatch = Partial<Pick<NewChatDraft, "workspaceId" | "pagePath" | "ai" |
 };
 
 interface ChatDraftsState extends Stored {
-  /** Start a fresh unsent chat draft and make it active, keeping every non-empty draft parked. */
-  startDraft: (opts: { workspaceId: string | null; pagePath?: string | null; draft?: Draft; quote?: string | null; ai?: Selection | null }) => string;
+  /** Start a new draft. A late dictation can be parked without changing the open chat. */
+  startDraft: (opts: { workspaceId: string | null; pagePath?: string | null; draft?: Draft; quote?: string | null; ai?: Selection | null; background?: boolean }) => string;
   /** Focus an existing parked draft (pruning any other empty draft). */
   openDraft: (id: string) => NewChatDraft | null;
   /** Leave the active draft to view a real chat: non-empty drafts stay parked, empty ones are pruned. */
@@ -189,7 +189,7 @@ const commitLazy = (s: Stored): Stored => {
 
 export const useChatDrafts = create<ChatDraftsState>((set, get) => ({
   ...readStored(),
-  startDraft: ({ workspaceId, pagePath = null, draft = EMPTY_DRAFT, quote = null, ai }) => {
+  startDraft: ({ workspaceId, pagePath = null, draft = EMPTY_DRAFT, quote = null, ai, background }) => {
     const id = makeId();
     const entry: NewChatDraft = {
       id,
@@ -202,8 +202,8 @@ export const useChatDrafts = create<ChatDraftsState>((set, get) => ({
     };
     set((s) =>
       commit({
-        drafts: [entry, ...s.drafts.filter(hasDraftContent)],
-        activeDraftId: id,
+        drafts: [entry, ...(background ? s.drafts : s.drafts.filter(hasDraftContent))],
+        activeDraftId: background ? s.activeDraftId : id,
         replyDrafts: s.replyDrafts,
       }),
     );

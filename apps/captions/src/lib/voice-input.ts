@@ -38,6 +38,7 @@ export function speechNextStep(reason: SpeechReason): { label: string; to: strin
 const REASON_LINE: Record<SpeechReason, string> = {
   "missing-key": "Needs a speech key",
   "rejected-key": "The speech key was refused",
+  "out-of-credit": "Check your speech service’s billing and quota",
   "rate-limit": "Speech is rate-limited for now",
   "model-unavailable": "Needs a speech model",
   "computer-off": "Your computers are off",
@@ -153,10 +154,6 @@ export function useVoiceInput(onText: (text: string) => void) {
   const [progress, setProgress] = useState<number | null>(null);
   const [error, setError] = useState<VoiceFault | null>(null);
   const control = useRef<{ stop: () => void; cancel: () => void } | null>(null);
-  const textTo = useRef(onText);
-  useEffect(() => {
-    textTo.current = onText;
-  });
 
   // leaving the page mid-recording lets go of the mic
   useEffect(() => () => control.current?.cancel(), []);
@@ -282,7 +279,8 @@ export function useVoiceInput(onText: (text: string) => void) {
       if (cancelled) return;
       const { text } = await writeDown(new Blob(chunks, { type: recorder.mimeType }), setProgress, abort.signal);
       if (!cancelled) {
-        if (text) textTo.current(text);
+        // Deliver to the box that started recording, even if a different chat is open by now.
+        if (text) onText(text);
         setError(text ? null : { line: "Didn't catch anything. Try again a little closer to the mic." });
       }
     } catch (e) {

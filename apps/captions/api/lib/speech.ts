@@ -22,7 +22,8 @@ export class SpeechFailure extends Error {
 
 /** A key service's answer to a failed call, as a reason: out of credit or over a limit, a key it refused, a model it lacks. */
 export function providerReason(status: number, detail: string): SpeechReason {
-  if (isOutOfCredits(status, detail) || status === 429) return "rate-limit";
+  if (isOutOfCredits(status, detail)) return "out-of-credit";
+  if (status === 429) return "rate-limit";
   if (status === 401 || status === 403) return "rejected-key";
   if (status === 404 || /model/i.test(detail) && /not (found|available)|does not exist/i.test(detail)) return "model-unavailable";
   return "unavailable";

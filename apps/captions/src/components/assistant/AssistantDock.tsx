@@ -187,7 +187,7 @@ export function AssistantDock() {
   const chatMode = useChatMode((s) => s.on);
   const feedbackOn = useFeedback((s) => s.on && s.count !== null);
   const [listed, reloadChats, rememberChat] = useChats(real && chatMode);
-  const [firstSends, setFirstSends] = useState<{ draftId: string; item: Queued; title: string; at: number }[]>([]);
+  const [firstSends, setFirstSends] = useState<{ draftId: string; item: Queued; title: string; at: number; delivery: { chat?: string; failed?: boolean } }[]>([]);
   // The one pre-existing empty chat can take one first message. Other drafts get distinct ids.
   const reserved = useRef<Promise<void> | null>(null);
   const switching = useRef<ReturnType<typeof openPast> | null>(null);
@@ -578,6 +578,24 @@ export function AssistantDock() {
     },
     [preview, setQuote],
   );
+  // This callback belongs to the render in which the mic started. Keep the words with that chat.
+  const dictate = (append: (d: Draft) => Draft) => {
+    const store = useChatDrafts.getState();
+    const here = store.activeDraftId ?? viewRef.current?.id;
+    const target = preview?.delivery.chat ?? selectedChat;
+    if (target === here && !preview?.delivery.failed) {
+      setDraft(append);
+      return true;
+    }
+    if (preview && target && !preview.delivery.failed) store.setReplyDraft(target, append);
+    else if (activeDraft && !preview && store.drafts.some((d) => d.id === activeDraft.id)) store.updateDraft(activeDraft.id, { draft: append });
+    else if (!activeDraft && view?.messages.length) store.setReplyDraft(view.id, append);
+    else {
+      // Leaving a blank new chat prunes it. Park the words in its workspace without stealing focus.
+      store.startDraft({ workspaceId: activeDraft?.workspaceId ?? view?.workspace ?? wsNow, pagePath: activeDraft?.pagePath, draft: append(EMPTY_DRAFT), background: true });
+    }
+    return false;
+  };
   // `openId` is the server chat on screen now, for replies that come back after a switch
   const openId = useRef<string | undefined>(undefined);
   useEffect(() => {
@@ -920,8 +938,9 @@ export function AssistantDock() {
     const line = draftPreview(snap);
     const base = viewRef.current;
     const reuse = base && !base.messages.length && !base.pending && !reserved.current && !landing.current.on;
+    const delivery: { chat?: string; failed?: boolean } = {};
     const first = {
-      draftId: snap.id, title: line.length > 70 ? line.slice(0, 69) + "…" : line, at: Date.now(),
+      delivery, draftId: snap.id, title: line.length > 70 ? line.slice(0, 69) + "…" : line, at: Date.now(),
       item: { ...it, workspace: snap.workspaceId ?? it.workspace, chat: reuse ? base.id : undefined },
     };
     let release: (() => void) | undefined;
@@ -936,6 +955,8 @@ export function AssistantDock() {
       return postTurn(item);
     };
     const r = await deliver();
+    if (r.ok) delivery.chat = r.data.id;
+    else delivery.failed = true;
     if (release) {
       reserved.current = null;
       release();
@@ -1734,6 +1755,7 @@ export function AssistantDock() {
             insertion={insertion}
             draft={draft}
             setDraft={setDraft}
+            onDictate={dictate}
             onSend={(d) => {
               // videos still in the box upload now; the message goes when each has its id (sendWhenUp)
               if (d.files.some((f) => f.file)) {

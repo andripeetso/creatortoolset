@@ -109,7 +109,9 @@ describe("no key anywhere", () => {
     expect(providerReason(401, "")).toBe("rejected-key");
     expect(providerReason(403, "")).toBe("rejected-key");
     expect(providerReason(429, "")).toBe("rate-limit");
-    expect(providerReason(400, "FORBIDDEN out of credits")).toBe("rate-limit");
+    expect(providerReason(400, "FORBIDDEN out of credits")).toBe("out-of-credit");
+    expect(providerReason(429, "insufficient_quota")).toBe("out-of-credit");
+    expect(new SpeechFailure("rate-limit", "openai").message).not.toContain("credit");
     expect(providerReason(404, "")).toBe("model-unavailable");
     expect(providerReason(500, "")).toBe("unavailable");
     expect(reasonOf(new SpeechFailure("rate-limit", "deepgram"))).toBe("rate-limit");

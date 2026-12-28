@@ -142,6 +142,14 @@ describe("library transcripts with words", () => {
     expect(urls[0]).toMatch(/language=fi/);
   });
 
+  it("distinguishes a temporary OpenAI limit from a quota code at the end of the response", async () => {
+    const { openaiTranscribe } = await import("./transcribe");
+    vi.stubGlobal("fetch", async () => Response.json({ error: { message: "Slow down" } }, { status: 429 }));
+    await expect(openaiTranscribe(wav, "test")).rejects.toMatchObject({ reason: "rate-limit" });
+    vi.stubGlobal("fetch", async () => Response.json({ error: { message: "x".repeat(210), code: "insufficient_quota" } }, { status: 429 }));
+    await expect(openaiTranscribe(wav, "test")).rejects.toMatchObject({ reason: "out-of-credit", message: expect.stringContaining("OpenAI") });
+  });
+
   it("openaiTranscribe chunks audio larger than the byte threshold and stitches timestamps with offsets", async () => {
     const { execFileSync } = await import("node:child_process");
     const { ffmpegCommand } = await import("../ffmpeg-runtime");

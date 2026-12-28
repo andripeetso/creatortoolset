@@ -148,7 +148,7 @@ export const SPEECH_WORD_CHARS_MAX = 50;
  * proxy in front blanks): `error` is `speechReasonLine`'s words, and a client offers the matching next step (Settings →
  * API keys for a key, Settings → AI → Voice for a model or engine) from `reason`.
  */
-export const SPEECH_REASONS = ["missing-key", "rejected-key", "rate-limit", "model-unavailable", "computer-off", "unavailable"] as const;
+export const SPEECH_REASONS = ["missing-key", "rejected-key", "out-of-credit", "rate-limit", "model-unavailable", "computer-off", "unavailable"] as const;
 export type SpeechReason = (typeof SPEECH_REASONS)[number];
 export const SPEECH_CODE = "SPEECH";
 
@@ -162,8 +162,10 @@ export function speechReasonLine(reason: SpeechReason, engine?: string): string 
         : "Add a Deepgram or OpenAI key in Settings → API keys, or put a speech model on one of your computers.";
     case "rejected-key":
       return `${who} rejected the key. Check it in Settings → API keys.`;
+    case "out-of-credit":
+      return `${who} reports a billing or quota limit. Check your account or choose a speech model on one of your computers in Settings → Voice.`;
     case "rate-limit":
-      return `${who} has no credit left or hit its limit. Check the account, or use a speech model on one of your computers.`;
+      return `${who} is limiting requests. Wait a moment and try again.`;
     case "model-unavailable":
       return "The speech model is not available. Choose another in Settings → Voice.";
     case "computer-off":

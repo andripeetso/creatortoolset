@@ -114,11 +114,11 @@ export type ChatGroup = { name: string; chats: AssistantChat[] };
  * working, and the rest (what finished since you looked, then the others), newest first in each. Chats put away till
  * later and settled chats are apart, each in its own fold: the ones put away by when they come back. A chat nothing
  * was said in is not in the list: it is the new-chat screen, and no chat until its first message. `query` keeps the
- * chats whose title or newest line has every word of it.
+ * chats whose title, newest line or unsent reply contains every word.
  */
-export function groupChats(chats: AssistantChat[], query = ""): { groups: ChatGroup[]; snoozed: AssistantChat[]; settled: AssistantChat[] } {
+export function groupChats(chats: AssistantChat[], query = "", replies: Record<string, { text: string }> = {}): { groups: ChatGroup[]; snoozed: AssistantChat[]; settled: AssistantChat[] } {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const hit = (c: AssistantChat) => words.every((w) => `${c.title} ${c.last}`.toLowerCase().includes(w));
+  const hit = (c: AssistantChat) => words.every((w) => `${c.title} ${c.last} ${replies[c.id]?.text ?? ""}`.toLowerCase().includes(w));
   const all = chats.filter((c) => c.count && hit(c));
   const settled = all.filter((c) => c.settled && !c.asks && (!c.working || c.processing));
   const snoozed = all.filter((c) => c.snoozed && !settled.includes(c)).sort((a, b) => a.snoozed! - b.snoozed!);
@@ -262,6 +262,8 @@ const ChatListRow = memo(
   }) {
     const { onOpen, onNew, reload, navigate, setRenaming, setMenuOf, setDeleting, settle, snooze, pin, rename, copy, copyWhole, snoozeItems } = actions;
     const title = chatTitle(c);
+    const unsent = useChatDrafts((s) => s.replyDrafts[c.id]?.text.trim());
+    const last = unsent ? `Draft · ${unsent}` : c.last;
     const Made = c.on && WORK_ICONS[c.on.kind];
     // The local first message can be opened, but there is no saved chat to rename, pin or delete yet.
     if (c.sending) return (
@@ -383,16 +385,16 @@ const ChatListRow = memo(
                   {!!c.count && !renaming && <span className="chat-row-do flex items-stretch">{buttons}</span>}
                 </span>
               </span>
-              {(c.on || c.last) && (
+              {(c.on || last) && (
                 <span className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
                   {Made && (
                     <span className="flex max-w-[60%] shrink-0 items-center gap-1 text-foreground/70" title={`Last made: ${c.on!.title}`}>
                       <Made className="size-3 shrink-0" aria-hidden />
                       <span className="truncate">{c.on!.title}</span>
-                      {c.last && <span aria-hidden>·</span>}
+                      {last && <span aria-hidden>·</span>}
                     </span>
                   )}
-                  <span className="min-w-0 truncate">{c.last}</span>
+                  <span className="min-w-0 truncate">{last}</span>
                 </span>
               )}
             </div>
@@ -482,7 +484,8 @@ export function ChatList({
   const [custom, setCustom] = useState<AssistantChat | null>(null);
   const [deleting, setDeleting] = useState<AssistantChat | null>(null);
   const box = useRef<HTMLInputElement>(null);
-  const { groups, snoozed, settled } = useMemo(() => groupChats((chats ?? []).filter((c) => !filter || !c.workspace || c.workspace === filter), query), [chats, query, filter]);
+  const replies = useChatDrafts((s) => query.trim() ? s.replyDrafts : undefined);
+  const { groups, snoozed, settled } = useMemo(() => groupChats((chats ?? []).filter((c) => !filter || !c.workspace || c.workspace === filter), query, replies), [chats, query, filter, replies]);
   const shownDrafts = useMemo(() => {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
     return (drafts ?? []).filter((d) => {

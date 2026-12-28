@@ -477,7 +477,7 @@ async function deepgramAsk(
     if (data.err_code) {
       const detail = `${data.err_code} ${data.err_msg || ""}`;
       if (isOutOfCredits(200, detail)) creditOut("DEEPGRAM_API_KEY", key, "Captions and transcripts");
-      return { error: `Deepgram: ${detail}`, reason: isOutOfCredits(200, detail) ? "rate-limit" : "unavailable" };
+      return { error: `Deepgram: ${detail}`, reason: providerReason(200, detail) };
     }
     creditBack("DEEPGRAM_API_KEY", key);
     const ch0 = data.results?.channels?.[0];
