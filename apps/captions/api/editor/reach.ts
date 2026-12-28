@@ -1,7 +1,7 @@
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { CARDS_ALPHA_KIND, CARDS_DRAW_KIND, type DeviceFootage } from "../../contracts/devices";
-import { isLocalSource } from "../../contracts/editor";
+import { isLocalSource, type Timeline } from "../../contracts/editor";
 import { hostsOriginals, hostsProxies } from "../../contracts/library";
 import type { Balance, Device } from "../../contracts/providers";
 import type { StorageFolder } from "../../contracts/storage";
@@ -17,7 +17,7 @@ import { heldBy, type JobRow } from "../library/jobs";
 import { animatorNeedsAlpha, isAnimatorVersion } from "../animator-store";
 import { readCards } from "./cards/state";
 import { usesFootage } from "./device-kinds";
-import { readDraft, readEdit } from "./store";
+import { readDraft, readEdit, type EditMeta } from "./store";
 import { serverOpen, workWaitLine } from "../work/place";
 import { downloadsAllowFor } from "../work/offline";
 import { stepWorkspaceIds } from "../work/server-work";
@@ -107,18 +107,31 @@ export function rankOf(files: Array<FileAt | null>): number {
   return Math.min(3, ...files.map((f) => (!f ? 0 : "path" in f ? 3 : 2)));
 }
 
-/** A rendered version reads just its draft's library footage. Other takes in
- * the edit and files created inside the edit need no path on the computer. */
-export function draftFootage(editId: string, variant: string): string[] | undefined {
-  const draft = variant ? readDraft(editId, variant) : null;
-  if (!draft?.timeline?.sources) return;
-  return Object.entries(draft.timeline.sources).filter(([, s]) => !s.file && !isLocalSource(s)).map(([id]) => id);
+/** Files use timeline keys. Transcripts and other metadata can also refer to a clip by versionId. */
+function draftFiles(sources: Timeline["sources"] | undefined) {
+  return sources && Object.entries(sources).filter(([, s]) => !s.file && !isLocalSource(s)).map(([id]) => id);
+}
+
+/** A saved cut uses just its own footage. Steps that can choose other takes still need the edit's full library. */
+export function stepFootage(edit: EditMeta, variant: string, kind: string) {
+  const sources = variant ? readDraft(edit.id, variant)?.timeline?.sources : undefined;
+  const files = draftFiles(sources);
+  const cutOnly = !!files && (kind === "post" || kind === "preview" || kind === "file" || (kind === "sound" && !!edit.plan));
+  const ids = new Set(cutOnly ? [] : edit.sources);
+  if (!cutOnly && typeof edit.song === "string") ids.add(edit.song);
+  for (const id of files ?? []) {
+    ids.add(id);
+    const version = sources?.[id]?.versionId;
+    if (version) ids.add(version);
+  }
+  return { ids: [...ids], files, cutOnly };
 }
 
 export function editFiles(editId: string, variant = ""): FileRow[] {
   const e = readEdit(editId);
   if (!e) return [];
-  const ids = draftFootage(editId, variant) ?? [...new Set([...e.sources, ...(typeof e.song === "string" ? [e.song] : [])])];
+  const draft = variant ? readDraft(editId, variant) : null;
+  const ids = draftFiles(draft?.timeline?.sources) ?? [...new Set([...e.sources, ...(typeof e.song === "string" ? [e.song] : [])])];
   if (!ids.length) return [];
   // a file marked Blur faces is read as its blurred render, under its own id (the editor source rule, db.ts playOf); an
   // original and its blurred render may both be sources, each keeps its row

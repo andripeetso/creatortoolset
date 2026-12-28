@@ -13,7 +13,7 @@ import type { EditStyleCopy, WorkingSize } from "../../contracts/editor-styles";
 import type { Coverage, Critique, EditPlan } from "../../contracts/edit-plan";
 import type { SymbolicMeta } from "../../contracts/closed-manifest";
 import { cardsView, readCards } from "./cards/state";
-import { downloadsAsk, waitLine } from "./reach";
+import { downloadsAsk, stepFootage, waitLine } from "./reach";
 import { passesView } from "./passes";
 import { availableSteps, chosenSteps, cleanSteps } from "./steps";
 import { lineOf } from "./progress";
@@ -1140,17 +1140,17 @@ export async function missingClips(username: string, versionIds: string[]): Prom
  * clip and what happened to it, so they can put it right; anyone else gets the plain line, never the name of a clip
  * they may not see.
  */
-export function footageStop(actor: string, e: EditMeta, variant?: string): string {
+export function footageStop(actor: string, e: EditMeta, variant: string, kind: string): string {
   const plain = "Some footage was deleted or cannot be read by this account";
   if (e.workspaceId !== homeOf(actor)) return plain;
-  const draft = variant ? readDraft(e.id, variant) : null;
-  const drafted = Object.values(draft?.timeline?.sources ?? {}).filter((s) => s.versionId && !s.file && !s.local).map((s) => s.versionId);
-  const state = libraryDb().prepare("SELECT a.title, a.trashed_at, a.left_hidden_at FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?");
-  const said = [...new Set([...e.sources, ...(typeof e.song === "string" ? [e.song] : []), ...drafted])].flatMap((id) => {
-    const row = state.get(id) as { title: string; trashed_at: number | null; left_hidden_at: number | null } | undefined;
+  const { ids } = stepFootage(e, variant, kind);
+  const state = libraryDb().prepare("SELECT a.title, a.trashed_at, a.left_hidden_at, l.workspace_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id JOIN libraries l ON l.id = a.library_id WHERE v.id = ?");
+  const said = ids.flatMap((id) => {
+    const row = state.get(id) as { workspace_id: string; title: string; trashed_at: number | null; left_hidden_at: number | null } | undefined;
     if (!row) return [`“${id}” is not a clip in the Media Library`];
-    if (row.trashed_at) return [`“${row.title}” is in the trash`];
-    return row.left_hidden_at ? [`“${row.title}” is hidden while a folder on its computer is unread`] : [];
+    if (row.workspace_id !== e.workspaceId) return [];
+    if (row.trashed_at != null) return [`“${row.title}” is in the trash`];
+    return row.left_hidden_at != null ? [`“${row.title}” is hidden. Check which folders are left out in Settings → Folders`] : [];
   });
   return said.length ? `${plain}: ${said.slice(0, 5).join("; ")}`.slice(0, 500) : plain;
 }

@@ -18,7 +18,7 @@ import { macRejectedLongCard, scriptThrew } from "./cards/device";
 import { readCards } from "./cards/state";
 import { editStopped, runEnded } from "./ended";
 import { backgroundSteps, claimableBy, claimStep, coreKinds, coreSteps, nextFor, nextKinds, releaseQuietDevices, type StepRun } from "./engine";
-import { jobFiles } from "./reach";
+import { jobFiles, stepFootage } from "./reach";
 import { computerCanTake, fitsWork, gates, serverMayTake } from "../work/place";
 import { stepWorkspaceIds } from "../work/server-work";
 import type { Device } from "../../contracts/providers";
@@ -292,26 +292,12 @@ export async function tick(now = Date.now()): Promise<boolean> {
  * The edit's footage is all still in its workspace, and `actor` (who asked for the step) still sees the edit there
  * (store.ts editRole) and every clip it uses (store.ts seesEdit: a teammate refused one by a library policy is stopped).
  */
-const stillReadable = async (actor: string, edit: EditMeta, variant?: string) => {
-  if (edit.sources.length && sourcesWorkspace(ownerOf(edit), edit.sources) !== edit.workspaceId) return false;
+const stillReadable = async (actor: string, edit: EditMeta, variant: string, kind: string) => {
   if (!(await editRole(actor, edit)) || !(await seesEdit(actor, edit))) return false;
-  if (variant && DRAFT.test(variant)) {
-    const draft = readDraft(edit.id, variant);
-    const draftClips = draft
-      ? [
-          ...new Set(
-            Object.values(draft.timeline?.sources ?? {})
-              .filter((s) => s.versionId && !s.file && !s.local)
-              .map((s) => s.versionId),
-          ),
-        ]
-      : [];
-    if (draftClips.length) {
-      const allClips = [...new Set([...edit.sources, ...draftClips])];
-      if ((await editSources(ownerOf(edit), allClips)) !== edit.workspaceId) return false;
-    }
-  }
-  return true;
+  const { ids, cutOnly } = stepFootage(edit, variant, kind);
+  const owner = ownerOf(edit);
+  if (!cutOnly && edit.sources.length && sourcesWorkspace(owner, edit.sources) !== edit.workspaceId) return false;
+  return !ids.length || (await editSources(owner, ids)) === edit.workspaceId;
 };
 
 async function runStep(db: DatabaseSync, job: JobRow, now: number, ctl: AbortController): Promise<boolean> {
@@ -326,7 +312,7 @@ async function runStep(db: DatabaseSync, job: JobRow, now: number, ctl: AbortCon
   }
   if (!edit || edit.trashedAt) return fail(db, job, "Edit not found"), true;
   // read again at every step: footage trashed since the edit was made, or the asker no longer in its workspace
-  if (!(await stillReadable(job.actor, edit, variant || undefined))) return fail(db, job, footageStop(job.actor, edit, variant || undefined)), true;
+  if (!(await stillReadable(job.actor, edit, variant, job.kind))) return fail(db, job, footageStop(job.actor, edit, variant, job.kind)), true;
   if (ctl.signal.aborted) return true;
   const step = STEPS[job.kind] ?? BACKGROUND_STEPS[job.kind];
   if (!step) return fail(db, job, `No ${job.kind} step yet`), true;
@@ -412,7 +398,7 @@ export async function claimForDevice(
   const { editId, variant } = splitVersion(job);
   const edit = readEdit(editId);
   if (!edit || edit.trashedAt) return fail(db, job, "Edit not found"), null;
-  if (!(await stillReadable(job.actor ?? "", edit, variant || undefined))) return fail(db, job, footageStop(job.actor ?? "", edit, variant || undefined)), null;
+  if (!(await stillReadable(job.actor ?? "", edit, variant, job.kind))) return fail(db, job, footageStop(job.actor ?? "", edit, variant, job.kind)), null;
   return { id: job.id, kind: job.kind, editId, variant };
 }
 
@@ -450,8 +436,8 @@ export async function claimForComputer(d: Device, now = Date.now()): Promise<{ j
     // only the files the step names, and every one still in the edit's workspace (the draft's B-roll too)
     // (an edit with no footage yet, an empty timeline, has none to check)
     const files = jobFiles(job).map((f) => f.id);
-    if (!(await stillReadable(job.actor ?? "", edit, variant || undefined)) || (files.length > 0 && sourcesWorkspace(ownerOf(edit), files) !== edit.workspaceId)) {
-      fail(db, job, footageStop(job.actor ?? "", edit, variant || undefined));
+    if (!(await stillReadable(job.actor ?? "", edit, variant, job.kind)) || (files.length > 0 && sourcesWorkspace(ownerOf(edit), files) !== edit.workspaceId)) {
+      fail(db, job, footageStop(job.actor ?? "", edit, variant, job.kind));
       continue;
     }
     const gate = gates[job.kind];

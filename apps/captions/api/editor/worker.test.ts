@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
@@ -88,6 +88,20 @@ describe("bounded parallel editor worker queue", () => {
 
     process.env.CT_EDITOR_WORKERS = "not-a-number";
     expect(editorWorkerCount()).toBe(4);
+  });
+
+  it("post uses the saved cut even when a take left out of it has gone", async () => {
+    const edit = await makeEdit("alice", "Cut");
+    await saveEdit({ ...edit, sources: ["gone"] });
+    const drafts = path.join(dir, "editor", edit.id, "drafts");
+    mkdirSync(drafts, { recursive: true });
+    writeFileSync(path.join(drafts, "v1.json"), JSON.stringify({ timeline: { sources: { card: { file: "cards/title.mp4" } } } }));
+    const db = libraryDb();
+    enqueueJob(db, edit.workspaceId, `${edit.id}:v1`, "post", "alice", false, "edit_jobs");
+    let ran = false;
+    STEPS.post = async () => { ran = true; };
+    await tick();
+    expect(ran).toBe(true);
   });
 
   it("runs two different edits in parallel through startEditorWorker", async () => {

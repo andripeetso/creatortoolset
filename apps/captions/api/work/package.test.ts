@@ -19,7 +19,7 @@ const EDIT = "11111111-1111-4111-8111-111111111111";
 const THEIRS = "22222222-2222-4222-8222-222222222222";
 const me = { id: "dev_mine", owner: "maker" };
 
-const writeEdit = (id: string, sources: string[], draft?: Record<string, { file?: string }>, extra: object = {}) => {
+const writeEdit = (id: string, sources: string[], draft?: Record<string, { file?: string; versionId?: string }>, extra: object = {}) => {
   const d = path.join(dir, "editor", id);
   mkdirSync(path.join(d, "drafts"), { recursive: true });
   writeFileSync(path.join(d, "edit.json"), JSON.stringify({ id, name: "Test", workspaceId: "maker", createdBy: "maker", createdAt: 0, updatedAt: 0, sources, ...extra }));
@@ -72,8 +72,8 @@ describe("buildPackage", () => {
     expect(pkg.rows.libraries).toEqual([expect.objectContaining({ id: "lib_a", storage_kind: "local", storage_config: null })]);
     expect(JSON.stringify(pkg)).not.toContain("shh");
     expect(JSON.stringify(pkg.rows)).not.toContain("ver_b1");
-    // the edit's sources and the draft's B-roll
-    expect(pkg.rows.asset_versions!.map((v) => v.id).sort()).toEqual(["ver_a1", "ver_a2", "ver_a3"]);
+    // Just this cut's takes and B-roll, without unused takes from the edit.
+    expect(pkg.rows.asset_versions!.map((v) => v.id).sort()).toEqual(["ver_a1", "ver_a3"]);
     expect(pkg.rows.edit_jobs!.every((r) => r.edit_id === EDIT)).toBe(true);
     expect(Object.keys(pkg.edit).sort()).toEqual(["drafts/v1.json", "edit.json", "plan.json"]);
     expect(pkg.caches).toEqual({ "ver_a1.energy.f32": "Yw==", "ver_a1.eyeline.json": "Yw==" });
@@ -106,6 +106,33 @@ describe("buildPackage", () => {
     const post = await buildPackage(held(EDIT, "v1", "post"), me);
     expect(post.files.every((f) => f.original)).toBe(true);
     expect(post.steps).toEqual(["face-blur"]);
+  });
+
+  it("a hidden take blocks analysis but only blocks rendering a cut that uses it", async () => {
+    const db = libraryDb();
+    try {
+      db.exec("UPDATE assets SET left_hidden_at = 1 WHERE id = 'ast_a2'");
+      const post = await buildPackage(held(EDIT, "v1", "post"), me);
+      expect(post.rows.asset_versions!.map((v) => v.id).sort()).toEqual(["ver_a1", "ver_a3"]);
+      await expect(buildPackage(held(EDIT, "", "analyze"), me)).rejects.toThrow(/Take 2/);
+      db.exec("UPDATE assets SET trashed_at = 1 WHERE id = 'ast_a3'");
+      const error = await buildPackage(held(EDIT, "v1", "file"), me).catch((e: Error) => e.message);
+      expect(error).toContain("B-roll");
+      expect(error).not.toContain("Take 2");
+    } finally {
+      db.exec("UPDATE assets SET left_hidden_at = NULL, trashed_at = NULL WHERE id IN ('ast_a2','ast_a3')");
+    }
+  });
+
+  it("checks the transcript version as well as the media key without showing another workspace's title", async () => {
+    const id = "33333333-3333-4333-8333-333333333333";
+    writeEdit(id, ["ver_a1"], { ver_a1: { versionId: "ver_b1" } });
+    libraryDb().exec("UPDATE assets SET trashed_at = 1 WHERE id = 'ast_b1'");
+    try {
+      await expect(buildPackage(held(id, "v1", "preview"), me)).rejects.toThrow(/^Some footage was deleted or cannot be read by this account$/);
+    } finally {
+      libraryDb().exec("UPDATE assets SET trashed_at = NULL WHERE id = 'ast_b1'");
+    }
   });
 
   it("refuses another account's step and a draft that names someone else's footage", async () => {

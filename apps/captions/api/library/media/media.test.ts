@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ffmpegCommand } from "../../ffmpeg-runtime";
+import { fingerprint } from "../fingerprint";
 import { makeThumb } from "./thumb";
 import { browserPlayable, countryAt, looksLikeSong, probe, parseProbe } from "./probe";
 import { ffmpegSlot, processesGone, runMediaTool, spawnKillable, withSignal } from "./run";
@@ -65,12 +66,26 @@ describe("probe", () => {
     expect(needsProxy({ ...p, colorTransfer: "smpte2084" })).toBe(true);
   });
 
+  it("uses stream lengths when the container has none, ignoring cover pictures", () => {
+    const streams = [
+      { codec_type: "video", duration: "4.25" },
+      { codec_type: "audio", duration: "4.5" },
+      { codec_type: "video", disposition: { attached_pic: 1 }, duration: "99" },
+    ];
+    expect(parseProbe({ format: { duration: "N/A" }, streams }).duration).toBe(4.5);
+    expect(parseProbe({ format: { duration: "4" }, streams }).duration).toBe(4);
+  });
+
   it("a recording that was never finished gets its length from its frames", async () => {
     const out = path.join(dir, "cut.mkv");
     // written to a pipe, ffmpeg can't go back and write the length: what a recorder that crashed leaves
     writeFileSync(out, ff(["-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=30", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-f", "matroska", "pipe:1"]));
     expect(parseProbe(JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_format", "-show_streams", "-of", "json", out], { encoding: "utf8" }))).duration).toBe(0);
     expect((await probe(out)).duration).toBe(1);
+    expect((await fingerprint(out)).phash).toHaveLength(1);
+    const proxy = path.join(dir, "cut-proxy.mp4");
+    expect(await makeProxy(out, proxy, false, "standard", 0, true)).toBe(true);
+    expect((await probe(proxy)).duration).toBeCloseTo(1, 1);
   });
 
   it("keeps the country a clip was filmed in, never its coordinates", async () => {

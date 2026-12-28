@@ -114,7 +114,12 @@ export function parseProbe(json: { format?: Json; streams?: Json[]; stream_group
   const timecode = [v?.tags?.timecode, json.format?.tags?.timecode, ...(json.streams ?? []).map((s) => s.tags?.timecode)].find(
     (t) => typeof t === "string" && TIMECODE.test(t),
   ) as string | undefined;
-  const duration = Number(json.format?.duration) || 0;
+  // Some recordings have a length on the tracks only. A cover picture has no playback time.
+  const seconds = (s?: Json) => {
+    const n = Number(s?.duration);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const duration = seconds(json.format) || Math.max(0, ...pictures.filter((s) => !isCover(s)).map(seconds), ...audios.map(seconds));
   const colorTransfer = validColor(v?.color_transfer);
   const colorPrimaries = validColor(v?.color_primaries);
   const colorSpace = validColor(v?.color_space);

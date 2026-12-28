@@ -11,7 +11,7 @@ import { whoFor } from "../library/describe";
 import type { JobRow } from "../library/jobs";
 import { writeJsonAtomic } from "../library/media/run";
 import { pairsLeft } from "../editor/analyze";
-import { atFor, draftFootage, foldersOf, lightKey } from "../editor/reach";
+import { atFor, foldersOf, lightKey, stepFootage } from "../editor/reach";
 import { downloadsAllowFor } from "./offline";
 import { serverOpen } from "./place";
 import { editDir, editRole, footageStop, ownerOf, readDraft, readEdit, seesEdit, sourcesWorkspace, type EditMeta } from "../editor/store";
@@ -39,14 +39,8 @@ export function splitJob(job: Pick<JobRow, "version_id">): { editId: string; var
 export const CACHE_EXTS = ["energy.f32", "eyeline.json", "index.json", "beats.json"] as const;
 const cacheDir = () => path.join(env.dataDir, "editor", "cache");
 
-/** The library versions a step may read: the edit's sources and song, and for a version's step its draft's footage (B-roll). */
-export function jobFiles(edit: EditMeta, variant: string): string[] {
-  const fromDraft = draftFootage(edit.id, variant) ?? [];
-  return [...new Set([...edit.sources, ...(typeof edit.song === "string" ? [edit.song] : []), ...fromDraft])];
-}
-
 /** The files of the job's library versions the step reads (design 2.1): an analyze reads only sources lacking a cache. */
-function readsOf(kind: string, edit: EditMeta, variant: string, all: string[]): string[] {
+function readsOf(kind: string, edit: EditMeta, files: string[]): string[] {
   const has = (id: string, ext: string) => {
     try {
       return statSync(path.join(cacheDir(), `${id}.${ext}`)).isFile();
@@ -59,7 +53,7 @@ function readsOf(kind: string, edit: EditMeta, variant: string, all: string[]): 
     const left = new Set(pairsLeft(edit).flat());
     return edit.sources.filter((id) => !has(id, "energy.f32") || !has(id, "eyeline.json") || left.has(id));
   }
-  return draftFootage(edit.id, variant) ?? all;
+  return files;
 }
 
 /** Every JSON file of the edit's folder, path relative to it → text (the folder's own dot folders left out). */
@@ -87,13 +81,13 @@ export async function buildPackage(job: JobRow, device: { id: string; owner: str
   if (!edit || edit.trashedAt) throw new Error("The edit is gone");
   // own account only: a computer never runs another person's step (design 4.3)
   if (!job.actor || job.actor !== device.owner) throw new Error("This step is not this computer's account's");
-  const ids = jobFiles(edit, variant);
+  const { ids, files: draftFiles } = stepFootage(edit, variant, job.kind);
   // Record the cut's honest mark (blurred vs asFilmed) and queue background blur if needed; never blocks packaging.
   const left = editLeaves(editId, variant);
   markStart(editId, variant, left.mark);
   // the access rule the worker checks at every step (worker.ts stillReadable), over every file the step may read
   // and the library's own per-clip check for a teammate (store.ts seesEdit: a clip a library policy hides from them never goes down)
-  if (sourcesWorkspace(ownerOf(edit), ids) !== edit.workspaceId || !(await editRole(job.actor, edit)) || !(await seesEdit(job.actor, edit))) throw new Error(footageStop(job.actor, edit, variant || undefined));
+  if ((ids.length && sourcesWorkspace(ownerOf(edit), ids) !== edit.workspaceId) || !(await editRole(job.actor, edit)) || !(await seesEdit(job.actor, edit))) throw new Error(footageStop(job.actor, edit, variant, job.kind));
 
   const db = libraryDb();
   const versions = rowsOf("SELECT * FROM asset_versions WHERE id IN (?*)", ids);
@@ -131,7 +125,7 @@ export async function buildPackage(job: JobRow, device: { id: string; owner: str
      FROM asset_versions v JOIN assets a ON a.id = v.asset_id
      LEFT JOIN derivatives d ON d.version_id = v.id AND d.kind = 'proxy' WHERE v.id = ?`,
   );
-  const files: WorkFile[] = readsOf(job.kind, edit, variant, ids).flatMap((id) => {
+  const files: WorkFile[] = readsOf(job.kind, edit, draftFiles ?? ids).flatMap((id) => {
     // a file marked Blur faces is read as its blurred render, under its own id (the editor source rule, db.ts playOf)
     const play = playOf(id);
     const found = q.get(play) as
