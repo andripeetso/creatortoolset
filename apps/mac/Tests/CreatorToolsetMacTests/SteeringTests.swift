@@ -35,6 +35,35 @@ final class SteeringTests: XCTestCase {
     def event(method, **params): emit(dict(method=method, params=params))
     """
 
+    func testResumedCodexUsageCountsEachNewCallOnlyOnce() {
+        var stream = CodexTurn(cwd: "/", model: "test", effort: "", resume: "thread", prompt: "Write",
+                               pictures: [], ephemeral: false, open: false)
+        _ = stream.feed(#"{"id":2,"result":{"thread":{"id":"thread"}}}"#)
+        _ = stream.feed(#"{"id":3,"result":{"turn":{"id":"active"}}}"#)
+        let first = #"{"method":"thread/tokenUsage/updated","params":{"threadId":"thread","turnId":"active","tokenUsage":{"total":{"inputTokens":1010,"cachedInputTokens":805,"outputTokens":103},"last":{"inputTokens":10,"cachedInputTokens":5,"outputTokens":3}}}}"#
+        _ = stream.feed(first)
+        _ = stream.feed(first)
+        XCTAssertEqual(stream.usage["input_tokens"] as? Int, 5)
+        XCTAssertEqual(stream.usage["output_tokens"] as? Int, 3)
+        _ = stream.feed(#"{"method":"thread/tokenUsage/updated","params":{"threadId":"thread","turnId":"active","tokenUsage":{"total":{"inputTokens":1030,"cachedInputTokens":812,"outputTokens":109},"last":{"inputTokens":20,"cachedInputTokens":7,"outputTokens":6}}}}"#)
+        XCTAssertEqual(stream.usage["input_tokens"] as? Int, 18)
+        XCTAssertEqual(stream.usage["cache_read_input_tokens"] as? Int, 12)
+        XCTAssertEqual(stream.usage["output_tokens"] as? Int, 9)
+    }
+
+    func testResumedCodexSubtractsReplayEvenWhenFirstUpdateCoversSeveralCalls() {
+        var stream = CodexTurn(cwd: "/", model: "test", effort: "", resume: "chat", prompt: "Continue",
+                               pictures: [], ephemeral: false, open: false)
+        _ = stream.feed(#"{"id":2,"result":{"thread":{"id":"chat"}}}"#)
+        _ = stream.feed(#"{"method":"thread/tokenUsage/updated","params":{"threadId":"chat","turnId":"old","tokenUsage":{"total":{"inputTokens":100,"cachedInputTokens":20,"outputTokens":12}}}}"#)
+        XCTAssertTrue(stream.usage.isEmpty)
+        _ = stream.feed(#"{"id":3,"result":{"turn":{"id":"new"}}}"#)
+        _ = stream.feed(#"{"method":"thread/tokenUsage/updated","params":{"threadId":"chat","turnId":"new","tokenUsage":{"total":{"inputTokens":300,"cachedInputTokens":60,"outputTokens":36},"last":{"inputTokens":100,"cachedInputTokens":20,"outputTokens":12}}}}"#)
+        XCTAssertEqual(stream.usage["input_tokens"] as? Int, 160)
+        XCTAssertEqual(stream.usage["cache_read_input_tokens"] as? Int, 40)
+        XCTAssertEqual(stream.usage["output_tokens"] as? Int, 24)
+    }
+
     func testCodexSteersTheResumedTurnAndKeepsItsResult() throws {
         let dir = try folder()
         let ack = expectation(description: "Codex accepted the steer")

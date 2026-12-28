@@ -553,7 +553,8 @@ func codexAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: U
     if let mcp { env[codexTokenEnv] = mcp.token }
     let resume = chatSession(req) ? opts.resume : ""
     let open = allowsNonInteractiveTools(asks: req.asks, permissionMode: req.permissionMode)
-    if let input = req.liveInput {
+    // The command-line result alone includes all earlier turns. The app server also reports the starting totals.
+    if req.liveInput != nil || !resume.isEmpty {
         if !open { try isolateCodexHome(env: &env, tmp: tmp, persistent: chatSession(req)) }
         let stream = CodexTurn(cwd: cwd.path, model: opts.model, effort: opts.effort, resume: resume, prompt: prompt,
                                pictures: pictures, ephemeral: !chatSession(req), open: open)
@@ -561,7 +562,7 @@ func codexAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: U
                                   asks: req.asks, permissionMode: req.permissionMode, appServer: true)
         let outcome = try runStream(cli: cli, args: args, cwd: cwd, env: env, prompt: stream.opening,
                                     folder: waitsForStructuredAnswer(req, folder: folder), send: send, step: step, tmp: tmp,
-                                    stream: stream, held: true, watchdog: watchdog, label: "Codex", inputChannel: input)
+                                    stream: stream, held: true, watchdog: watchdog, label: "Codex", inputChannel: req.liveInput)
         let result = outcome.stream
         let usage = genericUsageRow(["usage": result.usage], model: opts.model)
         if outcome.killed { throw ClaudeFailure(message: "the site stopped waiting", usage: usage, stopped: true) }
@@ -572,7 +573,7 @@ func codexAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: U
         let kept = sessionState(req, opts, id: result.nativeThread ?? "")
         return ClaudeAnswer(text: result.text, usage: usage, session: kept.session, state: kept.state)
     }
-    let args = codexArguments(cwd: cwd.path, model: opts.model, effort: opts.effort, pictures: pictures, mcpURL: mcp?.url ?? "", resume: resume, asks: req.asks, permissionMode: req.permissionMode)
+    let args = codexArguments(cwd: cwd.path, model: opts.model, effort: opts.effort, pictures: pictures, mcpURL: mcp?.url ?? "", asks: req.asks, permissionMode: req.permissionMode)
     let outcome = try runStream(cli: cli, args: args, cwd: cwd, env: env, prompt: prompt, folder: waitsForStructuredAnswer(req, folder: folder),
                                 send: send, step: step, tmp: tmp, stream: CodexStream(),
                                 isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))

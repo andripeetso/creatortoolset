@@ -17,6 +17,7 @@ struct CodexTurn: RunStream {
     private(set) var failure: String?
     private(set) var completed = false
     private(set) var usage: [String: Any] = [:]
+    private(set) var previousUsage: [String: Int]?
     var seen: [String: [String: Any]] { usage.isEmpty ? [:] : ["codex": usage] }
 
     private func rpc(_ id: Int, _ method: String, _ params: [String: Any]) -> Data {
@@ -43,6 +44,34 @@ struct CodexTurn: RunStream {
             }
             guard let p = obj["params"] as? [String: Any], let thread = nativeThread,
                   p["threadId"] as? String == thread else { return [] }
+            // Resuming a thread replays its lifetime counters before the new turn starts.
+            // Keep that starting point fixed through tool calls and duplicate notifications.
+            if method == "thread/tokenUsage/updated", let update = p["tokenUsage"] as? [String: Any],
+               let total = update["total"] as? [String: Any] {
+                let counts = total.mapValues { Int(number($0)) }
+                guard let current = nativeTurn else {
+                    if !resume.isEmpty { previousUsage = counts }
+                    return []
+                }
+                guard p["turnId"] as? String == current else { return [] }
+                // Some versions start with the first new call instead of replaying the old totals.
+                if previousUsage == nil {
+                    let last = update["last"] as? [String: Any]
+                    previousUsage = [:]
+                    if !resume.isEmpty, let last {
+                        for (key, value) in counts {
+                            if let n = last[key] { previousUsage?[key] = max(0, value - Int(number(n))) }
+                        }
+                    }
+                }
+                func delta(_ key: String) -> Int {
+                    let n = counts[key] ?? 0, prior = previousUsage?[key] ?? 0
+                    return n >= prior ? n - prior : n
+                }
+                usage = codexUsage(["input_tokens": delta("inputTokens"), "cached_input_tokens": delta("cachedInputTokens"),
+                                    "output_tokens": delta("outputTokens"), "reasoning_output_tokens": delta("reasoningOutputTokens")])
+                return []
+            }
             let turn = p["turn"] as? [String: Any]
             if method == "turn/started", nativeTurn == nil { nativeTurn = turn?["id"] as? String }
             guard let current = nativeTurn, (p["turnId"] ?? turn?["id"]) as? String == current else { return [] }
@@ -64,11 +93,6 @@ struct CodexTurn: RunStream {
             case "item/completed" where kind == "agentMessage":
                 text = item["text"] as? String ?? text
                 return [.text(text)]
-            case "thread/tokenUsage/updated":
-                if let counts = (p["tokenUsage"] as? [String: Any])?["total"] as? [String: Any] {
-                    usage = codexUsage(["input_tokens": number(counts["inputTokens"]), "cached_input_tokens": number(counts["cachedInputTokens"]),
-                                        "output_tokens": number(counts["outputTokens"]), "reasoning_output_tokens": number(counts["reasoningOutputTokens"])])
-                }
             case "turn/completed":
                 guard turn?["status"] as? String == "completed" else {
                     return fail((turn?["error"] as? [String: Any])?["message"] as? String ?? "The turn did not finish")

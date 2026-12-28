@@ -884,14 +884,12 @@ func codexRunFolder() -> URL {
 /// sign-in is not in that file and is still used.
 /// `mcpURL`: the app's own MCP server for this run only (the assistant), its token read from `codexTokenEnv`. Its calls
 /// need no approval (exec has no one to ask).
-func codexArguments(cwd: String, model: String, effort: String, pictures: [String] = [], mcpURL: String = "", resume: String = "",
+func codexArguments(cwd: String, model: String, effort: String, pictures: [String] = [], mcpURL: String = "",
                     asks: Bool = false, permissionMode: String = "manual", appServer: Bool = false) -> [String] {
     let open = allowsNonInteractiveTools(asks: asks, permissionMode: permissionMode)
-    // `exec resume` takes the same flags except -C: the process starts in `cwd` either way (runStream).
-    var args = resume.isEmpty ? ["exec", "--json", "--skip-git-repo-check"] : ["exec", "resume", "--json", "--skip-git-repo-check"]
-    if appServer { args = ["app-server"] }
+    var args = appServer ? ["app-server"] : ["exec", "--json", "--skip-git-repo-check"]
     if !open && !appServer { args.append("--ignore-user-config") }
-    if !appServer && resume.isEmpty { args += ["-C", cwd] }
+    if !appServer { args += ["-C", cwd] }
     if let e = explicitEffort(effort) { args += ["-c", "model_reasoning_effort=" + e] }
     if open {
         // Owner interactive/agentic turn: let Codex read footage across drives and execute tools per macPermissions.
@@ -914,7 +912,7 @@ func codexArguments(cwd: String, model: String, effort: String, pictures: [Strin
     if !model.isEmpty { args += ["-m", model] }
     // one `--image=<file>` each: the list form would take the "-" (the prompt from stdin) as a picture
     args += pictures.map { "--image=" + $0 }
-    return args + (resume.isEmpty ? [] : [resume]) + ["-"]
+    return args + ["-"]
 }
 
 /// The name of a Codex run's own permission profile (codexArguments).

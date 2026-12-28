@@ -36,10 +36,12 @@ final class ChatSessionTests: XCTestCase {
         XCTAssertTrue(claude.joined(separator: " ").contains("--resume s1 --fork-session"))
         XCTAssertFalse(claude.contains("--no-session-persistence"))
 
-        let codex = codexArguments(cwd: "/t/run", model: "gpt-x", effort: "low", resume: "t1")
-        XCTAssertEqual(Array(codex.prefix(2)), ["exec", "resume"])
-        XCTAssertFalse(codex.contains("-C"))
-        XCTAssertEqual(Array(codex.suffix(2)), ["t1", "-"])
+        var codex = CodexTurn(cwd: "/t/run", model: "gpt-x", effort: "low", resume: "t1", prompt: "Continue",
+                              pictures: [], ephemeral: false, open: false)
+        guard case .write(let data) = codex.feed(#"{"id":1,"result":{}}"#).first else { return XCTFail("No resume") }
+        let sent = String(decoding: data, as: UTF8.self)
+        XCTAssertTrue(sent.contains("thread/resume") || sent.contains(#"thread\/resume"#))
+        XCTAssertTrue(sent.contains(#""threadId":"t1""#))
         XCTAssertEqual(Array(codexArguments(cwd: "/t/run", model: "", effort: "low").prefix(2)), ["exec", "--json"])
 
         let gemini = geminiArguments(model: "", policy: "/t/p.toml", mcp: true, resume: "g1")
