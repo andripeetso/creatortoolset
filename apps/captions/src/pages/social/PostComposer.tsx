@@ -34,6 +34,7 @@ type Props = {
   schedules?: PostingTimes[];
   edit?: CalendarPost;
   fixed?: boolean;
+  repost?: boolean;
   account?: string;
   trial?: boolean;
   later: boolean;
@@ -72,6 +73,7 @@ export function PostComposer({
   schedules,
   edit,
   fixed,
+  repost,
   account,
   trial,
   later: startLater,
@@ -254,7 +256,7 @@ export function PostComposer({
         }}
       >
         <div className="shrink-0 space-y-1 border-b pl-5 pr-12 py-4">
-          <DialogTitle>{edit && later ? "Edit schedule" : later ? "Schedule a Reel or Short" : "Publish a Reel or Short"}</DialogTitle>
+          <DialogTitle>{repost ? "Repost as a regular Reel" : edit && later ? "Edit schedule" : later ? "Schedule a Reel or Short" : "Publish a Reel or Short"}</DialogTitle>
           <DialogDescription>
             {picking
               ? "Choose a video from Finals."
@@ -450,7 +452,7 @@ export function PostComposer({
                           </a>
                         </p>
                       )}
-                      {a.platform === "instagram" && (
+                      {a.platform === "instagram" && !repost && (
                         <label className="block text-sm">
                           Audience
                           <select

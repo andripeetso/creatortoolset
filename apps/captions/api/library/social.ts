@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { Readable } from "node:stream";
 import { validTimes, type PostingTimes } from "../../contracts/posting-times";
 import { workspaceContext } from "../lib/workshop/context";
+import { addToFinals } from "./finals";
+import { probe } from "./media/probe";
 import { trialRanking } from "./trial-ranking";
 import { schedulerInsights } from "./insights";
 import { aiFor, completeWithFallback } from "../ai-complete";
@@ -10,7 +15,7 @@ import type { BatchPlan, BatchResult, CalendarPost, Plan, ReplyRule, RuleInput, 
 import { matchesComment } from "../../contracts/social";
 import { shortTitle, postCaption, POST_LIMIT, TRIALS } from "../../contracts/publish";
 import { sessionOf, type AuthVars } from "../auth";
-import { adReport, audience, comments, instagramGrid, problem, recent, replySender, trialStats } from "../lib/connectors/social";
+import { adReport, audience, comments, instagramGrid, ownReel, problem, recent, replySender, trialStats } from "../lib/connectors/social";
 import { publishingPermission, readConnectors, type StoredAccount } from "../lib/connectors/store";
 import { readyToPublish } from "../lib/connectors/linked-page";
 import { env } from "../lib/env";
@@ -18,7 +23,7 @@ import { announce } from "../lib/sync";
 import { currentWorkspaceId, explicitWorkspaceId, workspaceScope } from "../lib/workspace-scope";
 import { workspacePermissionsOf } from "../lib/workspaces";
 import { findUser, LOCAL_USER, mayChange, type SessionUser } from "../users";
-import { librariesHere, libraryChanged, libraryRole, mayWrite } from "./access";
+import { ensureLibrary, librariesHere, libraryChanged, libraryRole, mayWrite } from "./access";
 import { libraryDb as db } from "./db";
 import { reviewRoutes } from "./finals-review";
 import { currentPublication, deliveryProblem, destinations, originalAvailable, publishable, shortProblem, reservePublication, retryProblem, startPosts, writeBatch } from "./publish";
@@ -603,6 +608,46 @@ socialApp.post("/review-data", async (c) => {
 socialApp.get("/", async (c) =>
   c.json(await home(await scope(c.get("user")), c.req.query("tab"), Number(c.req.query("from")), Number(c.req.query("until")))),
 );
+// Prepare a draft only. The composer still reviews the caption and reserves a normal publication.
+socialApp.post("/repost-source", async (c) => {
+  const user = c.get("user");
+  const s = await scope(user);
+  const { account, mediaId } = await c.req.json<{ account: string; mediaId: string }>();
+  if (typeof mediaId !== "string" || !/^\d+$/.test(mediaId)) throw new Invalid("Choose an Instagram Reel.");
+  const a = metaAccount(s, account);
+  if (user.viewOnly || a.platform !== "instagram" || !(await permitted(s))) throw new Invalid("Check your Instagram account and workspace access.");
+  const reel = await ownReel(a, mediaId).catch((e) => { throw new Invalid(problem(e)); });
+  const libraryId = await ensureLibrary(s.owner, s.workspace || undefined);
+  if (!libraryId) throw new Invalid("Choose a workspace with a Media Library.");
+  const source = await fetch(reel.url, {
+    redirect: "error", signal: AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(120000)]),
+  }).catch(() => null);
+  if (!source?.ok || !source.body) throw new Invalid("Instagram could not supply this video. Choose the original in Finals.");
+  const dir = await mkdtemp(join(env.dataDir, "repost-"));
+  const filename = "Instagram-" + mediaId + ".mp4";
+  const path = join(dir, filename);
+  try {
+    await writeFile(path, Readable.fromWeb(source.body as import("node:stream/web").ReadableStream), { mode: 0o600 });
+    const size = await probe(path).catch(() => null);
+    if (!size || Math.min(size.width, size.height) < 1080)
+      throw new Invalid("Instagram did not return a full HD video. Choose the original in Finals.");
+    if (!(await permitted(s)) || metaAccount(s, account).platformId !== a.platformId)
+      throw new Invalid("The account or workspace changed. Open the Reel again.");
+    const label = "Instagram Reel " + mediaId;
+    const item = reel.caption.trim().split("\n")[0]?.slice(0, 90) || label;
+    const added = await addToFinals(
+      { owner: s.owner, libraryId, label, item, kind: "review", pieceKind: "reel", width: size.width, height: size.height },
+      { file: path, filename },
+    );
+    if (!added.ok) throw new Invalid(added.error);
+    if (!added.itemId || !added.versionId) throw new Invalid("Open the saved video in Finals to continue.");
+    const [video] = await videos(s, added.itemId);
+    if (!video || video.versionId !== added.versionId) throw new Invalid("Check the saved video in Finals.");
+    return c.json({ ...video, caption: reel.caption });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 socialApp.post("/batch", async (c) => {
   const b = await c.req.json<{ plans: BatchPlan[]; confirm?: boolean }>().catch(() => null);
   if (!b || (b.confirm !== undefined && typeof b.confirm !== "boolean")) throw new Invalid("Check the plan and confirm it before posting.");

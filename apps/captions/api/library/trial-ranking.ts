@@ -12,7 +12,6 @@ export async function trialRanking(ig: StoredAccount, pages: StoredAccount[], po
   // Read the plain media edge first. Nested insights can silently drop older posts.
   const media = await trialMedia(ig, signal);
   const trials = new Map<string, RankedTrial>();
-  const captions = new Map<string, string>();
   const facebook = new Map<string, CalendarPost>();
   for (const p of posts) {
     if (p.platform !== "facebook" || p.state === "failed" || p.state === "cancelled") continue;
@@ -22,12 +21,11 @@ export async function trialRanking(ig: StoredAccount, pages: StoredAccount[], po
     if (p.account !== ig.key || !p.trial || p.state !== "done" || !p.mediaId) continue;
     const fb = facebook.get(p.versionId);
     trials.set(p.mediaId, {
-      id: p.mediaId, title: p.label.replace(/\.mp4$/i, ""), at: p.finishedAt ?? p.at, url: https(p.url),
+      id: p.mediaId, caption: p.caption, title: p.label.replace(/\.mp4$/i, ""), at: p.finishedAt ?? p.at, url: https(p.url),
       facebook: !fb ? "unmatched" : fb.state === "done" ? "shared" : "review",
       reason: fb && (fb.state === "done" ? "Published on Facebook" : fb.state === "scheduled" ? "Scheduled on Facebook" : "Check Facebook delivery"),
       facebookUrl: https(fb?.url),
     });
-    captions.set(p.mediaId, p.caption);
   }
   let unknown = 0;
   for (const m of media) {
@@ -37,13 +35,12 @@ export async function trialRanking(ig: StoredAccount, pages: StoredAccount[], po
       if (m.is_shared_to_feed === undefined) unknown++;
       continue;
     }
-    if (m.caption) captions.set(m.id, m.caption);
     trials.set(m.id, {
       ...(known ?? {
         id: m.id, title: m.caption?.trim().split("\n")[0]?.slice(0, 140) || "Instagram Reel",
         at: Date.parse(m.timestamp ?? "") || 0, inferred: true, facebook: "unmatched",
       }),
-      cover: https(m.thumbnail_url), url: https(m.permalink) ?? known?.url,
+      caption: m.caption ?? known?.caption, cover: https(m.thumbnail_url), url: https(m.permalink) ?? known?.url,
     });
   }
   if (unknown) warnings.push("Instagram supplied no feed status for " + unknown + " other Reels.");
@@ -67,7 +64,7 @@ export async function trialRanking(ig: StoredAccount, pages: StoredAccount[], po
   for (const row of rows) {
     const stats = metrics.get(row.id);
     row.views = stats?.views;
-    const key = captionKey(captions.get(row.id));
+    const key = captionKey(row.caption);
     if (row.facebook === "shared") continue;
     if (stats?.facebookViews) {
       row.facebook = "shared";

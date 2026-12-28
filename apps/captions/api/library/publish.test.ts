@@ -885,3 +885,40 @@ describe("social calendar", () => {
     expect(seen).toHaveLength(count);
   });
 });
+
+it("only prepares reposts from the selected Instagram account and never takes a client download link", async () => {
+  const route = "/api/library/social/repost-source";
+  const body = { account: "instagram:ig1", mediaId: "123" };
+  const seen = meta(() => ({ id: "123", owner: { id: "different" }, media_product_type: "REELS", media_url: "https://example.com/video" }));
+  expect((await call(route, { ...body, mediaId: "https://example.com/video" })).status).toBe(400);
+  expect((await call(route, body, nico)).status).toBe(400);
+  expect(seen).toHaveLength(0);
+  const refused = await call(route, body);
+  expect(refused.status).toBe(400);
+  expect(await refused.text()).toContain("does not belong");
+  expect(seen).toHaveLength(1);
+});
+
+it("imports the selected Reel into Finals for review without posting or scheduling", async () => {
+  const media = await import("./media/probe");
+  const probe = vi.spyOn(media, "probe").mockResolvedValue(media.parseProbe({
+    streams: [{ codec_type: "video", width: 1080, height: 1920 }], format: { duration: "12" },
+  }));
+  const summary = async () => ((await (await call("/api/library/social")).json()) as SocialHome).posts.length;
+  const before = await summary();
+  vi.stubGlobal("fetch", async (url: string) => {
+    if (url.includes("/456?")) return Response.json({
+      id: "456", owner: { id: "ig1" }, media_product_type: "REELS", media_url: "https://example.com/clip", caption: "From Instagram",
+    });
+    if (url === "https://example.com/clip") return new Response("test reel bytes");
+    throw new Error("Unexpected request");
+  });
+  try {
+    const result = await call("/api/library/social/repost-source", { account: "instagram:ig1", mediaId: "456" });
+    const video = await result.json();
+    expect(video).toMatchObject({ caption: "From Instagram", libraryId: LIB, itemId: expect.any(String), versionId: expect.any(String) });
+    expect(await summary()).toBe(before);
+  } finally {
+    probe.mockRestore();
+  }
+});

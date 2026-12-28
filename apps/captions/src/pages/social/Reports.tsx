@@ -1,3 +1,4 @@
+import { TrialActions } from "./TrialActions";
 import { FacebookTrials } from "./FacebookTrials";
 import { status, thumb, trialRates } from "./planning";
 import { useState } from "react";
@@ -40,7 +41,7 @@ export function Reports(props: Panel & { page: keyof typeof explain; initialPiec
           </Button>
         ))}
       </div>
-      {ranking ? <FacebookTrials account={props.account} /> : <ReportBody {...props} />}
+      {ranking ? <FacebookTrials {...props} /> : <ReportBody {...props} />}
     </div>
   );
 }
@@ -498,8 +499,8 @@ function Trials({
                         </dl>
                       </details>
                     )}
-                    {p?.state === "done" && p.trial === "manual" && (
-                      <p className="text-xs text-muted-foreground">Share with followers in Instagram.</p>
+                    {p?.state === "done" && (
+                      <TrialActions {...{ home, account, editable, refresh }} title={v.label} url={p.url} mediaId={p.mediaId} post={p} />
                     )}
                     {editable && (!p || p.state === "failed") && (
                       <Button asChild size="sm" variant="outline">

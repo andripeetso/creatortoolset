@@ -1,9 +1,10 @@
+import { TrialActions } from "./TrialActions";
 import { useState } from "react";
 import { RefreshCw } from "lucide-react";
 import type { RankedTrial, TrialRanking } from "@contracts/social";
 import { Button } from "@/components/ui/button";
 import { useClock } from "./PublisherClock";
-import { Alert, muted, useReport } from "./shared";
+import { Alert, muted, useReport, type Panel } from "./shared";
 
 const filters = [
   ["unmatched", "No Facebook match"],
@@ -11,7 +12,8 @@ const filters = [
   ["shared", "Shared"],
 ] as const;
 
-export function FacebookTrials({ account }: { account: string }) {
+export function FacebookTrials(props: Panel) {
+  const { account } = props;
   const { when } = useClock();
   const { data, busy, error, checked, refresh } = useReport<TrialRanking>("/trial-ranking?" + new URLSearchParams({ account }));
   const [filter, setFilter] = useState<RankedTrial["facebook"]>();
@@ -52,7 +54,7 @@ export function FacebookTrials({ account }: { account: string }) {
           ) : (
             <ol className="divide-y rounded-xl border bg-card">
               {rows.map((row, i) => (
-                <li key={row.id} className="flex items-center gap-2 p-3 sm:gap-4">
+                <li key={row.id} className="flex flex-wrap items-center gap-2 p-3 sm:gap-4">
                   <span className="min-w-5 text-center text-xs tabular-nums text-muted-foreground">{i + 1}</span>
                   {row.cover && <img src={row.cover} referrerPolicy="no-referrer" loading="lazy" alt=""
                     className="h-16 w-12 shrink-0 rounded-md bg-muted object-cover" />}
@@ -69,6 +71,9 @@ export function FacebookTrials({ account }: { account: string }) {
                   <div className="text-right">
                     <div className="font-semibold tabular-nums">{row.views?.toLocaleString() ?? "—"}</div>
                     <div className="text-xs text-muted-foreground">{row.views === undefined ? "Unavailable" : "IG views"}</div>
+                  </div>
+                  <div className="w-full text-right sm:w-auto">
+                    <TrialActions {...props} mediaId={row.id} title={row.title} url={row.url} caption={row.caption} />
                   </div>
                 </li>
               ))}

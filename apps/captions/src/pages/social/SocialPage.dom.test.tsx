@@ -468,3 +468,40 @@ it("opens the Facebook ranking without any local trials and keeps uncertain matc
   await press("Compare trials");
   expect(button("Compare trials").getAttribute("aria-pressed")).toBe("true");
 });
+
+it("hands off the original and only schedules a separate regular Reel after review", async () => {
+  const writes: { plans: BatchPlan[] }[] = [];
+  const original = { ...post, state: "done", revision: undefined, mediaId: "123", url: "https://www.instagram.com/reel/example/", caption: "Live caption" };
+  await show((url, body) => {
+    if (body) writes.push(JSON.parse(body));
+    if (url.includes("/trials?")) return [{ id: "123", views: 91 }];
+    return { ...home, posts: [original] };
+  }, "/scheduler/trials?account=ig2");
+  await press("Release or repost");
+  expect(document.querySelector<HTMLAnchorElement>('[role="dialog"] a')?.href).toBe(original.url);
+  await press("Review repost");
+  expect(document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')?.value).toBe("Live caption");
+  expect(document.querySelector('[aria-label="Reel type"]')).toBeNull();
+  expect(writes).toEqual([]);
+  await press("Schedule");
+  const at = document.querySelector<HTMLInputElement>('input[type="datetime-local"]')!;
+  await input(at, "2090-01-03T12:00");
+  await press("Schedule post");
+  expect(writes).toEqual([{ plans: [expect.objectContaining({ account: "ig2", caption: "Live caption", versionId: "v1" })] }]);
+  expect(writes[0]?.plans[0]?.trial).toBeUndefined();
+});
+
+it("imports an external trial as a draft without publishing it", async () => {
+  const writes: unknown[] = [];
+  await show((url, body) => {
+    if (body) writes.push(JSON.parse(body));
+    if (url.endsWith("/repost-source")) return { ...video, caption: "Imported text" };
+    if (url.includes("/trial-ranking?")) return { rows: [{ id: "123", title: "Imported", facebook: "unmatched" }], warnings: [] };
+    return { ...home, videos: [] };
+  }, "/scheduler/trials?account=ig2&view=facebook");
+  await press("Release or repost");
+  await press("Import and review");
+  expect(writes).toEqual([{ account: "ig2", mediaId: "123" }]);
+  expect(document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')?.value).toBe("Imported text");
+  expect(button("Publish now")).toBeTruthy();
+});

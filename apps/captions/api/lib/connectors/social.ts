@@ -112,6 +112,18 @@ export async function instagramGrid(a: StoredAccount): Promise<GridPost[]> {
   });
 }
 
+/** Only the signed-in profile's own Reel can supply a repost. Never accept a download URL from the client. */
+export async function ownReel(a: StoredAccount, id: string) {
+  if (!isIg(a) || !/^\d+$/.test(id)) throw new Error("Choose an Instagram Reel.");
+  const reel = await graph<Media & { owner?: { id?: string }; media_product_type?: string; media_url?: string }>(
+    a.token, id, { fields: "id,owner,media_product_type,media_url,caption" },
+  );
+  if (reel.id !== id || reel.owner?.id !== a.platformId || reel.media_product_type !== "REELS")
+    throw new Error("This Reel does not belong to the selected Instagram account.");
+  if (!reel.media_url?.startsWith("https://")) throw new Error("Instagram did not provide the video. Choose the original in Finals.");
+  return { url: reel.media_url, caption: reel.caption ?? "" };
+}
+
 export async function trialMedia(a: StoredAccount, signal?: AbortSignal) {
   return pages<Media & { media_product_type?: string; thumbnail_url?: string; is_shared_to_feed?: boolean }>(
     a.token, mediaPath(a),

@@ -179,6 +179,7 @@ export function questionIdeas(samples: Sample[]): Topic[] {
 }
 
 export interface RankedTrial {
+  caption?: string;
   id: string;
   at: number;
   title: string;
