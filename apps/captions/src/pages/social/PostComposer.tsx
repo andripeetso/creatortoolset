@@ -273,9 +273,9 @@ export function PostComposer({
                   key={String(value)}
                   type="button"
                   size="sm"
-                  className="flex-1"
+                  className="min-h-10 flex-1 aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-sm aria-pressed:ring-1 aria-pressed:ring-border dark:aria-pressed:bg-zinc-600"
                   aria-pressed={later === value}
-                  variant={later === value ? "outline" : "ghost"}
+                  variant="ghost"
                   disabled={save.busy || !!confirmation}
                   onClick={() => setLater(value)}
                 >
@@ -381,14 +381,14 @@ export function PostComposer({
                 {unavailable && <Alert error="An account was disconnected. Close and reopen to choose accounts again." />}
                 {(!repost || choices.some(blocked)) && <div role="group" aria-label="Post to" className="space-y-2">
                   <h3 className="text-sm font-medium">Post to</h3>
-                  <div className="flex flex-wrap gap-2">
+                  <div className="grid grid-cols-2 gap-2 min-[370px]:grid-cols-3 sm:flex sm:flex-wrap">
                     {choices.map((a) => {
                       const d = current[a.key];
                       return (
                         <label
                           key={a.key}
                           className={
-                            "flex min-w-0 items-center gap-2 rounded-lg border px-3 py-2 text-sm " +
+                            "relative flex min-w-0 items-center gap-2 rounded-lg border px-3 py-2 text-sm max-sm:flex-col max-sm:gap-1 max-sm:px-1 max-sm:text-center max-sm:text-xs " +
                             (d?.selected
                               ? "border-violet-500 bg-violet-500/5"
                               : blocked(a)
@@ -397,7 +397,7 @@ export function PostComposer({
                           }
                         >
                           <PlatformMark platform={a.platform} />
-                          <span className="min-w-0">
+                          <span className="min-w-0 max-w-full">
                             <span className="block truncate font-medium">
                               {a.platform === "youtube" ? "YouTube Shorts" : a.platform === "instagram" ? "Instagram" : "Facebook"}
                             </span>
@@ -406,7 +406,7 @@ export function PostComposer({
                           <input
                             type="checkbox"
                             aria-label={destinationName(a)}
-                            className="size-4 shrink-0 accent-violet-600"
+                            className="size-4 shrink-0 accent-violet-600 max-sm:absolute max-sm:right-1.5 max-sm:top-2"
                             disabled={!!edit || !video || (blocked(a) && !d?.selected)}
                             checked={!!d?.selected}
                             onChange={(e) =>
@@ -458,7 +458,7 @@ export function PostComposer({
                           Reel type
                           <select
                             aria-label="Reel type"
-                            className={input}
+                            className={input + " max-sm:text-base"}
                             value={d.trial ?? ""}
                             onChange={(e) => change(a.key, { trial: (e.target.value || undefined) as Draft["trial"] })}
                           >

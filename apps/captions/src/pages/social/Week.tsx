@@ -109,7 +109,7 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
           <ChevronRight />
         </Button>
         <h2 className="text-xs font-semibold sm:text-base">{format.formatRange(days[0]!, days[6]!)}</h2>
-        <div className="ml-auto flex gap-2">{actions}</div>
+        <div className="ml-auto flex gap-2 max-sm:mt-1 max-sm:w-full">{actions}</div>
       </div>
       <div className="grid grid-cols-7 gap-1 [@container(min-width:980px)]:hidden" role="group" aria-label="Day of week">
         {days.map((date) => {
@@ -149,7 +149,7 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
               aria-label={date.toDateString()}
               {...target(date)}
               className={
-                "min-h-72 min-w-0 space-y-2 p-2 " +
+                "min-w-0 space-y-2 p-2 [@container(min-width:980px)]:min-h-72 " +
                 (key === dayKey(day) ? "" : "hidden [@container(min-width:980px)]:block ") +
                 (hover === key ? "bg-violet-500/10 ring-2 ring-inset ring-violet-500" : today ? "bg-violet-500/5" : "")
               }
@@ -234,18 +234,18 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
                     }
                   >
                     <span className="relative block w-20 shrink-0 aspect-[3/4] bg-muted [@container(min-width:980px)]:aspect-[4/3] [@container(min-width:980px)]:w-full">
-                      <img
+                      {calendarCover(row) && <img key={calendarCover(row)}
                         alt=""
                         draggable={false}
                         loading="lazy"
                         className="absolute inset-0 h-full w-full object-cover"
-                        referrerPolicy="no-referrer" src={calendarCover(row)}
-                      />
+                        referrerPolicy="no-referrer" src={calendarCover(row)} onError={e => { e.currentTarget.hidden = true; }}
+                      />}
                       <span className="absolute left-1.5 top-1.5 rounded bg-black/75 px-1.5 py-0.5 text-xs font-medium tabular-nums text-white">
                         {at}
                       </span>
                       {calendarKind(row) && (
-                        <span className="absolute bottom-1.5 left-1.5 rounded bg-violet-700 px-1.5 py-0.5 text-xs font-medium text-white">
+                        <span className="absolute bottom-1.5 left-1.5 rounded bg-black/75 px-1.5 py-0.5 text-xs font-medium text-white">
                           {calendarKind(row)}
                         </span>
                       )}
@@ -285,7 +285,7 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
               Posting times
             </Link>
             <span>
-              Select a post to edit it.
+              Select a post for details.
               <span className="hidden [@container(min-width:980px)]:inline"> Drag to a day or open time to move it.</span>
             </span>
           </>

@@ -2,7 +2,7 @@ import { useClock, zoneName } from "./PublisherClock";
 import { PlatformMark } from "./PlatformMark";
 import { useState } from "react";
 import { Link, useSearchParams } from "react-router";
-import { ChevronDown, ChevronLeft, ChevronRight, Plus } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, Film, Plus } from "lucide-react";
 import { destinationName, type CalendarPost, type Plan, type SocialHome } from "@contracts/social";
 import type { PendingPost, Publication } from "@contracts/publish";
 import { Button } from "@/components/ui/button";
@@ -18,6 +18,17 @@ import { Alert, base, input, social, useAction, useReport, type Panel } from "./
 import { Queue } from "./Queue";
 import { Series } from "./Series";
 import { dayKey, status, thumb, calendarCover, calendarKind, calendarSource, mergeHistory, postsByDay, needsAttention } from "./planning";
+
+function CalendarArt({ post, className }: { post: CalendarPost; className: string }) {
+  const src = calendarCover(post);
+  return (
+    <span className={"relative shrink-0 overflow-hidden rounded-md bg-muted text-muted-foreground " + className}>
+      <Film aria-hidden className="absolute inset-0 m-auto size-4" />
+      {src && <img key={src} alt="" loading="lazy" src={src} referrerPolicy="no-referrer"
+        className="absolute inset-0 size-full object-cover" onError={e => { e.currentTarget.hidden = true; }} />}
+    </span>
+  );
+}
 
 const planOf = (p: CalendarPost): Plan => ({
   at: p.at,
@@ -179,7 +190,7 @@ export function Calendar(
           {p.instagram ? (
             <a href={p.url} target="_blank" rel="noreferrer" className="block text-center text-sm text-white">
               {p.instagram.cover && <img className="mx-auto max-h-[36dvh] w-full object-contain sm:max-h-[60dvh]"
-                src={p.instagram.cover} referrerPolicy="no-referrer" alt={p.label} />}
+                src={p.instagram.cover} referrerPolicy="no-referrer" alt={p.label} onError={e => { e.currentTarget.hidden = true; }} />}
               <span className="block py-3">Open in Instagram ↗</span>
             </a>
           ) : <>
@@ -228,7 +239,6 @@ export function Calendar(
             {!!p.lateMinutes && <p className="text-xs text-muted-foreground">Skip after {p.lateMinutes} minutes</p>}
             {p.state === "scheduled" && p.at < Date.now() && <p className="text-amber-400">Past the scheduled time</p>}
           </div>
-          {p.caption && <p className="whitespace-pre-line break-words pr-2 leading-relaxed">{p.caption}</p>}
           <div className="flex flex-wrap gap-2">
             {p.state === "done" && (p.trial || p.instagram?.kind === "Trial") && (
               <TrialActions home={home} account={p.account} editable={editable} refresh={refresh}
@@ -255,6 +265,7 @@ export function Calendar(
               </a>
             )}
           </div>
+          {p.caption && <p className="whitespace-pre-line break-words pr-2 leading-relaxed">{p.caption}</p>}
           {p.error && <p className="text-amber-400">{p.error}</p>}
           {editable && p.state === "failed" && v && (
             <Button variant="outline" size="sm" disabled={disabled} onClick={() => setAction({ kind: "edit", post: p })}>
@@ -283,9 +294,9 @@ export function Calendar(
     );
   }
   const actions = (
-    <div className="flex max-w-full flex-wrap items-center gap-2">
+    <div className="flex max-w-full flex-wrap items-center justify-between gap-1 sm:gap-2 max-sm:w-full">
       {!props.queue && (
-        <div role="group" aria-label="Calendar view" className="inline-flex rounded-lg border bg-muted/60 p-0.5">
+        <div role="group" aria-label="Calendar view" className="inline-flex rounded-lg border bg-muted/60 p-0.5 max-sm:[&_button]:h-9 max-sm:[&_button]:px-2 max-sm:[&_button]:text-xs">
           {(["month", "week", "grid"] as const).map((key) => (
             <Button
               key={key}
@@ -296,6 +307,7 @@ export function Calendar(
                   ? "h-7 bg-background text-foreground shadow-sm ring-1 ring-border dark:bg-zinc-600 dark:hover:bg-zinc-600"
                   : "h-7 text-muted-foreground"
               }
+              aria-label={key === "grid" ? "Instagram grid" : undefined}
               aria-pressed={view === key}
               disabled={disabled}
               onClick={() => {
@@ -304,18 +316,18 @@ export function Calendar(
                 setQuery(next, { replace: true });
               }}
             >
-              {key === "week" ? "Week" : key === "month" ? "Month" : "Instagram grid"}
+              {key === "week" ? "Week" : key === "month" ? "Month" : <span className="max-sm:capitalize"><span className="hidden sm:inline">Instagram </span>grid</span>}
             </Button>
           ))}
         </div>
       )}
       {editable && (
-        <div className="flex gap-2">
-          <Button variant="outline" size="sm" disabled={disabled} onClick={() => setAction({ kind: "series" })}>
-            Plan series
+        <div className="flex gap-1 sm:gap-2 max-sm:[&_button]:h-10 max-sm:[&_button]:px-2 max-sm:[&_button]:text-xs">
+          <Button aria-label="Plan series" variant="outline" size="sm" disabled={disabled} onClick={() => setAction({ kind: "series" })}>
+            <span className="hidden sm:inline">Plan series</span><span className="sm:hidden">Series</span>
           </Button>
-          <Button size="sm" disabled={disabled} onClick={() => setAction({ kind: "new" })}>
-            <Plus /> New post
+          <Button aria-label="New post" size="sm" disabled={disabled} onClick={() => setAction({ kind: "new" })}>
+            <Plus /><span className="max-[369px]:sr-only">New post</span>
           </Button>
         </div>
       )}
@@ -581,7 +593,7 @@ function Month({
             <div
               key={key}
               className={
-                "relative flex min-h-16 min-w-0 flex-col items-center gap-1 p-1 text-xs sm:min-h-[clamp(6.5rem,12vh,11rem)] sm:p-1.5 " +
+                "relative flex min-h-[clamp(3rem,7dvh,4rem)] min-w-0 flex-col items-center gap-0.5 p-1 text-xs sm:min-h-[clamp(6.5rem,12vh,11rem)] sm:p-1.5 " +
                 (date.getMonth() !== month ? "bg-zinc-925 text-muted-foreground dark:bg-zinc-950" : "bg-card dark:bg-zinc-900")
               }
             >
@@ -626,23 +638,19 @@ function Month({
                       eventStyle[p.platform]
                     }
                   >
-                    <img
-                      alt=""
-                      loading="lazy"
-                      referrerPolicy="no-referrer" src={calendarCover(p)}
-                      className="hidden h-9 w-7 shrink-0 rounded bg-muted object-cover lg:block"
-                    />
+                    <CalendarArt post={p} className="hidden h-10 w-7 xl:block" />
                     <span className="min-w-0">
                       <span className="flex items-center gap-1 font-semibold tabular-nums">
                         <PlatformMark className="size-3.5 shrink-0" platform={p.platform} />
                         {clock.time(p.at)}
-                        <span className="truncate text-[11px] font-normal">
+                        <span className="hidden truncate text-[11px] font-normal lg:block">
                           {p.state === "done" && !!calendarKind(p) && "✓ "}
                           {needsAttention(p, Date.now()) ? "Check" : calendarKind(p) || (p.state === "done" ? "Published" : "")}
                         </span>
                       </span>
                       <span className="block truncate">{label(p)}</span>
-                      {(p.instagram || !!p.mobile) && <span className="block truncate text-[10px] opacity-80">{calendarSource(p)}</span>}
+                      <span className="block truncate text-[11px] lg:hidden">{calendarKind(p) || status[p.state]}</span>
+                      {(p.instagram || !!p.mobile) && <span className="hidden truncate text-[11px] opacity-80 lg:block">{calendarSource(p)}</span>}
                     </span>
                   </button>
                 );
@@ -658,11 +666,11 @@ function Month({
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
         {upcoming && (
-          <button className="truncate text-left hover:underline" onClick={() => setDay(clock.day(upcoming.at))}>
-            Next post · {when(upcoming.at)} · {label(upcoming)}
+          <button className="min-w-0 text-left hover:underline" onClick={() => setDay(clock.day(upcoming.at))}>
+            Next post · {when(upcoming.at)}<span className="block max-w-full truncate font-medium text-foreground sm:ml-1 sm:inline">{label(upcoming)}</span>
           </button>
         )}
-        <span className="ml-auto">{zone}</span>
+        <span className="ml-auto hidden sm:inline">{zone}</span>
       </div>
       {agenda && !previewing && (
         <Dialog
@@ -671,22 +679,27 @@ function Month({
             if (!value) open(undefined);
           }}
         >
-          <DialogContent className="max-h-[85dvh] overflow-y-auto">
+          <DialogContent className="max-h-[85dvh] grid-cols-[minmax(0,1fr)] gap-2 overflow-y-auto">
             <DialogTitle>{agenda.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })}</DialogTitle>
             <DialogDescription>{daily.length ? zone : "No posts for this day."}</DialogDescription>
             {daily.map((p) => (
               <button
                 key={p.id}
-                className="flex items-center gap-3 rounded-lg p-2 text-left text-sm hover:bg-muted"
+                className="flex min-w-0 items-center gap-3 rounded-lg p-2 text-left text-sm hover:bg-muted"
                 onClick={() => onSelect(p)}
               >
-                <img className="h-14 w-11 rounded-md bg-muted object-cover" alt="" referrerPolicy="no-referrer" src={calendarCover(p)} />
-                <span className="min-w-0">
-                  <span className="block text-xs text-muted-foreground">
-                    {clock.time(p.at)} · {destinationName(p)} · {status[p.state]}
-                    {calendarKind(p) && " · " + calendarKind(p)} · {calendarSource(p)}
+                <CalendarArt post={p} className="h-16 w-12" />
+                <span className="min-w-0 space-y-1">
+                  <span className="flex items-center gap-1.5 text-xs">
+                    <PlatformMark platform={p.platform} className="size-4 shrink-0" />
+                    <strong className="tabular-nums">{clock.time(p.at)}</strong>
+                    <span className="truncate text-muted-foreground">@{p.handle}</span>
                   </span>
-                  {label(p)}
+                  <span className="block truncate font-medium">{label(p)}</span>
+                  <span className="block text-xs text-muted-foreground">
+                    {calendarKind(p) && calendarKind(p) + " · "}{status[p.state]}
+                    {(p.instagram || !!p.mobile) && " · " + (p.mobile ? p.instagram ? "Phone" : "Mobile" : "Imported")}
+                  </span>
                 </span>
               </button>
             ))}

@@ -164,8 +164,8 @@ function Social() {
               </DropdownMenuContent>
             </DropdownMenu>
           </nav>
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className={page === "calendar" ? "sr-only" : "mr-auto text-xl font-semibold"}>{title}</h1>
+          <div className={planning ? "flex min-w-0 items-center gap-2 [&>button:first-of-type]:shrink [&>span]:min-w-0" : "flex flex-wrap items-center gap-2"}>
+            <h1 className={planning ? "sr-only" : "mr-auto text-xl font-semibold"}>{title}</h1>
             {!!accounts.length && (
               <Channels
                 purpose={page === "replies" ? "Reply from" : page === "times" ? "Posting times for" : undefined}
@@ -177,7 +177,7 @@ function Social() {
               />
             )}
             {planning && (
-              <div className="ml-auto flex flex-wrap items-center gap-2">
+              <div className="ml-auto flex shrink-0 items-center gap-2 max-sm:[&_button]:h-10 max-[370px]:[&_button>span]:hidden max-[370px]:[&_button>svg:last-child]:hidden max-[370px]:[&_button]:size-10">
                 <ZonePicker
                   value={zone}
                   onChange={(value) => {
@@ -193,7 +193,7 @@ function Social() {
               </div>
             )}
             {(planning || page === "times" || page === "replies") && (
-              <Button variant="outline" size="icon-sm" className="shrink-0" aria-label="Refresh" disabled={busy} onClick={() => { refresh(); imported.refresh(); }}>
+              <Button variant="outline" size="icon-sm" className="shrink-0 max-sm:size-10" aria-label="Refresh" disabled={busy} onClick={() => { refresh(); imported.refresh(); }}>
                 <RefreshCw className={busy ? "animate-spin" : ""} />
               </Button>
             )}
