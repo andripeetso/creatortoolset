@@ -463,7 +463,13 @@ it("opens the Facebook ranking without any local trials and keeps uncertain matc
   expect(requests.at(-1)).toContain("/trial-ranking?account=ig2");
   expect(document.querySelector("ol")?.textContent).toContain("Older import");
   expect(document.querySelector("ol")?.textContent).not.toContain("Similar video");
-  await press("Check manually · 1");
+  const search = document.querySelector<HTMLInputElement>('input[aria-label="Search trial reels"]')!;
+  await input(search, "SIMILAR");
+  expect(document.querySelector("ol")?.textContent).toContain("Similar video");
+  await input(search, "no matches for this");
+  expect(document.querySelector("ol")).toBeNull();
+  await press("Clear search");
+  await press("Review 1");
   expect(document.querySelector("ol")?.textContent).toContain("Same caption on Facebook");
   await press("Compare trials");
   expect(button("Compare trials").getAttribute("aria-pressed")).toBe("true");
@@ -477,7 +483,7 @@ it("hands off the original and only schedules a separate regular Reel after revi
     if (url.includes("/trials?")) return [{ id: "123", views: 91 }];
     return { ...home, posts: [original] };
   }, "/scheduler/trials?account=ig2");
-  await press("Release or repost");
+  await click(document.querySelector<HTMLButtonElement>('button[aria-label="Release or repost"]')!);
   expect(document.querySelector<HTMLAnchorElement>('[role="dialog"] a')?.href).toBe(original.url);
   await press("Review repost");
   expect(document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')?.value).toBe("Live caption");
@@ -499,7 +505,7 @@ it("imports an external trial as a draft without publishing it", async () => {
     if (url.includes("/trial-ranking?")) return { rows: [{ id: "123", title: "Imported", facebook: "unmatched" }], warnings: [] };
     return { ...home, videos: [] };
   }, "/scheduler/trials?account=ig2&view=facebook");
-  await press("Release or repost");
+  await click(document.querySelector<HTMLButtonElement>('button[aria-label="Release or repost"]')!);
   await press("Import and review");
   expect(writes).toEqual([{ account: "ig2", mediaId: "123" }]);
   expect(document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')?.value).toBe("Imported text");

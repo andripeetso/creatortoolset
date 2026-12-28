@@ -4,7 +4,7 @@ import { status, thumb, trialRates } from "./planning";
 import { useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
-import { ChevronDown, Play, RefreshCw, Star } from "lucide-react";
+import { ChevronDown, ExternalLink, Play, RefreshCw, Star } from "lucide-react";
 import type { AdReport, AdResult, Audience, CalendarPost, SocialVideo, Topic, TrialStats } from "@contracts/social";
 import { Button } from "@/components/ui/button";
 import { canChange, useMe } from "@/lib/auth";
@@ -27,10 +27,10 @@ export function Reports(props: Panel & { page: keyof typeof explain; initialPiec
   const ranking = query.get("view") === "facebook";
   return (
     <div className="space-y-4">
-      <div className="inline-flex max-w-full flex-wrap rounded-lg bg-muted p-1">
+      <div className="inline-flex max-w-full rounded-lg bg-muted p-1 max-sm:w-full">
         {(["Compare trials", "Not shared to Facebook"] as const).map((label, i) => (
           <Button key={label} variant="ghost" size="sm" aria-pressed={ranking === (i === 1)}
-            className={ranking === (i === 1) ? "bg-background shadow-sm ring-1 ring-border" : "text-muted-foreground"}
+            className={"min-h-10 max-sm:grow max-sm:px-1.5 max-sm:text-xs " + (ranking === (i === 1) ? "bg-background shadow-sm ring-1 ring-border" : "text-muted-foreground")}
             onClick={() => {
               const next = new URLSearchParams(query);
               if (i) next.set("view", "facebook");
@@ -451,7 +451,7 @@ function Trials({
                                 rel="noreferrer"
                                 href={p.url}
                               >
-                                View Reel ↗
+                                View Reel <ExternalLink className="inline size-3" aria-hidden />
                               </a>
                             </>
                           )}

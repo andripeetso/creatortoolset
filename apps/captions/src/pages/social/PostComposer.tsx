@@ -262,7 +262,7 @@ export function PostComposer({
               ? "Choose a video from Finals."
               : later
                 ? "Publish times in " + zone.replaceAll("_", " ")
-                : "Each video goes live after processing."}
+                : repost ? "The original trial stays unchanged." : "Each video goes live after processing."}
           </DialogDescription>
         </div>
         <div className="min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5">
@@ -378,7 +378,7 @@ export function PostComposer({
                   </div>
                 )}
                 {unavailable && <Alert error="An account was disconnected. Close and reopen to choose accounts again." />}
-                <div role="group" aria-label="Post to" className="space-y-2">
+                {(!repost || choices.some(blocked)) && <div role="group" aria-label="Post to" className="space-y-2">
                   <h3 className="text-sm font-medium">Post to</h3>
                   <div className="flex flex-wrap gap-2">
                     {choices.map((a) => {
@@ -429,7 +429,7 @@ export function PostComposer({
                         </a>
                       </p>
                     ))}
-                </div>
+                </div>}
                 {choices.map((a) => {
                   const d = current[a.key];
                   const name = destinationName(a);
@@ -438,7 +438,7 @@ export function PostComposer({
                   const uncertain = last?.state === "unconfirmed";
                   if (!d?.selected) return null;
                   return (
-                    <div key={a.key} className="min-w-0 space-y-3 rounded-xl border p-4">
+                    <div key={a.key} className={repost ? "min-w-0 space-y-3" : "min-w-0 space-y-3 rounded-xl border p-4"}>
                       <h3 className="flex items-center gap-2 break-all text-sm font-semibold">
                         <PlatformMark platform={a.platform} />
                         {name}
@@ -474,12 +474,51 @@ export function PostComposer({
                           )}
                         </label>
                       )}
+                      {later && schedules?.some((s) => s.account === a.key && s.slots.length > 0) && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            const at = nextOpening(a.key);
+                            if (at) change(a.key, { at: local(at), instant: at });
+                          }}
+                        >
+                          Use next opening
+                        </Button>
+                      )}
+                      {later && (
+                        <div className="grid min-w-0 gap-3 text-sm sm:grid-cols-2 md:grid-cols-1 lg:grid-cols-2">
+                          <label className="min-w-0">
+                            Publish time
+                            <input
+                              type="datetime-local"
+                              aria-label={"Publish time for " + name}
+                              className={input + " max-sm:text-base"}
+                              value={d.at}
+                              onChange={(e) => change(a.key, { at: e.target.value, instant: undefined })}
+                            />
+                          </label>
+                          <label className="min-w-0">
+                            If the server is late
+                            <select
+                              className={input}
+                              value={d.lateMinutes ?? ""}
+                              onChange={(e) => change(a.key, { lateMinutes: Number(e.target.value) || undefined })}
+                            >
+                              <option value="">Send when available</option>
+                              <option value="15">Skip after 15 minutes</option>
+                              <option value="60">Skip after 1 hour</option>
+                              <option value="1440">Skip after 24 hours</option>
+                            </select>
+                          </label>
+                        </div>
+                      )}
                       <label className="block text-sm">
                         Post description
                         <textarea
                           aria-label={"Post description for " + name}
-                          className={input}
-                          rows={6}
+                          className={input + " max-sm:text-base"}
+                          rows={repost ? 4 : 6}
                           value={d.caption}
                           onChange={(e) => change(a.key, { caption: e.target.value })}
                         />
@@ -507,45 +546,6 @@ export function PostComposer({
                           caption={d.caption}
                           apply={(caption) => change(a.key, { caption })}
                         />
-                      )}
-                      {later && schedules?.some((s) => s.account === a.key && s.slots.length > 0) && (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => {
-                            const at = nextOpening(a.key);
-                            if (at) change(a.key, { at: local(at), instant: at });
-                          }}
-                        >
-                          Use next opening
-                        </Button>
-                      )}
-                      {later && (
-                        <div className="grid min-w-0 gap-3 text-sm sm:grid-cols-2 md:grid-cols-1 lg:grid-cols-2">
-                          <label className="min-w-0">
-                            Publish time
-                            <input
-                              type="datetime-local"
-                              aria-label={"Publish time for " + name}
-                              className={input}
-                              value={d.at}
-                              onChange={(e) => change(a.key, { at: e.target.value, instant: undefined })}
-                            />
-                          </label>
-                          <label className="min-w-0">
-                            If the server is late
-                            <select
-                              className={input}
-                              value={d.lateMinutes ?? ""}
-                              onChange={(e) => change(a.key, { lateMinutes: Number(e.target.value) || undefined })}
-                            >
-                              <option value="">Send when available</option>
-                              <option value="15">Skip after 15 minutes</option>
-                              <option value="60">Skip after 1 hour</option>
-                              <option value="1440">Skip after 24 hours</option>
-                            </select>
-                          </label>
-                        </div>
                       )}
                       {!later && d.pending && !list.length && (
                         <Alert error="The schedule changed. Check the account and reopen the form before posting again." />
@@ -634,7 +634,7 @@ export function PostComposer({
                       const at = draft.instant ?? instant(draft.at);
                       return (
                         <p key={a.key} className="break-words">
-                          {destinationName(a)}
+                          {repost ? "Regular Reel" : destinationName(a)}
                           {draft.trial ? " · " + (draft.trial === "manual" ? "Manual trial" : "Automatic trial") : ""}
                           {" · "}
                           {later ? (Number.isFinite(at) && local(at) === draft.at ? when(at) : "Check time") : "Publish now"}
