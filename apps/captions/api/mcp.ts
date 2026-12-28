@@ -1107,9 +1107,11 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
         return { write_it_yourself: true, material, answer: MATERIAL_ANSWER };
       }
       const turn = isJob(auth) ? jobTurn(auth.get("authorization") ?? undefined) : null;
-      const typed = turn ? saidInChat(user.username, turn)?.[0]?.text : undefined;
+      const said = turn ? saidInChat(user.username, turn)?.[0] : undefined;
+      // their newest message with no words (a clip or a paste sent alone) is no brief: the assistant's message goes, and what they pasted is still theirs
+      const typed = said?.text.trim() ? said.text : undefined;
       const notes = [typed ? a.message : "", a.notes].filter((t): t is string => typeof t === "string" && !!t.trim()).join("\n\n");
-      const theirs = { text: typed ?? a.message, ...(notes ? { found: notes } : {}), ...(typed ? { pasted: (pastedInChat(user.username, turn!) ?? []).map((text) => ({ name: "Pasted text", text })) } : {}) };
+      const theirs = { text: typed ?? a.message, ...(notes ? { found: notes } : {}), ...(said ? { pasted: (pastedInChat(user.username, turn!) ?? []).map((text) => ({ name: "Pasted text", text })) } : {}) };
       const started = await ws<{ reply: Args }>(`/sessions/${a.session}/chat`, "POST", { docId: a.piece, ...theirs, ...(a.scope ? { scope: a.scope } : {}), ...(a.my_words_only === true ? { mine: true } : {}), ...(a.deep_research === true ? { deep: true } : {}) });
       return wait({ session: a.session, reply: started.reply.id, wait_s: a.wait_s });
     },
