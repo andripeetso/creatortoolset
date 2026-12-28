@@ -221,7 +221,9 @@ struct WebAppView: UIViewRepresentable {
     var path = "/"
 
     func makeUIView(context: Context) -> WKWebView {
-        let view = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        let configuration = WKWebViewConfiguration()
+        configuration.allowsInlineMediaPlayback = true
+        let view = WKWebView(frame: .zero, configuration: configuration)
         view.allowsBackForwardNavigationGestures = true
         view.isOpaque = false
         view.backgroundColor = .systemBackground
@@ -231,6 +233,7 @@ struct WebAppView: UIViewRepresentable {
         let store = view.configuration.websiteDataStore.httpCookieStore
         context.coordinator.signIn = Task { @MainActor [api] in
             _ = await api.signIn(store)
+            guard !Task.isCancelled else { return }
             view.load(URLRequest(url: url))
             guard api.webNeedsTicket else { return }
             while (try? await Task.sleep(for: MediaTicket.refresh)) != nil { _ = await api.signIn(store) }

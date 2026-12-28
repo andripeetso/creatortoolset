@@ -30,7 +30,8 @@ The app follows your phone’s light or dark appearance. The five tabs show what
   seconds while it changes, up to a minute apart while it doesn't, and not at all once it failed, until Retry). A file to
   blur always goes up as it is, never as the phone's own 720p copy: the main computer needs the original.
 - **Publish** shows finished work. Save a video to Photos, copy its post description, split it into stories,
-  send it to the team or mark it published.
+  send it to the team or mark it published. With Media Library access, tap the calendar button to open Publisher.
+  If Finals is off and Media Library is on, Publish opens Publisher directly.
 - **Tools** includes **Upload media**, Story Splitter, Caption Studio and, on servers with the plug-in, Face Blur.
   You can also manage your account, computers, notifications, appearance, Wi-Fi-only uploads and Photos access here.
 

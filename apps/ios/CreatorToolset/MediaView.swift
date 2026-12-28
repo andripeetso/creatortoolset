@@ -44,9 +44,26 @@ struct PublishView: View {
     var body: some View {
         Group {
             if access.me != nil, !access.uses(.publish) {
-                TabNote(text: "Finals are off for this account", systemImage: "paperplane").navigationTitle("Publish")
+                if access.allows("media") {
+                    PageView(path: "/scheduler/calendar").navigationTitle("Publisher")
+                } else {
+                    TabNote(text: "Publishing is off for this account", systemImage: "paperplane").navigationTitle("Publish")
+                }
             } else {
                 FinalsView()
+                    .toolbar {
+                        if access.allows("media") {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                NavigationLink {
+                                    PageView(path: "/scheduler/calendar")
+                                        .navigationTitle("Publisher")
+                                        .toolbar(.hidden, for: .tabBar)
+                                } label: {
+                                    Label("Publisher", systemImage: "calendar")
+                                }
+                            }
+                        }
+                    }
             }
         }
         .workspaceSwitcher()
