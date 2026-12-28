@@ -656,3 +656,15 @@ describe("finals_prepare_review", () => {
     expect((await read("gone")).status).toBe(404);
   });
 });
+
+it("sends post rows and empty trials as readable report data through MCP", async () => {
+  saveAccounts("ana", [{ platform: "instagram", platformId: "report", handle: "tinyacrobatics", via: "login", token: "page" }]);
+  vi.stubGlobal("fetch", async () => Response.json({ data: [{ id: "one", caption: "First roll" }] }));
+  try {
+    const read = async (report: string) => (await tool(anaKey, "finals_social_report", { account: "instagram:report", report })).value;
+    expect(await read("posts")).toEqual({ posts: [{ id: "one", title: "First roll" }] });
+    expect(await read("trials")).toEqual({ trials: [] });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

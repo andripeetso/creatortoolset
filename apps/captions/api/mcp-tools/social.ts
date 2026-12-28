@@ -228,7 +228,9 @@ export const socialTools: ToolModule = {
         if (typeof a.timezone !== "string" || !validTimezone(a.timezone)) throw new ToolError("Choose a time zone for the report.");
         query.set("timezone", a.timezone);
       }
-      return ctx.json(path + "/" + a.report + "?" + query);
+      // The transport treats a top-level array as MCP content blocks, not report rows.
+      const report = await ctx.json<unknown>(path + "/" + a.report + "?" + query);
+      return Array.isArray(report) ? { [String(a.report)]: report } : report;
     },
   },
   work: (name, _a, result) => {
