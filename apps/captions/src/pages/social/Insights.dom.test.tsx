@@ -79,6 +79,8 @@ it("shows a leader only for distinct mature cuts with comparable ages, complete 
   const render = (rows = posts) => show(<Reports {...props} page="trials" home={{ ...home, posts: rows }} />);
   await render();
   expect(document.body.textContent).toContain("B leads 2 cuts on views");
+  expect(document.querySelector("video")).toBeNull();
+  await act(async () => document.querySelector<HTMLButtonElement>("article button[aria-label]")!.click());
   expect(document.querySelector("video")?.getAttribute("src")).toContain("B/play#t=0,5");
   await render([posts[0]!, { ...posts[1]!, at: now - 47 * hour }]);
   expect(document.body.textContent).toContain("at least 48 hours");

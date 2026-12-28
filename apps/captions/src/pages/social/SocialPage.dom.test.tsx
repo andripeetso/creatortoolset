@@ -23,7 +23,16 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-const video = { itemId: "first", versionId: "v1", pieceId: "piece", libraryId: "lib", title: "Tiny rolls", label: "A", caption: "First", winner: 0 };
+const video = {
+  itemId: "first",
+  versionId: "v1",
+  pieceId: "piece",
+  libraryId: "lib",
+  title: "Tiny rolls",
+  label: "A",
+  caption: "First",
+  winner: 0,
+};
 const post: CalendarPost = {
   ...video,
   account: "ig2",
@@ -45,12 +54,12 @@ const home: SocialHome = {
   posts: [],
   rules: [],
 };
-async function show(handler: (url: string, body?: string) => unknown) {
+async function show(handler: (url: string, body?: string) => unknown, path = "/scheduler/queue") {
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => Response.json(await handler(url, init?.body as string | undefined)));
   root = createRoot(document.body.appendChild(document.createElement("div")));
   await act(async () =>
     root.render(
-      <MemoryRouter initialEntries={["/scheduler"]}>
+      <MemoryRouter initialEntries={[path]}>
         <Routes>
           <Route path="/scheduler/:tab?" element={<SocialPage />} />
         </Routes>
@@ -318,4 +327,19 @@ it("previews the first caption line as a Short title and schedules the full text
   await press("Schedule 2 posts");
   expect(plans[0]).toMatchObject({ account: "yt", caption });
   expect(plans[0]?.trial).toBeUndefined();
+});
+
+it("starts on Month and does not carry a tab's automatic account into Calendar", async () => {
+  await show(() => ({ ...home, accounts: [...home.accounts].reverse(), posts: [{ ...post, at: Date.now() + 1000 }] }), "/scheduler");
+  expect(button("Month").getAttribute("aria-pressed")).toBe("true");
+  const event = () => document.querySelector<HTMLButtonElement>('button[title*="Trial"]');
+  expect(event()).toBeTruthy();
+  await press("Facebook");
+  expect(event()).toBeNull();
+  await press("Show all platforms");
+  await click(document.querySelector<HTMLAnchorElement>('nav a[href$="/times"]')!);
+  await click(document.querySelector<HTMLAnchorElement>('nav a[href$="/calendar"]')!);
+  expect(button("All platforms").getAttribute("aria-pressed")).toBe("true");
+  await click(event()!);
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Post details");
 });

@@ -1,7 +1,7 @@
 import { PostingEditor } from "./PostingTimes";
 import { Insights } from "./Insights";
 import type { WeeklySlot } from "@contracts/posting-times";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import {
   Clock3,
@@ -25,8 +25,8 @@ import { Replies } from "./Replies";
 import { Reports } from "./Reports";
 
 const tabs = [
-  ["queue", "Queue", ListVideo],
   ["calendar", "Calendar", CalendarDays],
+  ["queue", "Queue", ListVideo],
   ["times", "Posting times", Clock3],
   ["insights", "Insights", Lightbulb],
   ["trials", "Trial reels", FlaskConical],
@@ -46,17 +46,18 @@ function Social() {
   const navigate = useNavigate();
   const [suggestion, suggest] = useState<{ account: string; slots: WeeklySlot[] }>();
   const selected = query.get("account") ?? "";
-  function setSelected(key: string) {
+  function setSelected(key: string, platform = "") {
     const next = new URLSearchParams(query);
     next.delete("instagram");
     next.delete("piece");
+    if (platform) next.set("platform", platform);
+    else next.delete("platform");
     if (key) next.set("account", key);
     else next.delete("account");
     setQuery(next, { replace: true });
   }
   const [page, title] = tabs.find(([id]) => id === tab) ?? tabs[0];
   const editable = canChange(useMe(), "media");
-  const showAgenda = useRef(false);
   const [day, setDay] = useState(() => {
     const at = Number(query.get("day"));
     return at && Number.isFinite(new Date(at).getTime()) ? new Date(at) : new Date();
@@ -72,7 +73,13 @@ function Social() {
     const until = +new Date(day.getFullYear(), day.getMonth() + 1, 8);
     path += "&from=" + from + "&until=" + until;
   }
-  const { data: home, checked, error, busy, refresh } = useReport<SocialHome>(path, planning || page === "times" || page === "replies" ? 30000 : undefined);
+  const {
+    data: home,
+    checked,
+    error,
+    busy,
+    refresh,
+  } = useReport<SocialHome>(path, planning || page === "times" || page === "replies" ? 30000 : undefined);
   const instagram = page === "trials" || page === "insights";
   const accounts =
     home?.accounts.filter((a) => (instagram ? a.platform === "instagram" : planning || page === "times" || a.platform !== "youtube")) ?? [];
@@ -81,25 +88,24 @@ function Social() {
     accounts.find((a) => a.key === selected)?.key ??
     ((!selected && accounts.find((a) => a.platform === "instagram" && a.handle === query.get("instagram"))?.key) ||
       (planning || linkedTrial ? "" : (accounts[0]?.key ?? "")));
+  const grid = page === "calendar" && query.get("view") === "grid";
+  const platform = planning
+    ? accounts.find((a) => (account ? a.key === account : a.platform === query.get("platform")))?.platform
+    : undefined;
+  const profiles = accounts.filter((a) => a.platform === platform);
   const props = home && { home, editable, account, refresh };
   return (
     <div className="flex min-h-dvh flex-col">
       <AppBar tool="Scheduler" to="/scheduler" workspace />
-      <main className="mx-auto w-full max-w-7xl min-w-0 space-y-5 px-4 py-5 sm:px-6">
-        <nav aria-label="Scheduler" className="grid grid-cols-2 gap-1 border-b min-[440px]:grid-cols-4 lg:flex lg:flex-wrap">
+      <main className="mx-auto w-full max-w-[1600px] min-w-0 space-y-4 px-3 pb-8 pt-2 sm:px-6 lg:px-9">
+        <nav aria-label="Scheduler" className="flex overflow-x-auto border-b">
           {tabs.map(([key, label, Icon]) => (
             <Link
               key={key}
-              to={
-                base +
-                key +
-                (account && ((key !== "trials" && key !== "insights") || accounts.some((a) => a.key === account && a.platform === "instagram"))
-                  ? "?account=" + encodeURIComponent(account)
-                  : "")
-              }
+              to={base + key}
               aria-current={key === page ? "page" : undefined}
               className={
-                "flex shrink-0 justify-center items-center gap-1.5 border-b-2 px-2 py-2 text-xs font-medium sm:gap-2 sm:px-3 sm:py-2.5 sm:text-sm " +
+                "flex shrink-0 whitespace-nowrap justify-center items-center gap-1.5 border-b-2 px-2 py-2 text-xs font-medium sm:gap-2 sm:px-3 sm:py-2.5 sm:text-sm " +
                 (key === page
                   ? "border-violet-500 text-violet-600 dark:text-violet-400"
                   : "border-transparent text-muted-foreground hover:text-foreground")
@@ -111,27 +117,68 @@ function Social() {
           ))}
         </nav>
         <div className="flex flex-wrap items-center gap-2">
-          <h1 className="mr-auto text-xl font-semibold">{title}</h1>
-          {home && (
+          <h1 className={page === "calendar" ? "sr-only" : "mr-auto text-xl font-semibold"}>{title}</h1>
+          {home && planning && !grid && (
+            <div role="group" aria-label="Platforms" className="flex flex-wrap items-center gap-1.5">
+              {[undefined, ...new Set(accounts.map((a) => a.platform))].map((name) => (
+                <button
+                  type="button"
+                  aria-label={!name ? "All platforms" : undefined}
+                  key={name ?? "all"}
+                  aria-pressed={platform === name}
+                  onClick={() => setSelected("", name)}
+                  className="inline-flex h-8 items-center gap-1 rounded-full border px-2 sm:px-3 text-xs font-medium text-muted-foreground hover:bg-muted aria-pressed:border-foreground aria-pressed:bg-foreground aria-pressed:text-background sm:text-sm"
+                >
+                  {name && (
+                    <span
+                      className={
+                        "size-2 rounded-full " +
+                        (name === "instagram" ? "bg-fuchsia-500" : name === "facebook" ? "bg-blue-500" : "bg-red-500")
+                      }
+                    />
+                  )}
+                  {name === "instagram" ? (
+                    "Instagram"
+                  ) : name === "facebook" ? (
+                    "Facebook"
+                  ) : name === "youtube" ? (
+                    "YouTube"
+                  ) : (
+                    <>
+                      All<span className="hidden sm:inline"> platforms</span>
+                    </>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+          {home && (planning ? !grid && profiles.length > 1 : accounts.length > 1 || (linkedTrial && !account)) && (
             <select
               aria-label="Account"
               value={account}
-              onChange={(e) => setSelected(e.target.value)}
-              className={input + " max-w-full flex-1 sm:w-auto sm:flex-none sm:max-w-md"}
+              onChange={(e) => setSelected(e.target.value, planning ? platform : "")}
+              className={input + " !h-8 !min-h-8 !w-auto max-w-full !py-0"}
             >
-              {linkedTrial && !account && accounts.length > 0 && <option value="">Choose Instagram account</option>}
-              {planning && <option value="">All accounts</option>}
-              {accounts.map((a) => (
+              {linkedTrial && !account && <option value="">Choose Instagram account</option>}
+              {planning && <option value="">All profiles</option>}
+              {(planning ? profiles : accounts).map((a) => (
                 <option value={a.key} key={a.key}>
                   {destinationName(a)}
                 </option>
               ))}
-              {!accounts.length && !planning && <option value="">No connected accounts</option>}
             </select>
           )}
+          {home && !planning && accounts.length === 1 && account && <span className={muted}>{destinationName(accounts[0]!)}</span>}
           {(planning || page === "times" || page === "replies") && (
-            <Button variant="outline" size="icon" aria-label="Refresh" disabled={busy} onClick={refresh}>
-              <RefreshCw />
+            <Button
+              variant="outline"
+              size="icon-sm"
+              className={page === "calendar" ? "ml-auto" : ""}
+              aria-label="Refresh"
+              disabled={busy}
+              onClick={refresh}
+            >
+              <RefreshCw className={busy ? "animate-spin" : ""} />
             </Button>
           )}
         </div>
@@ -143,7 +190,11 @@ function Social() {
             </Button>
           </div>
         )}
-        {!home && !error && <p className={muted}>Loading…</p>}
+        {!home && !error && (
+          <div role="status" className="animate-pulse rounded-xl border bg-muted/40 p-8 text-center text-sm text-muted-foreground">
+            Loading {title.toLowerCase()}…
+          </div>
+        )}
         {home && linkedTrial && !account && accounts.length > 0 && (
           <p role="status" className={muted}>
             This trial’s Instagram account is no longer connected.
@@ -167,13 +218,14 @@ function Social() {
           (planning ? (
             <Calendar
               key={page}
+              platform={grid ? undefined : platform}
               schedules={home?.schedules}
               queue={page === "queue"}
               checked={checked}
               {...props}
+              account={grid ? "" : account}
               day={day}
               setDay={setDay}
-              showAgenda={showAgenda}
               clearFilter={() => setSelected("")}
             />
           ) : page === "times" ? (

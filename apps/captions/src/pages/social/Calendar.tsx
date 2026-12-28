@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import { destinationName, type CalendarPost, type Plan, type SocialHome } from "@contracts/social";
@@ -7,10 +7,10 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { occupiedMinutes, type PostingTimes } from "@contracts/posting-times";
 import { InstagramGrid } from "./InstagramGrid";
-import { network, Week } from "./Week";
+import { network, Week, weekOf } from "./Week";
 import { PostComposer } from "./PostComposer";
 import { undoable, undoRevision } from "@/lib/undo";
-import { Alert, base, card, input, muted, social, useAction, useReport, when, type Panel } from "./shared";
+import { Alert, base, input, muted, social, useAction, useReport, when, type Panel } from "./shared";
 
 import { Queue } from "./Queue";
 import { Series } from "./Series";
@@ -37,34 +37,18 @@ export function Calendar(
     checked?: number;
     day?: Date;
     setDay?: (date: Date) => void;
-    showAgenda?: RefObject<boolean>;
+    platform?: CalendarPost["platform"];
     clearFilter?: () => void;
   },
 ) {
   const { home, account, editable, refresh } = props;
   const [query, setQuery] = useSearchParams();
   const requestedView = query.get("view");
-  const view =
-    requestedView === "week" || requestedView === "month" || requestedView === "grid" ? requestedView : query.has("day") ? "month" : "week";
+  const view = requestedView === "week" || requestedView === "grid" ? requestedView : "month";
   const [preview, setPreview] = useState("");
   const [localDay, setLocalDay] = useState(() => new Date());
   const day = props.day ?? localDay;
   const setDay = props.setDay ?? setLocalDay;
-  const details = useRef<HTMLElement>(null);
-  const localAgenda = useRef(false);
-  const reveal = props.showAgenda ?? localAgenda;
-  function select(date: Date) {
-    reveal.current = window.innerWidth < 1024;
-    setDay(date);
-  }
-  useEffect(() => {
-    if (!reveal.current) return;
-    const frame = requestAnimationFrame(() => {
-      details.current?.scrollIntoView?.({ block: "start" });
-      reveal.current = false;
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [day, reveal]);
   const [action, setAction] = useState<DialogAction | null>(editable && query.has("item") ? { kind: "new" } : null);
   const [showHistory, setShowHistory] = useState(false);
   const history = useReport<SocialHome>((props.queue ? showHistory : view === "grid") ? "?tab=calendar" : null);
@@ -87,7 +71,9 @@ export function Calendar(
   // The live feed owns every pending post and warning. Only merge older completed rows on demand.
   const liveIds = new Set(home.posts.map((p) => p.id));
   const older = history.data?.posts.filter((p) => p.state === "done" && (!props.queue || !p.error) && !liveIds.has(p.id)) ?? [];
-  const posts = [...older, ...home.posts].filter((p) => (!account || p.account === account) && p.state !== "cancelled");
+  const posts = [...older, ...home.posts].filter(
+    (p) => (!props.platform || props.platform === p.platform) && (!account || p.account === account) && p.state !== "cancelled",
+  );
   const visible =
     proposal && !move.error
       ? posts.map((p) =>
@@ -96,8 +82,17 @@ export function Calendar(
             : p,
         )
       : posts;
+  const filteredEmpty =
+    (props.platform || account) &&
+    !visible.some((p) => {
+      if (props.queue) return true;
+      const date = new Date(p.at);
+      return view === "week"
+        ? weekOf(day).some((d) => dayKey(d) === dayKey(date))
+        : date.getMonth() === day.getMonth() && date.getFullYear() === day.getFullYear();
+    });
   const selected = visible.find((p) => p.id === preview);
-  const destinations = home.accounts.filter((a) => !account || a.key === account);
+  const destinations = home.accounts.filter((a) => (!props.platform || props.platform === a.platform) && (!account || a.key === account));
   function reschedule(post: CalendarPost, at: number | null) {
     if (!editable || disabled || !post.revision || post.state !== "scheduled") return;
     if (at === post.at) {
@@ -116,7 +111,7 @@ export function Calendar(
       },
       ({ revision }) => {
         setProposal({ ...change, confirmed: revision });
-        if (preview && view === "week") setDay(new Date(change.at));
+        if (preview && !props.queue) setDay(new Date(change.at));
         setPreview("");
         refresh();
         undoRevision("Post moved", change.revision, revision, async (expected) => {
@@ -136,13 +131,12 @@ export function Calendar(
       setQuery(next, { replace: true });
     }
     if (at) {
-      if (account && accounts?.some((key) => key !== account)) props.clearFilter?.();
+      if ((account || props.platform) && accounts?.some((key) => !destinations.some((a) => a.key === key))) props.clearFilter?.();
       if (props.queue) {
         setQueueDay("");
         setQueueVersion((v) => v + 1);
         setDay(new Date(at));
-      } else if (view === "month") select(new Date(at));
-      else setDay(new Date(at));
+      } else setDay(new Date(at));
       refresh();
     }
   }
@@ -196,7 +190,10 @@ export function Calendar(
           </details>
         )}
         {p.trial && (
-          <Link className="block underline" to={base + "trials?" + new URLSearchParams({ account: p.account, ...(v && { piece: v.pieceId }) })}>
+          <Link
+            className="block underline"
+            to={base + "trials?" + new URLSearchParams({ account: p.account, ...(v && { piece: v.pieceId }) })}
+          >
             Trial results
           </Link>
         )}
@@ -231,15 +228,44 @@ export function Calendar(
       </article>
     );
   }
-  const actions = editable && (
-    <>
-      <Button variant="outline" size="sm" disabled={disabled} onClick={() => setAction({ kind: "series" })}>
-        Plan series
-      </Button>
-      <Button size="sm" disabled={disabled} onClick={() => setAction({ kind: "new" })}>
-        <Plus /> New post
-      </Button>
-    </>
+  const actions = (
+    <div className="flex max-w-full flex-wrap items-center gap-2">
+      {!props.queue && (
+        <div role="group" aria-label="Calendar view" className="inline-flex rounded-lg border bg-muted/60 p-0.5">
+          {(["month", "week", "grid"] as const).map((key) => (
+            <Button
+              key={key}
+              size="sm"
+              variant="ghost"
+              className={
+                view === key
+                  ? "h-7 bg-background text-foreground shadow-sm ring-1 ring-border dark:bg-zinc-600 dark:hover:bg-zinc-600"
+                  : "h-7 text-muted-foreground"
+              }
+              aria-pressed={view === key}
+              disabled={disabled}
+              onClick={() => {
+                const next = new URLSearchParams(query);
+                next.set("view", key);
+                setQuery(next, { replace: true });
+              }}
+            >
+              {key === "week" ? "Week" : key === "month" ? "Month" : "Instagram grid"}
+            </Button>
+          ))}
+        </div>
+      )}{" "}
+      {editable && (
+        <div className="flex gap-2">
+          <Button variant="outline" size="sm" disabled={disabled} onClick={() => setAction({ kind: "series" })}>
+            Plan series
+          </Button>
+          <Button size="sm" disabled={disabled} onClick={() => setAction({ kind: "new" })}>
+            <Plus /> New post
+          </Button>
+        </div>
+      )}{" "}
+    </div>
   );
   return (
     <>
@@ -305,6 +331,14 @@ export function Calendar(
         </div>
       )}
 
+      {filteredEmpty && props.clearFilter && (
+        <div role="status" className="flex flex-wrap items-center gap-2 rounded-lg bg-muted px-3 py-2 text-sm">
+          No posts match this filter{props.queue ? "" : " this " + view}.
+          <button className="font-semibold underline underline-offset-4" onClick={props.clearFilter}>
+            Show all platforms
+          </button>
+        </div>
+      )}
       {props.queue ? (
         <Queue
           older={home.moreHistory && !history.data ? () => setShowHistory(true) : undefined}
@@ -318,26 +352,12 @@ export function Calendar(
         />
       ) : (
         <>
-          <div role="group" aria-label="Calendar view" className="inline-flex rounded-lg bg-muted p-1">
-            {(["week", "month", "grid"] as const).map((key) => (
-              <Button
-                key={key}
-                size="sm"
-                variant={view === key ? "outline" : "ghost"}
-                aria-pressed={view === key}
-                disabled={disabled}
-                onClick={() => {
-                  const next = new URLSearchParams(query);
-                  next.set("view", key);
-                  setQuery(next, { replace: true });
-                }}
-              >
-                {key === "week" ? "Week" : key === "month" ? "Month" : "Instagram grid"}
-              </Button>
-            ))}
-          </div>
           {view === "month" ? (
-            <Month {...{ day, setDay, select, posts: visible, actions, details, detailsFor }} />
+            <Month
+              {...{ day, setDay, posts: visible, actions, disabled }}
+              onSelect={(p) => setPreview(p.id)}
+              onNew={editable ? (day) => setAction({ kind: "new", day }) : undefined}
+            />
           ) : view === "grid" ? (
             <InstagramGrid
               posts={visible}
@@ -374,7 +394,11 @@ export function Calendar(
         <PostComposer
           videos={data.videos}
           accounts={home.accounts}
-          account={action.kind === "new" ? (action.account ?? account) : account}
+          account={
+            action.kind === "new"
+              ? (action.account ?? (props.platform && destinations.length === 1 ? destinations[0]!.key : account))
+              : account
+          }
           initialAt={action.kind === "new" ? action.at : undefined}
           schedules={props.schedules}
           trial={!!query.get("trial")}
@@ -385,7 +409,9 @@ export function Calendar(
           close={close}
           pending={home.posts.filter((p): p is CalendarPost & PendingPost => p.state === "scheduled" && !!p.revision)}
           history={data.posts
-            .filter((p): p is CalendarPost & Publication => p.state !== "scheduled" && p.state !== "cancelled" && (!p.revision || !!p.attemptAt))
+            .filter(
+              (p): p is CalendarPost & Publication => p.state !== "scheduled" && p.state !== "cancelled" && (!p.revision || !!p.attemptAt),
+            )
             .sort((a, b) => (b.attemptAt ?? b.at) - (a.attemptAt ?? a.at))}
         />
       )}
@@ -393,65 +419,96 @@ export function Calendar(
   );
 }
 
+const eventStyle = {
+  instagram: "border-fuchsia-500 bg-fuchsia-100 text-fuchsia-950 dark:bg-fuchsia-400/20 dark:text-fuchsia-100",
+  facebook: "border-blue-500 bg-blue-100 text-blue-950 dark:bg-blue-400/20 dark:text-blue-100",
+  youtube: "border-red-500 bg-red-100 text-red-950 dark:bg-red-400/20 dark:text-red-100",
+};
+
 function Month({
   day,
   setDay,
-  select,
   posts,
   actions,
-  details,
-  detailsFor,
+  disabled,
+  onSelect,
+  onNew,
 }: {
   day: Date;
   setDay: (date: Date) => void;
-  select: (date: Date) => void;
   posts: CalendarPost[];
   actions: React.ReactNode;
-  details: RefObject<HTMLElement | null>;
-  detailsFor: (post: CalendarPost) => React.ReactNode;
+  disabled: boolean;
+  onSelect: (post: CalendarPost) => void;
+  onNew?: (day: Date) => void;
 }) {
+  const [agenda, open] = useState<Date>();
   const today = new Date();
   const year = day.getFullYear(),
     month = day.getMonth();
   const start = (new Date(year, month, 1).getDay() + 6) % 7;
   const count = Math.ceil((start + new Date(year, month + 1, 0).getDate()) / 7) * 7;
   const byDay = postsByDay(posts);
-  const agenda = byDay.get(dayKey(day)) ?? [];
-  const upcoming = posts.filter((p) => p.state === "scheduled").slice(0, 4);
+  const daily = agenda ? (byDay.get(dayKey(agenda)) ?? []) : [];
+  const upcoming = posts.filter((p) => p.state === "scheduled").sort((a, b) => a.at - b.at)[0];
+  const label = (p: CalendarPost) => (p.label || p.title).replace(/\.(mp4|mov|m4v|webm)$/i, "");
   return (
-    <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_20rem]">
-      <section className="min-w-0 space-y-4">
-        <div className="flex flex-wrap items-center gap-1">
-          <Button variant="ghost" size="icon-sm" aria-label="Previous month" onClick={() => setDay(new Date(year, month - 1, 1))}>
-            <ChevronLeft />
-          </Button>
-          <h2 className="text-center text-sm font-medium sm:min-w-36 sm:text-base">
-            {day.toLocaleString(undefined, { month: "long", year: "numeric" })}
-          </h2>
-          <Button variant="ghost" size="icon-sm" aria-label="Next month" onClick={() => setDay(new Date(year, month + 1, 1))}>
-            <ChevronRight />
-          </Button>
-          <Button variant="outline" size="sm" className="px-2" onClick={() => setDay(today)}>
+    <section className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-1">
+          <Button variant="outline" size="sm" disabled={disabled} onClick={() => setDay(today)}>
             Today
           </Button>
-          <div className="ml-auto flex gap-2">{actions}</div>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            disabled={disabled}
+            aria-label="Previous month"
+            onClick={() => setDay(new Date(year, month - 1, 1))}
+          >
+            <ChevronLeft />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            disabled={disabled}
+            aria-label="Next month"
+            onClick={() => setDay(new Date(year, month + 1, 1))}
+          >
+            <ChevronRight />
+          </Button>
+          <h2 className="ml-1 text-lg font-semibold tracking-tight sm:text-xl">
+            {day.toLocaleString(undefined, { month: "long", year: "numeric" })}
+          </h2>
         </div>
-        <div className="grid grid-cols-7 overflow-hidden rounded-xl border">
-          {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d) => (
-            <div key={d} className="bg-muted/50 p-2 text-center text-xs text-muted-foreground">
-              {d}
-            </div>
-          ))}
-          {Array.from({ length: count }, (_, n) => {
-            const date = new Date(year, month, n - start + 1);
-            const key = dayKey(date);
-            const events = byDay.get(key) ?? [];
-            const selected = key === dayKey(day);
-            return (
+        {actions}
+      </div>
+      <div className="grid grid-cols-7 gap-px overflow-hidden rounded-xl border bg-border dark:border-zinc-700 dark:bg-zinc-700">
+        {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d) => (
+          <div key={d} className="bg-zinc-925 py-2 text-center text-xs font-medium text-muted-foreground dark:bg-zinc-900">
+            {d}
+          </div>
+        ))}
+        {Array.from({ length: count }, (_, n) => {
+          const date = new Date(year, month, n - start + 1);
+          const key = dayKey(date);
+          const events = byDay.get(key) ?? [];
+          const now = key === dayKey(today);
+          return (
+            <div
+              key={key}
+              className={
+                "relative flex min-h-16 min-w-0 flex-col items-center gap-1 p-1 text-xs sm:min-h-[clamp(6.5rem,12vh,11rem)] sm:p-1.5 " +
+                (date.getMonth() !== month ? "bg-zinc-925 text-muted-foreground dark:bg-zinc-950" : "bg-card dark:bg-zinc-900")
+              }
+            >
               <button
-                type="button"
-                key={key}
-                onClick={() => select(date)}
+                disabled={disabled}
+                onClick={() => {
+                  if (date.getMonth() === month) setDay(date);
+                  open(date);
+                }}
+                aria-current={now ? "date" : undefined}
                 aria-label={
                   date.toDateString() +
                   ", " +
@@ -459,79 +516,107 @@ function Month({
                   " posts" +
                   (events.some((p) => needsAttention(p, +today)) ? ", check posting status" : "")
                 }
-                aria-pressed={selected}
                 className={
-                  "flex min-h-16 min-w-0 flex-col items-center gap-1 border-t p-1 text-xs hover:bg-muted/60 sm:min-h-24 sm:items-start sm:p-1.5 " +
-                  (n % 7 ? "border-l " : "") +
-                  (selected ? "bg-violet-500/10 ring-2 ring-inset ring-violet-500 " : "") +
-                  (date.getMonth() !== month ? "text-muted-foreground" : "")
+                  "grid size-7 place-items-center rounded-full font-medium after:absolute after:inset-0 hover:after:bg-foreground/5 " +
+                  (now ? "bg-violet-600 text-white" : key === dayKey(day) ? "ring-1 ring-violet-500" : "")
                 }
               >
-                <span
-                  className={"grid size-6 place-items-center rounded-full " + (key === dayKey(today) ? "bg-violet-600 font-semibold text-white" : "")}
-                >
-                  {date.getDate()}
+                {date.getDate()}
+              </button>
+              {!!events.length && (
+                <span className="pointer-events-none flex flex-wrap justify-center gap-1 sm:hidden">
+                  {events.slice(0, 3).map((p) => (
+                    <span key={p.id} className={"size-2 rounded-full border-2 " + eventStyle[p.platform]} />
+                  ))}
                 </span>
-                {events.length > 0 && <span className="text-violet-500 sm:hidden">{events.length}</span>}
-                {events.slice(0, 2).map((p) => (
-                  <span
+              )}
+              {events.slice(0, 2).map((p) => {
+                const description = [time(new Date(p.at)), destinationName(p), p.trial && "Trial", label(p), status[p.state]]
+                  .filter(Boolean)
+                  .join(" · ");
+                return (
+                  <button
                     key={p.id}
+                    disabled={disabled}
+                    onClick={() => onSelect(p)}
+                    title={description}
+                    aria-label={description}
                     className={
-                      "hidden w-full truncate rounded px-1 py-0.5 text-left sm:block " +
-                      (needsAttention(p, +today)
-                        ? "bg-red-500/15"
-                        : p.platform === "instagram"
-                          ? "bg-fuchsia-500/15"
-                          : p.platform === "youtube"
-                            ? "bg-red-500/15"
-                            : "bg-blue-500/15")
+                      "relative hidden w-full items-center gap-1.5 rounded-md border-l-[3px] px-1.5 py-1 text-left hover:ring-1 hover:ring-current sm:flex " +
+                      eventStyle[p.platform]
                     }
                   >
-                    {network(p.platform)} {time(new Date(p.at))} · {p.trial ? "Trial · " : ""}
-                    {p.label || p.title}
+                    <span className="shrink-0 font-semibold tabular-nums">
+                      {needsAttention(p, +today) ? "⚠ " : p.state === "done" ? "✓ " : ""}
+                      {time(new Date(p.at))}
+                    </span>
+                    <span className="truncate">
+                      {p.trial ? "Trial · " : network(p.platform) + " · "}
+                      {label(p)}
+                    </span>
+                  </button>
+                );
+              })}
+              {events.length > 2 && (
+                <button onClick={() => open(date)} className="relative hidden text-xs font-medium hover:underline sm:block">
+                  +{events.length - 2} more
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+        {upcoming && (
+          <button className="truncate text-left hover:underline" onClick={() => setDay(new Date(upcoming.at))}>
+            Next post · {when(upcoming.at)} · {label(upcoming)}
+          </button>
+        )}
+        <span className="ml-auto">{zone}</span>
+      </div>
+      {agenda && (
+        <Dialog
+          open
+          onOpenChange={(value) => {
+            if (!value) open(undefined);
+          }}
+        >
+          <DialogContent className="max-h-[85dvh] overflow-y-auto">
+            <DialogTitle>{agenda.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })}</DialogTitle>
+            <DialogDescription>{daily.length ? zone : "No posts for this day."}</DialogDescription>
+            {daily.map((p) => (
+              <button
+                key={p.id}
+                className="flex items-center gap-3 rounded-lg p-2 text-left text-sm hover:bg-muted"
+                onClick={() => {
+                  open(undefined);
+                  onSelect(p);
+                }}
+              >
+                <img className="h-14 w-11 rounded-md bg-muted object-cover" alt="" src={thumb(p.versionId)} />
+                <span className="min-w-0">
+                  <span className="block text-xs text-muted-foreground">
+                    {time(new Date(p.at))} · {destinationName(p)} · {status[p.state]}
+                    {p.trial && " · Trial"}
                   </span>
-                ))}
-                {events.length > 2 && <span className="hidden sm:inline">+{events.length - 2}</span>}
-              </button>
-            );
-          })}
-        </div>
-        <div className={"flex flex-wrap items-center gap-4 " + muted}>
-          <span>
-            <span className="text-fuchsia-500">●</span> Instagram
-          </span>
-          <span>
-            <span className="text-blue-500">●</span> Facebook
-          </span>
-          <span>
-            <span className="text-red-500">●</span> YouTube Shorts
-          </span>
-          <span className="ml-auto">{zone}</span>
-        </div>
-      </section>
-      <aside ref={details} className="min-w-0 scroll-mt-4 space-y-4">
-        <section className={card}>
-          <h2 className="font-medium">{day.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })}</h2>
-          {!agenda.length && <p className={muted}>No posts for this day.</p>}
-          {agenda.map(detailsFor)}
-        </section>
-        {!!upcoming.length && (
-          <section className={card}>
-            <h2 className="font-medium">Up next</h2>
-            {upcoming.map((p) => (
-              <button key={p.id} className="block w-full truncate text-left text-sm hover:underline" onClick={() => select(new Date(p.at))}>
-                <span className="block text-xs text-muted-foreground">
-                  {new Date(p.at).toLocaleDateString()} · {time(new Date(p.at))} · {destinationName(p)}
+                  {label(p)}
                 </span>
-                {p.title} · {p.label}
               </button>
             ))}
-          </section>
-        )}
-        <Link to={base + "replies"} className="block px-1 text-sm underline">
-          Set up comment replies
-        </Link>
-      </aside>
-    </div>
+            {onNew && (
+              <Button
+                onClick={() => {
+                  open(undefined);
+                  onNew(agenda);
+                }}
+              >
+                <Plus />
+                New post
+              </Button>
+            )}
+          </DialogContent>
+        </Dialog>
+      )}
+    </section>
   );
 }

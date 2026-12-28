@@ -53,7 +53,13 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-async function show({ posts = home.posts, account = "", editable = true, schedules = [] as PostingTimes[], path = "/scheduler/calendar" } = {}) {
+async function show({
+  posts = home.posts,
+  account = "",
+  editable = true,
+  schedules = [] as PostingTimes[],
+  path = "/scheduler/calendar?view=week",
+} = {}) {
   const refresh = vi.fn();
   await act(async () =>
     root.render(

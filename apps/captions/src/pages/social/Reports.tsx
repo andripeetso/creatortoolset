@@ -1,7 +1,8 @@
-import { thumb, trialRates } from "./planning";
+import { status, thumb, trialRates } from "./planning";
 import { useState } from "react";
 import { Link, useNavigate } from "react-router";
-import { RefreshCw, Star } from "lucide-react";
+import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
+import { Play, RefreshCw, Star } from "lucide-react";
 import type { AdReport, AdResult, Audience, CalendarPost, SocialVideo, Topic, TrialStats } from "@contracts/social";
 import { Button } from "@/components/ui/button";
 import { canChange, useMe } from "@/lib/auth";
@@ -13,8 +14,7 @@ import { Alert, base, card, input, muted, useAction, useReport, when, type Panel
 const explain = {
   audience: "Questions from recent comments and inbox conversations, grouped by wording. Start a draft from any idea.",
   ads: "Last 30 days for the connected Page. Meta counts attributed purchases, which can include repeat customers.",
-  trials:
-    "Test different openings by scheduling versions of the same Finals piece as trials. Results cover each trial’s lifetime. Marking a winner only changes Finals.",
+  trials: "Compare lifetime results for each opening. Choosing a winner only updates Finals.",
 };
 
 export function Reports(props: Panel & { page: keyof typeof explain; initialPiece?: string | null }) {
@@ -160,7 +160,8 @@ function trialComparison(rows: TrialRow[], metric: Metric) {
   if (!trials.length) return;
   if (trials.length < 2) return "Schedule another cut to compare openings.";
   if (trials.some((row) => row.p!.state !== "done")) return "Compare openings after all trials finish publishing.";
-  if (new Set(trials.map((row) => row.v.versionId)).size !== trials.length) return "A cut ran more than once. Compare the individual results below.";
+  if (new Set(trials.map((row) => row.v.versionId)).size !== trials.length)
+    return "A cut ran more than once. Compare the individual results below.";
   if (new Set(trials.map((row) => row.p!.trial)).size > 1)
     return "These trials used different sharing settings. Compare the individual results below.";
   const ages: number[] = [];
@@ -175,7 +176,8 @@ function trialComparison(rows: TrialRow[], metric: Metric) {
   if (first!.stats![metric] === second!.stats![metric]) return "The top cuts are tied on " + metrics[metric].toLowerCase() + ".";
   return (
     <>
-      <strong>{first!.v.label}</strong> leads {trials.length} cuts on {metrics[metric].toLowerCase()}. Preview the openings before choosing a winner.
+      <strong>{first!.v.label}</strong> leads {trials.length} cuts on {metrics[metric].toLowerCase()}. Preview the openings before choosing
+      a winner.
     </>
   );
 }
@@ -190,6 +192,7 @@ function Trials({
   piece,
   setPiece,
 }: Panel & { report: TrialStats[]; visible: string[]; piece: string; setPiece: (id: string) => void }) {
+  const [preview, setPreview] = useState<SocialVideo>();
   const [metric, setMetric] = useState<Metric>("views");
   const results = new Map(report.map((r) => [r.id, trialRates(r)]));
   const mark = useAction();
@@ -202,14 +205,21 @@ function Trials({
       () => patchPieceItem(v.libraryId, v.pieceId, v.itemId, { winner: true }),
       () => {
         refresh();
-        undoable("Winner changed", () => patchPieceItem(v.libraryId, v.pieceId, previous?.itemId ?? v.itemId, { winner: !!previous }).then(refresh));
+        undoable("Winner changed", () =>
+          patchPieceItem(v.libraryId, v.pieceId, previous?.itemId ?? v.itemId, { winner: !!previous }).then(refresh),
+        );
       },
     );
   }
   return (
     <>
       <div className="flex flex-wrap gap-2">
-        <select aria-label="Piece to test" value={piece} className={input + " sm:w-auto sm:max-w-sm"} onChange={(e) => setPiece(e.target.value)}>
+        <select
+          aria-label="Piece to test"
+          value={piece}
+          className={input + " sm:w-auto sm:max-w-sm"}
+          onChange={(e) => setPiece(e.target.value)}
+        >
           <option value="">All tested pieces</option>
           {[...pieces].map(([id, name]) => (
             <option key={id} value={id}>
@@ -249,109 +259,191 @@ function Trials({
           .sort((a, b) => (b.stats?.[metric] ?? -1) - (a.stats?.[metric] ?? -1));
         const comparison = trialComparison(rows, metric);
         return (
-          <section className={card} key={id}>
-            <Link to={"/finals/" + id} className="font-semibold hover:underline">
-              {title}
-            </Link>
-            {comparison && <p className="rounded-lg bg-muted px-3 py-2 text-sm">{comparison}</p>}
-            {rows.map(({ v, p, stats }) => (
-              <div key={p?.id ?? v.itemId} className="flex flex-wrap items-center gap-4 border-t pt-3">
-                <div className="min-w-40 flex-1 space-y-1">
-                  <h3 className="font-medium">
-                    <Link className="underline" to={"/finals/" + v.pieceId + "?version=" + encodeURIComponent(v.versionId)}>
-                      {v.label}
-                    </Link>
-                    {!!v.winner && " · Winner"}
-                  </h3>
-                  {p?.state === "done" && stats?.checkedAt && (
-                    <p className="text-xs text-muted-foreground">
-                      {Math.max(0, (stats.checkedAt - (p.finishedAt ?? p.at)) / 3600000).toFixed(1)} hours live ·{" "}
-                      {stats.error ? "Previous results" : "Checked"} {when(stats.checkedAt)}
-                    </p>
-                  )}
-                  {p?.state === "done" && p.trial === "manual" && <p className={muted}>Share with followers in Instagram.</p>}
-                  <details>
-                    <summary className="cursor-pointer text-sm">Preview first 5 seconds</summary>
-                    <video
-                      controls
-                      playsInline
-                      preload="none"
-                      poster={thumb(v.versionId)}
-                      aria-label={"Opening of " + v.label}
-                      className="mt-2 max-h-80 w-full rounded-lg bg-black"
-                      src={"/api/library/media/" + encodeURIComponent(v.versionId) + "/play#t=0,5"}
+          <section className="space-y-3 pt-2" key={id}>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+              <Link to={"/finals/" + id} className="text-lg font-semibold tracking-tight hover:underline">
+                {title}
+              </Link>
+              <span className="text-xs text-muted-foreground">
+                {rows.filter((r) => r.p?.state === "done").length} published · {rows.filter((r) => r.p?.state === "scheduled").length}{" "}
+                scheduled
+              </span>
+            </div>
+            {comparison && <p className={muted}>{comparison}</p>}
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,17rem),1fr))] items-start gap-4">
+              {rows.map(({ v, p, stats }) => (
+                <article
+                  key={p?.id ?? v.itemId}
+                  className="min-w-0 overflow-hidden rounded-xl border bg-card shadow-sm dark:border-zinc-700 dark:bg-zinc-900"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setPreview(v)}
+                    aria-label={"Preview first 5 seconds of " + v.label}
+                    className="group relative grid aspect-video w-full place-items-center overflow-hidden bg-neutral-800 text-white"
+                  >
+                    <img
+                      loading="lazy"
+                      alt=""
+                      className="absolute inset-0 size-full object-cover object-[50%_35%]"
+                      src={thumb(v.versionId)}
                     />
-                  </details>
-                  {p && (
-                    <p className={muted}>
-                      {p.url ? (
-                        <a className="underline" target="_blank" rel="noreferrer" href={p.url}>
-                          View Reel
-                        </a>
-                      ) : p.state === "done" ? (
-                        "Published"
-                      ) : (
-                        p.state
-                      )}{" "}
-                      · {when(p.finishedAt ?? p.at)}
-                    </p>
-                  )}
-                  <Alert
-                    error={stats?.error ?? (p?.state === "done" && !p.mediaId ? "Instagram did not return a media ID for this trial." : p?.error)}
-                  />
-                </div>
-                {p?.state === "done" && (
-                  <dl className="flex flex-wrap gap-4">
-                    {(Object.keys(metrics) as Metric[]).map((k) => (
-                      <div key={k}>
-                        <dt className="text-xs text-muted-foreground">{metrics[k]}</dt>
-                        <dd className="tabular-nums">
-                          {k === "watchMs" && stats?.watchMs !== undefined ? (stats.watchMs / 1000).toFixed(1) + "s" : number(stats?.[k])}
-                        </dd>
-                      </div>
-                    ))}
-                  </dl>
-                )}
-                {editable && (!p || p.state === "failed") && (
-                  <Button asChild size="sm" variant="outline">
-                    <Link to={base + "calendar?" + new URLSearchParams({ item: v.itemId, version: v.versionId, trial: "manual", account })}>
-                      Schedule trial
-                    </Link>
-                  </Button>
-                )}
-                {editable &&
-                  !!v.winner &&
-                  p?.state === "done" &&
-                  home.accounts
-                    .filter((a) => a.platform === "youtube")
-                    .map((a) => {
-                      const existing = home.posts.find(
-                        (post) => post.account === a.key && post.versionId === v.versionId && post.state !== "cancelled" && post.state !== "failed",
-                      );
-                      return (
-                        <Button key={a.key} asChild size="sm" variant="outline">
-                          <Link
-                            to={
-                              existing
-                                ? base + "queue?" + new URLSearchParams({ account: a.key })
-                                : base + "calendar?" + new URLSearchParams({ item: v.itemId, version: v.versionId, account: a.key })
-                            }
-                          >
-                            {existing ? "Check YouTube queue" : "Schedule Short"} · @{a.handle}
-                          </Link>
-                        </Button>
-                      );
-                    })}
-                {editable && !v.winner && p?.state === "done" && (
-                  <Button size="sm" variant="outline" disabled={mark.busy} onClick={() => winner(v)}>
-                    <Star /> Mark Finals winner
-                  </Button>
-                )}
-              </div>
-            ))}
+                    <span className="absolute inset-0 bg-gradient-to-b from-black/40 via-transparent to-black/20" />
+                    <span className="absolute left-3 top-3 flex items-center gap-1.5 rounded-full bg-black/70 px-2.5 py-1 text-xs font-medium">
+                      <span
+                        className={
+                          "size-1.5 rounded-full " +
+                          (!p
+                            ? "bg-zinc-300"
+                            : p.state === "done"
+                              ? "bg-emerald-400"
+                              : p.state === "scheduled"
+                                ? "bg-sky-400"
+                                : "bg-amber-400")
+                        }
+                      />
+                      {p ? status[p.state] : "Unscheduled"}
+                    </span>
+                    <span className="relative grid size-10 place-items-center rounded-full bg-black/50 ring-1 ring-white/40 group-hover:bg-black/80">
+                      <Play size={16} fill="currentColor" />
+                    </span>
+                    <span className="absolute bottom-2 right-2 rounded bg-black/70 px-1.5 py-0.5 text-xs">5s preview</span>
+                  </button>
+                  <div className="flex flex-col items-start gap-3 p-4 [&>details]:w-full">
+                    <div className="space-y-1">
+                      <h3 className="break-words font-semibold leading-snug">
+                        <Link className="hover:underline" to={"/finals/" + v.pieceId + "?version=" + encodeURIComponent(v.versionId)}>
+                          {v.label.replace(/\.(mp4|mov|m4v|webm)$/i, "")}
+                        </Link>
+                        {!!v.winner && " · Winner"}
+                      </h3>
+                      {p && (
+                        <p className="text-xs text-muted-foreground">
+                          {when(p.finishedAt ?? p.at)}
+                          {p.url && (
+                            <>
+                              {" "}
+                              ·{" "}
+                              <a className="font-medium text-foreground hover:underline" target="_blank" rel="noreferrer" href={p.url}>
+                                View Reel ↗
+                              </a>
+                            </>
+                          )}
+                        </p>
+                      )}
+                      {p?.state === "done" && stats?.checkedAt && (
+                        <p className="text-xs text-muted-foreground">
+                          {Math.max(0, (stats.checkedAt - (p.finishedAt ?? p.at)) / 3600000).toFixed(1)} hours live
+                          {stats.error && " · Previous results from " + when(stats.checkedAt)}
+                        </p>
+                      )}
+                      <Alert
+                        error={
+                          stats?.error ??
+                          (p?.state === "done" && !p.mediaId ? "Instagram did not return a media ID for this trial." : p?.error)
+                        }
+                      />
+                    </div>
+                    {p?.state === "done" && (
+                      <details className="space-y-2 border-t pt-2">
+                        <summary className="cursor-pointer text-sm font-medium">
+                          {metrics[metric]} ·{" "}
+                          {metric === "watchMs" && stats?.watchMs !== undefined
+                            ? (stats.watchMs / 1000).toFixed(1) + "s"
+                            : number(stats?.[metric])}
+                        </summary>
+                        <dl className="grid grid-cols-3 gap-y-2">
+                          {(Object.keys(metrics) as Metric[]).map((k) => (
+                            <div
+                              key={k}
+                              className={
+                                k === "saveRate" || k === "shareRate" ? "col-span-3 flex items-center justify-between gap-1 text-sm" : ""
+                              }
+                            >
+                              <dt className="text-xs text-muted-foreground">{metrics[k]}</dt>
+                              <dd className="font-semibold tabular-nums">
+                                {k === "watchMs" && stats?.watchMs !== undefined
+                                  ? (stats.watchMs / 1000).toFixed(1) + "s"
+                                  : number(stats?.[k])}
+                              </dd>
+                            </div>
+                          ))}
+                        </dl>
+                      </details>
+                    )}
+                    {p?.state === "done" && p.trial === "manual" && (
+                      <p className="text-xs text-muted-foreground">Share with followers in Instagram.</p>
+                    )}
+                    {editable && (!p || p.state === "failed") && (
+                      <Button asChild size="sm" variant="outline">
+                        <Link
+                          to={base + "calendar?" + new URLSearchParams({ item: v.itemId, version: v.versionId, trial: "manual", account })}
+                        >
+                          Schedule trial
+                        </Link>
+                      </Button>
+                    )}
+                    {editable &&
+                      !!v.winner &&
+                      p?.state === "done" &&
+                      home.accounts
+                        .filter((a) => a.platform === "youtube")
+                        .map((a) => {
+                          const existing = home.posts.find(
+                            (post) =>
+                              post.account === a.key &&
+                              post.versionId === v.versionId &&
+                              post.state !== "cancelled" &&
+                              post.state !== "failed",
+                          );
+                          return (
+                            <Button key={a.key} asChild size="sm" variant="outline">
+                              <Link
+                                to={
+                                  existing
+                                    ? base + "queue?" + new URLSearchParams({ account: a.key })
+                                    : base + "calendar?" + new URLSearchParams({ item: v.itemId, version: v.versionId, account: a.key })
+                                }
+                              >
+                                {existing ? "Check YouTube queue" : "Schedule Short"} · @{a.handle}
+                              </Link>
+                            </Button>
+                          );
+                        })}
+                    {editable && !v.winner && p?.state === "done" && (
+                      <Button size="sm" variant="outline" disabled={mark.busy} onClick={() => winner(v)}>
+                        <Star /> Mark Finals winner
+                      </Button>
+                    )}
+                  </div>
+                </article>
+              ))}
+            </div>
           </section>
         );
       })}
+      {preview && (
+        <Dialog
+          open
+          onOpenChange={(value) => {
+            if (!value) setPreview(undefined);
+          }}
+        >
+          <DialogContent>
+            <DialogTitle className="break-words pr-6">{preview.label}</DialogTitle>
+            <DialogDescription>First 5 seconds</DialogDescription>
+            <video
+              controls
+              playsInline
+              autoPlay
+              poster={thumb(preview.versionId)}
+              aria-label={"Opening of " + preview.label}
+              className="max-h-[65dvh] w-full rounded-lg bg-black"
+              src={"/api/library/media/" + encodeURIComponent(preview.versionId) + "/play#t=0,5"}
+            />
+          </DialogContent>
+        </Dialog>
+      )}
     </>
   );
 }
@@ -378,7 +470,11 @@ function Ads({ report, home }: Panel & { report: AdReport }) {
   const [group, setGroup] = useState(true);
   const rows = group ? byVideo(report.rows) : report.rows;
   if (!rows.length)
-    return <p className={card}>{report.warnings.length ? "Some ad results are unavailable." : "No ads matched this Page over the last 30 days."}</p>;
+    return (
+      <p className={card}>
+        {report.warnings.length ? "Some ad results are unavailable." : "No ads matched this Page over the last 30 days."}
+      </p>
+    );
   return (
     <section className={card}>
       <div className="flex gap-2">
