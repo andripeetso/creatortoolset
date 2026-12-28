@@ -1,8 +1,9 @@
+import { CalendarArt } from "./CalendarArt";
 import { useClock, zoneName } from "./PublisherClock";
 import { PlatformMark } from "./PlatformMark";
 import { useState } from "react";
 import { Link, useSearchParams } from "react-router";
-import { ChevronDown, ChevronLeft, ChevronRight, Film, Plus } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import { destinationName, type CalendarPost, type Plan, type SocialHome } from "@contracts/social";
 import type { PendingPost, Publication } from "@contracts/publish";
 import { Button } from "@/components/ui/button";
@@ -17,18 +18,7 @@ import { Alert, base, input, social, useAction, useReport, type Panel } from "./
 
 import { Queue } from "./Queue";
 import { Series } from "./Series";
-import { dayKey, status, thumb, calendarCover, calendarKind, calendarSource, mergeHistory, postsByDay, needsAttention } from "./planning";
-
-function CalendarArt({ post, className }: { post: CalendarPost; className: string }) {
-  const src = calendarCover(post);
-  return (
-    <span className={"relative shrink-0 overflow-hidden rounded-md bg-muted text-muted-foreground " + className}>
-      <Film aria-hidden className="absolute inset-0 m-auto size-4" />
-      {src && <img key={src} alt="" loading="lazy" src={src} referrerPolicy="no-referrer"
-        className="absolute inset-0 size-full object-cover" onError={e => { e.currentTarget.hidden = true; }} />}
-    </span>
-  );
-}
+import { dayKey, status, thumb, calendarKind, calendarSource, mergeHistory, postsByDay, needsAttention } from "./planning";
 
 const planOf = (p: CalendarPost): Plan => ({
   at: p.at,
@@ -512,15 +502,18 @@ function Month({
   const clock = useClock();
   const { when } = clock;
   const zone = zoneName(clock.zone);
-  const today = clock.day(Date.now());
+  const timestamp = Date.now();
+  const today = clock.day(timestamp);
   const year = day.getFullYear(),
     month = day.getMonth();
   const start = (new Date(year, month, 1).getDay() + 6) % 7;
   const count = Math.ceil((start + new Date(year, month + 1, 0).getDate()) / 7) * 7;
   const byDay = postsByDay(posts, clock.key);
   const daily = agenda ? (byDay.get(dayKey(agenda)) ?? []) : [];
-  const upcoming = posts.filter((p) => p.state === "scheduled").sort((a, b) => a.at - b.at)[0];
+  const upcoming = posts.filter((p) => p.state === "scheduled" && p.at > timestamp).sort((a, b) => a.at - b.at)[0];
   const label = (p: CalendarPost) => (p.label || p.title).replace(/\.(mp4|mov|m4v|webm)$/i, "");
+  const describe = (p: CalendarPost) =>
+    [clock.time(p.at), destinationName(p), label(p), calendarKind(p), status[p.state], calendarSource(p)].filter(Boolean).join(" · ");
   return (
     <section className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -588,7 +581,7 @@ function Month({
           const key = dayKey(date);
           const events = byDay.get(key) ?? [];
           const now = key === dayKey(today);
-          const warning = events.some((p) => needsAttention(p, Date.now()));
+          const warning = events.some((p) => needsAttention(p, timestamp));
           return (
             <div
               key={key}
@@ -623,16 +616,14 @@ function Month({
                 </span>
               )}
               {events.slice(0, 2).map((p) => {
-                const description = [clock.time(p.at), destinationName(p), calendarKind(p), calendarSource(p), label(p), status[p.state]]
-                  .filter(Boolean)
-                  .join(" · ");
+                const check = needsAttention(p, timestamp);
                 return (
                   <button
                     key={p.id}
                     disabled={disabled}
                     onClick={() => onSelect(p)}
-                    title={description}
-                    aria-label={description}
+                    title={describe(p)}
+                    aria-label={describe(p)}
                     className={
                       "relative hidden w-full items-center gap-1.5 rounded-md border-l-[3px] px-1.5 py-1 text-left hover:ring-1 hover:ring-current sm:flex " +
                       eventStyle[p.platform]
@@ -644,12 +635,12 @@ function Month({
                         <PlatformMark className="size-3.5 shrink-0" platform={p.platform} />
                         {clock.time(p.at)}
                         <span className="hidden truncate text-[11px] font-normal lg:block">
-                          {p.state === "done" && !!calendarKind(p) && "✓ "}
-                          {needsAttention(p, Date.now()) ? "Check" : calendarKind(p) || (p.state === "done" ? "Published" : "")}
+                          {!check && p.state === "done" && !!calendarKind(p) && "✓ "}
+                          {check ? "Check" : calendarKind(p) || (p.state === "done" ? "Published" : "")}
                         </span>
                       </span>
                       <span className="block truncate">{label(p)}</span>
-                      <span className="block truncate text-[11px] lg:hidden">{calendarKind(p) || status[p.state]}</span>
+                      <span className="block truncate text-[11px] lg:hidden">{check ? "Check" : calendarKind(p) || status[p.state]}</span>
                       {(p.instagram || !!p.mobile) && <span className="hidden truncate text-[11px] opacity-80 lg:block">{calendarSource(p)}</span>}
                     </span>
                   </button>
@@ -685,6 +676,7 @@ function Month({
             {daily.map((p) => (
               <button
                 key={p.id}
+                aria-label={describe(p)}
                 className="flex min-w-0 items-center gap-3 rounded-lg p-2 text-left text-sm hover:bg-muted"
                 onClick={() => onSelect(p)}
               >

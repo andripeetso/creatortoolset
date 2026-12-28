@@ -252,3 +252,22 @@ it("intersects the queue day and status filters and clears them together", async
   await click(button("Clear filters"));
   expect(document.body.textContent).toContain("Tuesday cut");
 });
+
+it("shows only the next future post and names each destination in the day list", async () => {
+  const now = Date.now();
+  await show({
+    path: "/scheduler/calendar",
+    posts: [
+      { ...post, id: "past", at: now - 1 },
+      { ...post, id: "due", at: now },
+      { ...post, id: "later", at: now + 2 },
+      { ...post, id: "next", at: now + 1, label: "Next cut", platform: "facebook", trial: undefined },
+    ],
+  });
+  const buttons = [...document.querySelectorAll("button")];
+  expect(buttons.find(b => b.textContent?.startsWith("Next post"))?.textContent).toContain("Next cut");
+  await click(buttons.find(b => b.getAttribute("aria-label")?.includes("4 posts"))!);
+  const labels = [...document.querySelectorAll('[role="dialog"] button')].map(b => b.getAttribute("aria-label"));
+  expect(labels).toContainEqual(expect.stringContaining("Facebook · @tiny"));
+  expect(labels).toContainEqual(expect.stringContaining("Instagram · @tiny"));
+});

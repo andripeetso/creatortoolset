@@ -1,3 +1,4 @@
+import { CalendarArt } from "./CalendarArt";
 import { useClock, localZone, publisherClock, zoneName } from "./PublisherClock";
 import { useState, type DragEvent, type ReactNode } from "react";
 import { Link } from "react-router";
@@ -6,7 +7,7 @@ import { occupiedMinutes, slotsBetween, type PostingTimes } from "@contracts/pos
 import { destinationName, type CalendarPost } from "@contracts/social";
 import type { PublishAccount } from "@contracts/publish";
 import { Button } from "@/components/ui/button";
-import { dayKey, needsAttention, postsByDay, status, calendarCover, calendarKind, calendarSource } from "./planning";
+import { dayKey, needsAttention, postsByDay, status, calendarKind, calendarSource } from "./planning";
 import { muted } from "./shared";
 
 export const network = (name: string) => (name === "instagram" ? "IG" : name === "facebook" ? "FB" : "YT");
@@ -234,13 +235,7 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
                     }
                   >
                     <span className="relative block w-20 shrink-0 aspect-[3/4] bg-muted [@container(min-width:980px)]:aspect-[4/3] [@container(min-width:980px)]:w-full">
-                      {calendarCover(row) && <img key={calendarCover(row)}
-                        alt=""
-                        draggable={false}
-                        loading="lazy"
-                        className="absolute inset-0 h-full w-full object-cover"
-                        referrerPolicy="no-referrer" src={calendarCover(row)} onError={e => { e.currentTarget.hidden = true; }}
-                      />}
+                      <CalendarArt post={row} className="absolute inset-0" />
                       <span className="absolute left-1.5 top-1.5 rounded bg-black/75 px-1.5 py-0.5 text-xs font-medium tabular-nums text-white">
                         {at}
                       </span>
