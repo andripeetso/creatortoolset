@@ -8,7 +8,7 @@ process.env.APP_SECRET = "mcp-test-secret";
 
 const { createUser, newApiKey } = await import("./users");
 const app = (await import("./boot")).default;
-const { handle, workFor } = await import("./mcp");
+const { handle, workFor, writerAsk } = await import("./mcp");
 const { libraryDb } = await import("./library/db");
 
 const user = createUser("mcpowner", "password1");
@@ -865,3 +865,16 @@ describe("Creator Toolset as a remote MCP server", () => {
   });
 });
 
+describe("what the assistant asks the Workshop's writer", () => {
+  it("is the person's typed words with the assistant's as notes, or the assistant's own when their last message had none", () => {
+    expect(writerAsk({ text: "Write a reel" }, "A reel about balance", undefined, [])).toEqual({ text: "Write a reel", found: "A reel about balance", pasted: [] });
+    // a clip or a paste sent alone: the writer was asked with no message and answered "Write a message first"
+    expect(writerAsk({ text: " " }, "A reel about balance", "From the clip", ["their paste"])).toEqual({
+      text: "A reel about balance",
+      found: "From the clip",
+      pasted: [{ name: "Pasted text", text: "their paste" }],
+    });
+    // nobody typed (a scheduled run, an answer button): the assistant's message as it is
+    expect(writerAsk(undefined, "A reel", undefined, [])).toEqual({ text: "A reel" });
+  });
+});

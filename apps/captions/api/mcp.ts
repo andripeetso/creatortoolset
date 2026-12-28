@@ -102,6 +102,17 @@ const ASSISTANT_TOOLS = new Set(["setup_status", "save_setup", "ask_secret", "na
 const KEY_TOO = new Set(["use_file"]);
 const isJob = (auth: Headers) => /^Bearer ctj_/.test(auth.get("authorization") ?? "");
 
+/**
+ * What the app's own assistant asks the Workshop's writer (workshop_chat): the person's newest typed message as they
+ * wrote it, the assistant's own riding along as notes. A message of theirs with no words (a clip or a paste sent
+ * alone) is no brief: the assistant's message goes, and what they pasted is still theirs.
+ */
+export function writerAsk(said: { text: string } | undefined, message: unknown, more: unknown, pasted: string[]) {
+  const typed = said?.text.trim() ? said.text : undefined;
+  const notes = [typed ? message : "", more].filter((t): t is string => typeof t === "string" && !!t.trim()).join("\n\n");
+  return { text: typed ?? message, ...(notes ? { found: notes } : {}), ...(said ? { pasted: pasted.map((text) => ({ name: "Pasted text", text })) } : {}) };
+}
+
 /** The most of a recording's words a tool hands the AI at once (about 15 minutes of speech). */
 const TRANSCRIPT_MAX = 12_000;
 
@@ -1107,11 +1118,7 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
         return { write_it_yourself: true, material, answer: MATERIAL_ANSWER };
       }
       const turn = isJob(auth) ? jobTurn(auth.get("authorization") ?? undefined) : null;
-      const said = turn ? saidInChat(user.username, turn)?.[0] : undefined;
-      // their newest message with no words (a clip or a paste sent alone) is no brief: the assistant's message goes, and what they pasted is still theirs
-      const typed = said?.text.trim() ? said.text : undefined;
-      const notes = [typed ? a.message : "", a.notes].filter((t): t is string => typeof t === "string" && !!t.trim()).join("\n\n");
-      const theirs = { text: typed ?? a.message, ...(notes ? { found: notes } : {}), ...(said ? { pasted: (pastedInChat(user.username, turn!) ?? []).map((text) => ({ name: "Pasted text", text })) } : {}) };
+      const theirs = writerAsk(turn ? saidInChat(user.username, turn)?.[0] : undefined, a.message, a.notes, (turn && pastedInChat(user.username, turn)) || []);
       const started = await ws<{ reply: Args }>(`/sessions/${a.session}/chat`, "POST", { docId: a.piece, ...theirs, ...(a.scope ? { scope: a.scope } : {}), ...(a.my_words_only === true ? { mine: true } : {}), ...(a.deep_research === true ? { deep: true } : {}) });
       return wait({ session: a.session, reply: started.reply.id, wait_s: a.wait_s });
     },
