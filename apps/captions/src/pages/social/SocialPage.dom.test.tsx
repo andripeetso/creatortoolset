@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
+import { destinationName } from "@contracts/social";
 import type { BatchPlan, CalendarPost, SocialHome } from "@contracts/social";
 import SocialPage from "./SocialPage";
 import { when } from "./shared";
@@ -74,7 +75,12 @@ const press = (name: string) => click(button(name));
 const expand = () => click(document.querySelector<HTMLButtonElement>("article button[aria-expanded]")!);
 const select = (index: number, value: string) =>
   act(async () => {
-    const el = document.querySelectorAll<HTMLSelectElement>('[role="dialog"] select')[index]!;
+    if (index === 0) {
+      const profile = home.accounts.find((a) => a.key === value)!;
+      document.querySelector<HTMLButtonElement>('[role="dialog"] button[aria-label="' + destinationName(profile) + '"]')!.click();
+      return;
+    }
+    const el = document.querySelector<HTMLSelectElement>('[role="dialog"] select[aria-label="Reel type"]')!;
     el.value = value;
     el.dispatchEvent(new Event("change", { bubbles: true }));
   });
@@ -115,8 +121,8 @@ it("uses the clicked trial's account and piece even when a different account com
   });
   await expand();
   await click(document.querySelector<HTMLAnchorElement>('article a[href*="trials"]')!);
-  expect(document.querySelector<HTMLSelectElement>('select[aria-label="Account"]')?.value).toBe("ig2");
-  expect(document.querySelector<HTMLSelectElement>('select[aria-label="Piece to test"]')?.value).toBe("piece");
+  expect(button("Instagram · @second")).toBeTruthy();
+  expect(document.querySelector<HTMLButtonElement>('button[aria-label="Piece to test"]')?.value).toBe("piece");
   expect(requests.at(-1)).toContain("/trials?account=ig2&piece=piece");
 });
 
@@ -145,7 +151,7 @@ it("keeps audiences separate across accounts and never sends a trial to Facebook
   await select(0, "ig2");
   await select(1, "auto");
   await select(0, "fb");
-  expect(document.querySelectorAll('[role="dialog"] select')).toHaveLength(1);
+  expect(document.querySelectorAll('[role="dialog"] select')).toHaveLength(0);
   await select(0, "ig");
   await press("Schedule 2 posts");
   expect(plans.map((p) => [p.account, p.trial])).toEqual([
@@ -172,7 +178,7 @@ it("previews a weekly schedule and saves only on request for the selected accoun
     }
     return home;
   });
-  await click(document.querySelector<HTMLAnchorElement>('nav a[href*="/scheduler/times"]')!);
+  await click(document.querySelector<HTMLAnchorElement>('a[href*="/scheduler/times"]')!);
   await press("Every day");
   await press("Add time");
   expect(document.body.textContent).toContain("Skips times");
@@ -194,7 +200,7 @@ it("expires openings and refreshes occupied times without losing edits", async (
   vi.setSystemTime(at - 1000);
   let posts: CalendarPost[] = [];
   await show(() => ({ ...home, posts }));
-  await click(document.querySelector<HTMLAnchorElement>('nav a[href*="/scheduler/times"]')!);
+  await click(document.querySelector<HTMLAnchorElement>('a[href*="/scheduler/times"]')!);
   await press("Add time");
   const date = () => document.querySelector("aside span")?.textContent;
   const today = date();
@@ -334,12 +340,30 @@ it("starts on Month and does not carry a tab's automatic account into Calendar",
   expect(button("Month").getAttribute("aria-pressed")).toBe("true");
   const event = () => document.querySelector<HTMLButtonElement>('button[title*="Trial"]');
   expect(event()).toBeTruthy();
-  await press("Facebook");
+  const menu = button("All platforms");
+  await act(async () => menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+  await click([...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.includes("Facebook"))!);
   expect(event()).toBeNull();
   await press("Show all platforms");
-  await click(document.querySelector<HTMLAnchorElement>('nav a[href$="/times"]')!);
+  await click(document.querySelector<HTMLAnchorElement>('a[href$="/times"]')!);
   await click(document.querySelector<HTMLAnchorElement>('nav a[href$="/calendar"]')!);
-  expect(button("All platforms").getAttribute("aria-pressed")).toBe("true");
+  expect(button("All platforms")).toBeTruthy();
   await click(event()!);
-  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Post details");
+  expect(document.querySelector('[role="dialog"] video')?.getAttribute("src")).toContain("/v1/play");
+});
+
+it("changes the calendar day and move field without rewriting a scheduled instant", async () => {
+  const at = Date.parse("2090-01-02T01:30Z");
+  const writes: string[] = [];
+  await show((url, body) => {
+    if (body) writes.push(url);
+    return { ...home, posts: [{ ...post, at }] };
+  }, "/scheduler/calendar?day=" + at);
+  await click(document.querySelector<HTMLButtonElement>('button[aria-label^="Time zone,"]')!);
+  await click([...document.querySelectorAll("button")].find((b) => b.textContent?.startsWith("America/Costa Rica"))!);
+  const event = document.querySelector<HTMLButtonElement>('button[title*="Trial"]')!;
+  expect(event.title).toContain("19:30");
+  await click(event);
+  expect(document.querySelector<HTMLInputElement>('input[name="at"]')?.value).toBe("2090-01-01T19:30");
+  expect(writes).toEqual([]);
 });

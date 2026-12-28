@@ -1,3 +1,5 @@
+import { useClock, zoneName } from "./PublisherClock";
+import { PlatformMark } from "./PlatformMark";
 import { useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { ChevronLeft, ChevronRight, Plus } from "lucide-react";
@@ -7,14 +9,14 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { occupiedMinutes, type PostingTimes } from "@contracts/posting-times";
 import { InstagramGrid } from "./InstagramGrid";
-import { network, Week, weekOf } from "./Week";
+import { Week, weekOf } from "./Week";
 import { PostComposer } from "./PostComposer";
 import { undoable, undoRevision } from "@/lib/undo";
-import { Alert, base, input, muted, social, useAction, useReport, when, type Panel } from "./shared";
+import { Alert, base, input, social, useAction, useReport, type Panel } from "./shared";
 
 import { Queue } from "./Queue";
 import { Series } from "./Series";
-import { dayKey, time, zone, status, thumb, postsByDay, needsAttention } from "./planning";
+import { dayKey, status, thumb, postsByDay, needsAttention } from "./planning";
 
 const planOf = (p: CalendarPost): Plan => ({
   at: p.at,
@@ -41,12 +43,15 @@ export function Calendar(
     clearFilter?: () => void;
   },
 ) {
+  const clock = useClock();
+  const { when } = clock;
+  const zone = zoneName(clock.zone);
   const { home, account, editable, refresh } = props;
   const [query, setQuery] = useSearchParams();
   const requestedView = query.get("view");
   const view = requestedView === "week" || requestedView === "grid" ? requestedView : "month";
   const [preview, setPreview] = useState("");
-  const [localDay, setLocalDay] = useState(() => new Date());
+  const [localDay, setLocalDay] = useState(() => clock.day(Date.now()));
   const day = props.day ?? localDay;
   const setDay = props.setDay ?? setLocalDay;
   const [action, setAction] = useState<DialogAction | null>(editable && query.has("item") ? { kind: "new" } : null);
@@ -54,7 +59,7 @@ export function Calendar(
   const history = useReport<SocialHome>((props.queue ? showHistory : view === "grid") ? "?tab=calendar" : null);
   const [queueDay, setQueueDay] = useState("");
   const [queueVersion, setQueueVersion] = useState(0);
-  const postingDay = props.queue ? (queueDay ? new Date(queueDay + "T12:00") : new Date()) : day;
+  const postingDay = props.queue ? (queueDay ? new Date(queueDay + "T12:00") : clock.day(Date.now())) : day;
   const picker = useReport<SocialHome>(editable && action && props.day ? "?tab=composer" : null);
   const data = props.day ? picker.data : home;
   const edit = action && "post" in action ? action.post : undefined;
@@ -86,7 +91,7 @@ export function Calendar(
     (props.platform || account) &&
     !visible.some((p) => {
       if (props.queue) return true;
-      const date = new Date(p.at);
+      const date = clock.day(p.at);
       return view === "week"
         ? weekOf(day).some((d) => dayKey(d) === dayKey(date))
         : date.getMonth() === day.getMonth() && date.getFullYear() === day.getFullYear();
@@ -111,7 +116,7 @@ export function Calendar(
       },
       ({ revision }) => {
         setProposal({ ...change, confirmed: revision });
-        if (preview && !props.queue) setDay(new Date(change.at));
+        if (preview && !props.queue) setDay(clock.day(change.at));
         setPreview("");
         refresh();
         undoRevision("Post moved", change.revision, revision, async (expected) => {
@@ -125,18 +130,20 @@ export function Calendar(
   function close(at?: number, _view?: unknown, accounts?: string[]) {
     setAction(null);
     setPreview("");
-    if (query.has("item")) {
+    const clear = at && (account || props.platform) && accounts?.some((key) => !destinations.some((a) => a.key === key));
+    if (query.has("item") || clear) {
       const next = new URLSearchParams(query);
       for (const key of ["item", "version", "trial"]) next.delete(key);
+      if (clear) for (const key of ["account", "platform", "instagram", "piece"]) next.delete(key);
+      if (clear && view === "grid") next.set("view", "month");
       setQuery(next, { replace: true });
     }
     if (at) {
-      if ((account || props.platform) && accounts?.some((key) => !destinations.some((a) => a.key === key))) props.clearFilter?.();
       if (props.queue) {
         setQueueDay("");
         setQueueVersion((v) => v + 1);
-        setDay(new Date(at));
-      } else setDay(new Date(at));
+      }
+      setDay(clock.day(at));
       refresh();
     }
   }
@@ -154,77 +161,91 @@ export function Calendar(
     const matches = (v: SocialHome["videos"][number]) => v.itemId === p.itemId && v.versionId === p.versionId;
     const v = home.videos.find(matches) ?? history.data?.videos.find(matches);
     return (
-      <article className="space-y-1.5 pt-3 text-sm" key={p.id}>
-        <p className="flex justify-between gap-2 font-medium">
-          <span>
-            {time(new Date(p.at))}
-            {p.trial && " · Trial"}
-          </span>
-          <span>{status[p.state]}</span>
-        </p>
-        <p className="break-words">
-          {v ? (
-            <Link className="underline" to={"/finals/" + v.pieceId + "?version=" + encodeURIComponent(v.versionId)}>
-              {p.title} · {p.label}
-            </Link>
-          ) : (
-            p.title + " · " + p.label
-          )}
-        </p>
-        <p className={muted}>{destinationName(p)}</p>
-        {p.lateMinutes && <p className="text-xs text-muted-foreground">Skip after {p.lateMinutes} minutes</p>}
-        {p.finishedAt && p.state === "done" && <p className="text-xs text-muted-foreground">Published {when(p.finishedAt)}</p>}
-        {p.state === "scheduled" && p.at < Date.now() && <p className="text-amber-600">Past the scheduled time</p>}
-        {p.caption && <p className="whitespace-pre-line break-words">{p.caption}</p>}
-        {v && (
-          <details>
-            <summary className="cursor-pointer text-sm font-medium">Preview video</summary>
-            <video
-              controls
-              playsInline
-              preload="none"
-              poster={thumb(p.versionId)}
-              className="mt-2 max-h-80 w-full rounded-lg bg-black"
-              src={"/api/library/media/" + encodeURIComponent(p.versionId) + "/play"}
-            />
-          </details>
-        )}
-        {p.trial && (
-          <Link
-            className="block underline"
-            to={base + "trials?" + new URLSearchParams({ account: p.account, ...(v && { piece: v.pieceId }) })}
-          >
-            Trial results
-          </Link>
-        )}
-        {p.error && <p className="text-amber-600">{p.error}</p>}
-        {p.url && (
-          <a className="underline" target="_blank" rel="noreferrer" href={p.url}>
-            View post
-          </a>
-        )}
-        {editable && p.state === "failed" && v && (
-          <Button variant="outline" size="sm" disabled={disabled} onClick={() => setAction({ kind: "edit", post: p })}>
-            Reschedule
-          </Button>
-        )}
-        {editable && p.state === "scheduled" && (
-          <div className="flex flex-wrap gap-2">
-            {v && (
-              <Button variant="outline" size="sm" disabled={disabled} onClick={() => setAction({ kind: "edit", post: p })}>
-                Edit
-              </Button>
-            )}
-            {v && (
-              <Button variant="outline" size="sm" disabled={disabled} onClick={() => setAction({ kind: "publish", post: p })}>
-                Publish now
-              </Button>
-            )}
-            <Button variant="ghost" size="sm" disabled={disabled} onClick={() => remove(p)}>
-              Cancel schedule
-            </Button>
+      <article className="grid min-w-0 items-start gap-4 text-sm sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] sm:gap-6" key={p.id}>
+        <div className="overflow-hidden rounded-xl bg-black sm:sticky sm:top-0">
+          <video
+            controls
+            playsInline
+            preload="metadata"
+            aria-label={p.label || p.title}
+            onError={(e) => {
+              e.currentTarget.nextElementSibling?.removeAttribute("hidden");
+            }}
+            poster={thumb(p.versionId)}
+            className="mx-auto max-h-[36dvh] w-full object-contain sm:aspect-[9/16] sm:max-h-[64dvh]"
+            src={"/api/library/media/" + encodeURIComponent(p.versionId) + "/play"}
+          />
+          <p hidden className="px-3 py-2 text-sm text-white">
+            Preview unavailable. Check the video in Finals.
+          </p>
+        </div>
+        <div className="min-w-0 space-y-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
+            <PlatformMark platform={p.platform} />
+            {destinationName(p)}
+            {p.trial && <span className="rounded-md bg-violet-500/10 px-2 py-1 text-violet-300">Trial reel</span>}
           </div>
-        )}
+          <div>
+            <h3 className="break-words text-lg font-semibold leading-tight">
+              {(p.label || p.title).replace(/\.(mp4|mov|webm|m4v)$/i, "")}
+            </h3>
+            {v && (
+              <Link
+                className="mt-1 block truncate text-xs text-muted-foreground hover:underline"
+                to={"/finals/" + v.pieceId + "?version=" + encodeURIComponent(v.versionId)}
+              >
+                {p.title} · Open in Finals ↗
+              </Link>
+            )}
+          </div>
+          <div className="rounded-lg bg-muted/60 px-3 py-2">
+            <p className="font-medium">
+              {status[p.state]} · {when(p.finishedAt ?? p.at)}
+            </p>
+            <p className="text-xs text-muted-foreground">{zone}</p>
+            {!!p.lateMinutes && <p className="text-xs text-muted-foreground">Skip after {p.lateMinutes} minutes</p>}
+            {p.state === "scheduled" && p.at < Date.now() && <p className="text-amber-400">Past the scheduled time</p>}
+          </div>
+          {p.caption && <p className="max-h-[32dvh] overflow-auto whitespace-pre-line break-words pr-2 leading-relaxed">{p.caption}</p>}
+          <div className="flex flex-wrap gap-2">
+            {p.trial && (
+              <Link
+                className="rounded-md border px-3 py-1.5 font-medium hover:bg-muted"
+                to={base + "trials?" + new URLSearchParams({ account: p.account, ...(v && { piece: v.pieceId }) })}
+              >
+                Trial results
+              </Link>
+            )}
+            {p.url && (
+              <a className="rounded-md border px-3 py-1.5 font-medium hover:bg-muted" target="_blank" rel="noreferrer" href={p.url}>
+                View post
+              </a>
+            )}
+          </div>
+          {p.error && <p className="text-amber-400">{p.error}</p>}
+          {editable && p.state === "failed" && v && (
+            <Button variant="outline" size="sm" disabled={disabled} onClick={() => setAction({ kind: "edit", post: p })}>
+              Reschedule
+            </Button>
+          )}
+          {editable && p.state === "scheduled" && (
+            <div className="flex flex-wrap gap-2">
+              {v && (
+                <Button variant="outline" size="sm" disabled={disabled} onClick={() => setAction({ kind: "edit", post: p })}>
+                  Edit
+                </Button>
+              )}
+              {v && (
+                <Button variant="outline" size="sm" disabled={disabled} onClick={() => setAction({ kind: "publish", post: p })}>
+                  Publish now
+                </Button>
+              )}
+              <Button variant="ghost" size="sm" disabled={disabled} onClick={() => remove(p)}>
+                Cancel schedule
+              </Button>
+            </div>
+          )}
+        </div>
       </article>
     );
   }
@@ -254,7 +275,7 @@ export function Calendar(
             </Button>
           ))}
         </div>
-      )}{" "}
+      )}
       {editable && (
         <div className="flex gap-2">
           <Button variant="outline" size="sm" disabled={disabled} onClick={() => setAction({ kind: "series" })}>
@@ -264,7 +285,7 @@ export function Calendar(
             <Plus /> New post
           </Button>
         </div>
-      )}{" "}
+      )}
     </div>
   );
   return (
@@ -277,11 +298,10 @@ export function Calendar(
             if (!open) setPreview("");
           }}
         >
-          <DialogContent className="max-h-[90dvh] overflow-y-auto">
+          <DialogContent className="max-h-[92dvh] overflow-y-auto p-4 sm:max-w-4xl sm:p-6">
             <DialogTitle>Post details</DialogTitle>
-            <DialogDescription>
-              {when(selected.at)} · {zone}
-            </DialogDescription>
+            <DialogDescription className="sr-only">{selected.label}</DialogDescription>
+            {detailsFor(selected)}
             <Alert error={cancel.error || move.error} />
             {editable && selected.state === "scheduled" && selected.revision && (
               <form
@@ -290,8 +310,8 @@ export function Calendar(
                 onSubmit={(e) => {
                   e.preventDefault();
                   const value = String(new FormData(e.currentTarget).get("at"));
-                  const target = new Date(value);
-                  reschedule(selected, dayKey(target) + "T" + time(target) === value ? +target : null);
+                  const target = value === clock.local(selected.at) ? selected.at : clock.instant(value);
+                  reschedule(selected, Number.isFinite(target) ? target : null);
                 }}
               >
                 <label className="flex-1 space-y-1 text-sm">
@@ -302,7 +322,7 @@ export function Calendar(
                     required
                     disabled={disabled}
                     className={input}
-                    defaultValue={dayKey(new Date(selected.at)) + "T" + time(new Date(selected.at))}
+                    defaultValue={clock.local(selected.at)}
                   />
                 </label>
                 <Button variant="outline" disabled={disabled}>
@@ -310,7 +330,6 @@ export function Calendar(
                 </Button>
               </form>
             )}
-            {detailsFor(selected)}
           </DialogContent>
         </Dialog>
       )}
@@ -443,12 +462,15 @@ function Month({
   onNew?: (day: Date) => void;
 }) {
   const [agenda, open] = useState<Date>();
-  const today = new Date();
+  const clock = useClock();
+  const { when } = clock;
+  const zone = zoneName(clock.zone);
+  const today = clock.day(Date.now());
   const year = day.getFullYear(),
     month = day.getMonth();
   const start = (new Date(year, month, 1).getDay() + 6) % 7;
   const count = Math.ceil((start + new Date(year, month + 1, 0).getDate()) / 7) * 7;
-  const byDay = postsByDay(posts);
+  const byDay = postsByDay(posts, clock.key);
   const daily = agenda ? (byDay.get(dayKey(agenda)) ?? []) : [];
   const upcoming = posts.filter((p) => p.state === "scheduled").sort((a, b) => a.at - b.at)[0];
   const label = (p: CalendarPost) => (p.label || p.title).replace(/\.(mp4|mov|m4v|webm)$/i, "");
@@ -514,7 +536,7 @@ function Month({
                   ", " +
                   events.length +
                   " posts" +
-                  (events.some((p) => needsAttention(p, +today)) ? ", check posting status" : "")
+                  (events.some((p) => needsAttention(p, Date.now())) ? ", check posting status" : "")
                 }
                 className={
                   "grid size-7 place-items-center rounded-full font-medium after:absolute after:inset-0 hover:after:bg-foreground/5 " +
@@ -531,7 +553,7 @@ function Month({
                 </span>
               )}
               {events.slice(0, 2).map((p) => {
-                const description = [time(new Date(p.at)), destinationName(p), p.trial && "Trial", label(p), status[p.state]]
+                const description = [clock.time(p.at), destinationName(p), p.trial && "Trial", label(p), status[p.state]]
                   .filter(Boolean)
                   .join(" · ");
                 return (
@@ -546,13 +568,21 @@ function Month({
                       eventStyle[p.platform]
                     }
                   >
-                    <span className="shrink-0 font-semibold tabular-nums">
-                      {needsAttention(p, +today) ? "⚠ " : p.state === "done" ? "✓ " : ""}
-                      {time(new Date(p.at))}
-                    </span>
-                    <span className="truncate">
-                      {p.trial ? "Trial · " : network(p.platform) + " · "}
-                      {label(p)}
+                    <img
+                      alt=""
+                      loading="lazy"
+                      src={thumb(p.versionId)}
+                      className="hidden h-9 w-7 shrink-0 rounded bg-muted object-cover lg:block"
+                    />
+                    <span className="min-w-0">
+                      <span className="flex items-center gap-1 font-semibold tabular-nums">
+                        <PlatformMark className="size-3.5 shrink-0" platform={p.platform} />
+                        {clock.time(p.at)}
+                        <span className="truncate text-[11px] font-normal">
+                          {needsAttention(p, Date.now()) ? "Check" : p.state === "done" ? "Published" : p.trial ? "Trial" : ""}
+                        </span>
+                      </span>
+                      <span className="block truncate">{label(p)}</span>
                     </span>
                   </button>
                 );
@@ -568,7 +598,7 @@ function Month({
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
         {upcoming && (
-          <button className="truncate text-left hover:underline" onClick={() => setDay(new Date(upcoming.at))}>
+          <button className="truncate text-left hover:underline" onClick={() => setDay(clock.day(upcoming.at))}>
             Next post · {when(upcoming.at)} · {label(upcoming)}
           </button>
         )}
@@ -596,7 +626,7 @@ function Month({
                 <img className="h-14 w-11 rounded-md bg-muted object-cover" alt="" src={thumb(p.versionId)} />
                 <span className="min-w-0">
                   <span className="block text-xs text-muted-foreground">
-                    {time(new Date(p.at))} · {destinationName(p)} · {status[p.state]}
+                    {clock.time(p.at)} · {destinationName(p)} · {status[p.state]}
                     {p.trial && " · Trial"}
                   </span>
                   {label(p)}

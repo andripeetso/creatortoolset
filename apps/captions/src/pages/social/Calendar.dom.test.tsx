@@ -15,8 +15,26 @@ const home: SocialHome = {
     { key: "facebook:fb", platform: "facebook", handle: "rolls", here: true, publishingPermission: "granted" },
   ],
   videos: [
-    { itemId: "alt", versionId: "v2", label: "Hook B", title: "Tiny rolls", libraryId: "lib", pieceId: "piece", caption: "Alternative", winner: 1 },
-    { itemId: "item", versionId: "v1", label: "Hook A", title: "Tiny rolls", libraryId: "lib", pieceId: "piece", caption: "Hello", winner: 0 },
+    {
+      itemId: "alt",
+      versionId: "v2",
+      label: "Hook B",
+      title: "Tiny rolls",
+      libraryId: "lib",
+      pieceId: "piece",
+      caption: "Alternative",
+      winner: 1,
+    },
+    {
+      itemId: "item",
+      versionId: "v1",
+      label: "Hook A",
+      title: "Tiny rolls",
+      libraryId: "lib",
+      pieceId: "piece",
+      caption: "Hello",
+      winner: 0,
+    },
   ],
   posts: [],
   rules: [],
@@ -96,7 +114,7 @@ it("keeps the edited trial on the reviewed cut through account, time and video c
     const dialog = document.querySelector('[role="dialog"]')!;
     const button = (text: string) => [...dialog.querySelectorAll("button")].find((b) => b.textContent?.trim() === text)!;
     const account = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-    const picker = dialog.querySelector<HTMLSelectElement>('select[aria-label="Finals video"]')!;
+    expect(dialog.querySelector("video")?.getAttribute("src")).toBe("/api/library/media/v1/play");
     const caption = dialog.querySelector("textarea")!;
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(caption, "My trial");
     await act(async () => {
@@ -105,15 +123,15 @@ it("keeps the edited trial on the reviewed cut through account, time and video c
     await act(async () => account.click());
     await act(async () => account.click());
     await act(async () => button("Now").click());
-    const select = async (index: number) =>
-      act(async () => {
-        picker.value = picker.options[index]!.value;
-        picker.dispatchEvent(new Event("change", { bubbles: true }));
-      });
-    await select(1);
-    expect(account.checked).toBe(false);
-    await select(2);
-    await act(async () => dialog.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+    const choose = async (index: number) => {
+      await act(async () => button("Change video").click());
+      const options = dialog.querySelectorAll<HTMLButtonElement>("[data-video-choice]");
+      expect(options[index]?.querySelector("img")).toBeTruthy();
+      await act(async () => options[index]!.click());
+    };
+    await choose(0);
+    expect(dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(false);
+    await choose(1);
     expect(dialog.querySelector("video")?.getAttribute("src")).toBe("/api/library/media/v1/play");
     expect(dialog.querySelector("textarea")?.value).toBe("My trial");
     expect(dialog.querySelector<HTMLSelectElement>('select[aria-label="Reel type"]')?.value).toBe("manual");
@@ -154,7 +172,9 @@ async function queue(editable = true, posts: SocialHome["posts"] = [planned]) {
   };
 }
 async function click(label: string) {
-  const button = [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === label || b.getAttribute("aria-label") === label);
+  const button = [...document.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === label || b.getAttribute("aria-label") === label,
+  );
   expect(button, label).toBeDefined();
   await act(async () => button!.click());
 }
@@ -188,14 +208,21 @@ it("publishes the reviewed trial now only after confirmation and replaces its sc
     await act(async () => document.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
     await click("Publish now");
     expect(sent).toHaveLength(0);
-    const confirm = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent === "Publish now");
+    const confirm = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(
+      (b) => b.textContent === "Publish now",
+    );
     await act(async () => confirm!.click());
     expect(sent).toEqual([
       {
         accounts: ["instagram:ig"],
         versionId: "v1",
         destinations: {
-          "instagram:ig": { trial: "manual", caption: "Scheduled copy", previous: null, pending: { action: "replace", revisions: ["first"] } },
+          "instagram:ig": {
+            trial: "manual",
+            caption: "Scheduled copy",
+            previous: null,
+            pending: { action: "replace", revisions: ["first"] },
+          },
         },
       },
     ]);
@@ -216,7 +243,7 @@ it("plans a series in the reviewed order using each video's own description", as
     await click("Plan series");
     await click("Add available");
     await click("Move up Hook A");
-    const select = document.querySelectorAll<HTMLSelectElement>('[role="dialog"] select')[1]!;
+    const select = document.querySelector<HTMLSelectElement>('[role="dialog"] select[aria-label="Reel type"]')!;
     await act(async () => {
       select.value = "manual";
       select.dispatchEvent(new Event("change", { bubbles: true }));

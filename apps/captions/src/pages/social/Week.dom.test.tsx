@@ -222,11 +222,7 @@ it("prefills the exact time and account of an open slot when a video is chosen",
   await show({ schedules, posts: [] });
   const slots = day(tuesday).querySelectorAll<HTMLButtonElement>('button[aria-label^="Open slot"]');
   await click(slots[1]!);
-  const choice = document.querySelector<HTMLSelectElement>('select[aria-label="Finals video"]')!;
-  choice.selectedIndex = 1;
-  await act(async () => {
-    choice.dispatchEvent(new Event("change", { bubbles: true }));
-  });
+  await click(document.querySelector<HTMLButtonElement>("[data-video-choice]")!);
   const dialog = document.querySelector('[role="dialog"]')!;
   expect(dialog.querySelector<HTMLInputElement>('input[type="datetime-local"]')?.value).toBe("2030-12-31T17:00");
   expect(dialog.querySelector('input[type="checkbox"]:checked')?.closest("label")?.textContent).toContain("@tiny2");

@@ -51,3 +51,11 @@ it("compares saves and shares per thousand reached, preserving missing and zero 
   expect(trialRates({ id: "two", reach: 0, saved: 3 }).saveRate).toBeUndefined();
   expect(trialRates({ id: "three", reach: 900 }).shareRate).toBeUndefined();
 });
+
+it("interprets daily slots in the chosen zone across midnight and skips a missing hour", () => {
+  const now = Date.parse("2032-01-02T01:00Z");
+  expect(fillSlots("2032-01-01", ["20:00"], 1, [], "ig", now, "America/Costa_Rica")).toEqual([Date.parse("2032-01-02T02:00Z")]);
+  expect(fillSlots("2026-03-08", ["02:30"], 1, [], "ig", Date.parse("2026-03-08T05:00Z"), "America/New_York")).toEqual([
+    Date.parse("2026-03-09T06:30Z"),
+  ]);
+});

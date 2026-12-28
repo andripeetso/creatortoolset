@@ -1,7 +1,8 @@
 import { DescriptionDraft } from "./DescriptionDraft";
 import { occupiedMinutes, openings, type PostingTimes } from "@contracts/posting-times";
 import { useRef, useState } from "react";
-import { ChevronDown, Play } from "lucide-react";
+import { PlatformMark } from "./PlatformMark";
+import { thumb, dayKey } from "./planning";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import {
@@ -15,10 +16,9 @@ import {
 } from "@contracts/publish";
 import { destinationName, type CalendarPost, type Plan, type SocialVideo } from "@contracts/social";
 import { publishItem } from "@/lib/library";
-import { Alert, input, muted, social, useAction, when } from "./shared";
+import { Alert, input, muted, social, useAction } from "./shared";
 
-const local = (d: Date) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
-const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+import { useClock } from "./PublisherClock";
 type Draft = DestinationOptions & { selected: boolean; at: string; instant?: number; lateMinutes?: number };
 type Video = Pick<SocialVideo, "itemId" | "versionId">;
 const keyOf = (v: Video) => JSON.stringify([v.itemId, v.versionId]);
@@ -59,24 +59,27 @@ export function PostComposer({
   const opener = useRef(document.activeElement);
   const [selected, setSelected] = useState(initial ? keyOf(initial) : "");
   const [later, setLater] = useState(startLater);
-  const [preview, setPreview] = useState(false);
+  const [choosing, setChoosing] = useState(!initial);
   const [search, setSearch] = useState("");
   const save = useAction();
   const video = videos.find((v) => keyOf(v) === selected);
-  const choices = accounts.filter((a) => !edit || a.key === edit.account).sort((a, b) => Number(b.key === account) - Number(a.key === account));
-  const date = new Date(day);
-  date.setHours(10, 0, 0, 0);
-  if (date.getTime() <= Date.now() && day.toDateString() === new Date().toDateString()) date.setHours(new Date().getHours() + 1);
+  const choices = accounts
+    .filter((a) => !edit || a.key === edit.account)
+    .sort((a, b) => Number(b.key === account) - Number(a.key === account));
+  const { zone, local, instant, start, when, key: dateKey } = useClock();
+  const now = Date.now();
+  const morning = instant(dayKey(day) + "T10:00");
+  const date = morning <= now && dayKey(day) === dateKey(now) ? now + 3600000 : morning;
   const latestId = (v: SocialVideo, key: string) => history.find((p) => p.account === key && p.versionId === v.versionId)?.id ?? null;
   function nextOpening(key: string) {
     const saved = schedules?.find((s) => s.account === key);
     if (!saved) return;
     const occupied = occupiedMinutes(pending, key, edit?.id);
-    return openings(saved, Math.max(Date.now() + 1, +new Date(day).setHours(0, 0, 0, 0)), 1, occupied)[0];
+    return openings(saved, Math.max(Date.now() + 1, start(dayKey(day))), 1, occupied)[0];
   }
   const base = (v: SocialVideo, key: string): Draft => {
     const at = initialAt ?? nextOpening(key);
-    return { selected: true, instant: at, at: local(at ? new Date(at) : date), caption: v.caption, previous: latestId(v, key) };
+    return { selected: true, instant: at, at: local(at ?? date), caption: v.caption, previous: latestId(v, key) };
   };
   // Preserve every cut's edits independently, including unchecked destinations.
   const [drafts, setDrafts] = useState<Record<string, Record<string, Draft>>>(() => {
@@ -86,7 +89,7 @@ export function PostComposer({
         [selected]: {
           [edit.account]: {
             selected: true,
-            at: local(new Date(edit.at)),
+            at: local(edit.at),
             instant: edit.at,
             previous: latestId(video, edit.account),
             ...(!startLater && edit.revision && { pending: { action: "replace" as const, revisions: [edit.revision] } }),
@@ -116,7 +119,8 @@ export function PostComposer({
   }
   const keys = Object.keys(current).filter((key) => current[key]?.selected);
   const unavailable = keys.some((key) => !choices.some((a) => a.key === key));
-  const waiting = (key: string) => pending.filter((p) => p.account === key && p.versionId === video?.versionId && (!later || p.id !== edit?.id));
+  const waiting = (key: string) =>
+    pending.filter((p) => p.account === key && p.versionId === video?.versionId && (!later || p.id !== edit?.id));
   const attempts = (key: string) =>
     history.filter((p) => p.account === key && (p.versionId ? p.versionId === video?.versionId : p.itemId === video?.itemId));
   const conflict = (key: string) => {
@@ -145,13 +149,17 @@ export function PostComposer({
             const { trial, caption, pending, retry, previous } = current[key]!;
             destinations[key] = { trial, caption, pending, previous, retry, reviewedTitle: titleFor(key, caption) };
           }
-          const view = await publishItem(video.libraryId, video.pieceId, video.itemId, { accounts: keys, versionId: video.versionId, destinations });
+          const view = await publishItem(video.libraryId, video.pieceId, video.itemId, {
+            accounts: keys,
+            versionId: video.versionId,
+            destinations,
+          });
           return { at: Date.now(), view };
         }
         const plans = keys.map((key): Plan => {
           const draft = current[key]!;
-          const at = new Date(draft.instant ?? draft.at);
-          if (!Number.isFinite(at.getTime()) || local(at) !== draft.at || at.getTime() <= Date.now())
+          const at = new Date(draft.instant ?? instant(draft.at));
+          if (!Number.isFinite(at.getTime()) || local(+at) !== draft.at || at.getTime() <= Date.now())
             throw new Error("Choose a future time in " + zone + ".");
           return {
             account: key,
@@ -181,7 +189,16 @@ export function PostComposer({
         : keys.length > 1
           ? "Publish " + keys.length + " posts"
           : "Publish now";
-  const filtered = videos.filter((v) => keyOf(v) === selected || (v.title + " " + v.label).toLowerCase().includes(search.trim().toLowerCase()));
+  function choose(cut: SocialVideo) {
+    const next = keyOf(cut);
+    const destination = choices.find((a) => a.key === account && !blocked(a));
+    if (destination && !drafts[next] && !trial) setDrafts((all) => ({ ...all, [next]: { [destination.key]: base(cut, destination.key) } }));
+    setSelected(next);
+    setChoosing(false);
+    setSearch("");
+  }
+  const picking = !fixed && !edit && (choosing || !video);
+  const filtered = videos.filter((v) => (v.title + " " + v.label).toLowerCase().includes(search.trim().toLowerCase()));
   return (
     <Dialog
       open
@@ -190,7 +207,7 @@ export function PostComposer({
       }}
     >
       <DialogContent
-        className="flex max-h-[92dvh] min-w-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-xl"
+        className="flex max-h-[92dvh] min-w-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-4xl"
         onCloseAutoFocus={(e) => {
           if (opener.current instanceof HTMLElement && opener.current.isConnected) {
             e.preventDefault();
@@ -198,150 +215,195 @@ export function PostComposer({
           }
         }}
       >
-        <div className="space-y-1 border-b px-4 py-3 sm:px-5">
+        <div className="shrink-0 space-y-1 border-b pl-5 pr-12 py-4">
           <DialogTitle>{edit && later ? "Edit schedule" : later ? "Schedule a Reel or Short" : "Publish a Reel or Short"}</DialogTitle>
           <DialogDescription>
-            {later ? "Times in " + zone + ". Keep the server running at publish time." : "Each video goes live after processing."}
+            {picking
+              ? "Choose a video from Finals."
+              : later
+                ? "Publish times in " + zone.replaceAll("_", " ")
+                : "Each video goes live after processing."}
           </DialogDescription>
         </div>
         <div className="min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5">
-          <fieldset className="min-w-0 space-y-4" disabled={save.busy}>
-            {!fixed && !edit && (
-              <div className="space-y-2">
-                {videos.length > 8 && (
-                  <input
-                    type="search"
-                    value={search}
-                    className={input}
-                    placeholder="Find a video or cut"
-                    aria-label="Find a video or cut"
-                    onChange={(e) => setSearch(e.target.value)}
-                  />
-                )}
-                <select
-                  aria-label="Finals video"
+          {selected && !video && <Alert error="This video changed. Review the current version in Finals." />}
+          {picking ? (
+            <div className="space-y-3">
+              <div className="flex items-center gap-2">
+                <input
+                  type="search"
+                  value={search}
                   className={input}
-                  value={selected}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    const cut = videos.find((v) => keyOf(v) === next);
-                    const destination = choices.find((a) => a.key === account && !blocked(a));
-                    if (cut && destination && !drafts[next] && !trial) {
-                      setDrafts((all) => ({ ...all, [next]: { [destination.key]: base(cut, destination.key) } }));
-                    }
-                    setSelected(next);
-                    setPreview(false);
-                  }}
-                >
-                  <option value="">Choose a version</option>
-                  {filtered.map((v) => (
-                    <option key={v.itemId} value={keyOf(v)}>
-                      {v.title} · {v.label}
-                      {v.winner ? " · Winner" : ""}
-                    </option>
-                  ))}
-                </select>
-                {!videos.length && (
-                  <a className="text-sm underline" href="/finals">
-                    Add a video in Finals
-                  </a>
+                  placeholder="Search videos and versions"
+                  aria-label="Find a video or cut"
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+                {video && (
+                  <Button variant="outline" onClick={() => setChoosing(false)}>
+                    Back
+                  </Button>
                 )}
               </div>
-            )}
-            {selected && !video && <Alert error="This video changed. Review the current version in Finals." />}
-            {video && (
-              <div className="space-y-2">
-                <button
-                  type="button"
-                  className="flex w-full items-center gap-3 text-left text-sm"
-                  aria-expanded={preview}
-                  onClick={() => setPreview(!preview)}
+              {!videos.length ? (
+                <a className="text-sm underline" href="/finals">
+                  Add a video in Finals
+                </a>
+              ) : !filtered.length ? (
+                <p className={muted} role="status">
+                  No videos match this search.
+                </p>
+              ) : (
+                <div
+                  role="group"
+                  aria-label="Finals video"
+                  className="grid max-h-[56dvh] grid-cols-2 gap-3 overflow-y-auto p-1 sm:grid-cols-3 md:grid-cols-4"
                 >
-                  <img
-                    key={video.versionId}
-                    alt=""
-                    onError={(e) => {
-                      e.currentTarget.hidden = true;
-                    }}
-                    className="h-16 w-12 shrink-0 rounded-md bg-muted object-cover"
-                    src={"/api/library/media/" + encodeURIComponent(video.versionId) + "/thumb"}
-                  />
-                  <span className="min-w-0 flex-1 break-words">
-                    <strong className="block">{video.title}</strong>
-                    {video.label}
-                  </span>
-                  <span className="flex items-center gap-1 text-xs underline">
-                    {preview ? <ChevronDown size={14} /> : <Play size={14} />}
-                    {preview ? "Hide" : "Review"}
-                  </span>
-                </button>
-                {preview && (
+                  {filtered.map((v) => (
+                    <button
+                      type="button"
+                      key={keyOf(v)}
+                      data-video-choice
+                      aria-pressed={keyOf(v) === selected}
+                      onClick={() => choose(v)}
+                      className="min-w-0 overflow-hidden rounded-xl border text-left hover:border-violet-500 aria-pressed:ring-2 aria-pressed:ring-violet-500"
+                    >
+                      <span className="relative block aspect-[4/3] bg-muted">
+                        <img alt="" loading="lazy" className="size-full object-contain" src={thumb(v.versionId)} />
+                        {!!v.winner && (
+                          <span className="absolute bottom-2 left-2 rounded-full bg-black/80 px-2 py-1 text-xs font-medium text-white">
+                            Winner
+                          </span>
+                        )}
+                      </span>
+                      <span className="block p-2.5">
+                        <span className="block break-words text-sm font-medium">{v.label.replace(/\.(mov|mp4|webm|m4v)$/i, "")}</span>
+                        <span className="block truncate text-xs text-muted-foreground">{v.title}</span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : (
+            <fieldset className="grid min-w-0 items-start gap-5 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]" disabled={save.busy}>
+              {video && (
+                <div className="min-w-0 space-y-3 md:sticky md:top-0">
                   <video
                     key={video.versionId}
+                    poster={thumb(video.versionId)}
                     aria-label={video.label}
                     src={"/api/library/media/" + encodeURIComponent(video.versionId) + "/play"}
                     controls
                     playsInline
-                    className="max-h-72 w-full rounded-lg bg-black"
+                    preload="metadata"
+                    className="mx-auto block max-h-[32dvh] w-full rounded-xl bg-black object-contain md:max-h-[53dvh]"
                   />
+                  <div className="flex items-center gap-2">
+                    <div className="min-w-0 flex-1 text-sm">
+                      <strong className="block break-words">{video.label.replace(/\.(mov|mp4|webm|m4v)$/i, "")}</strong>
+                      <span className="block break-words text-xs text-muted-foreground">{video.title}</span>
+                    </div>
+                    {!fixed && !edit && (
+                      <Button variant="outline" size="sm" onClick={() => setChoosing(true)}>
+                        Change video
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              )}
+              <div className="min-w-0 space-y-4">
+                {!edit && (
+                  <div role="group" aria-label="Posting time" className="flex gap-1 rounded-lg bg-muted p-1">
+                    {[false, true].map((value) => (
+                      <Button
+                        key={String(value)}
+                        type="button"
+                        size="sm"
+                        className="flex-1"
+                        aria-pressed={later === value}
+                        variant={later === value ? "outline" : "ghost"}
+                        onClick={() => setLater(value)}
+                      >
+                        {value ? "Schedule" : "Now"}
+                      </Button>
+                    ))}
+                  </div>
                 )}
-              </div>
-            )}
-            {!edit && (
-              <div role="group" aria-label="Posting time" className="flex gap-1 rounded-lg bg-muted p-1">
-                {[false, true].map((value) => (
-                  <Button
-                    key={String(value)}
-                    type="button"
-                    size="sm"
-                    className="flex-1"
-                    aria-pressed={later === value}
-                    variant={later === value ? "outline" : "ghost"}
-                    onClick={() => setLater(value)}
-                  >
-                    {value ? "Schedule" : "Now"}
-                  </Button>
-                ))}
-              </div>
-            )}
-            {unavailable && <Alert error="An account was disconnected. Close and reopen to choose accounts again." />}
-            {choices.map((a) => {
-              const d = current[a.key];
-              const name = destinationName(a);
-              const last = attempts(a.key)[0];
-              const list = waiting(a.key);
-              const uncertain = last?.state === "unconfirmed";
-              return (
-                <div key={a.key} className={"min-w-0 space-y-3 rounded-xl border p-3 " + (d?.selected ? "border-violet-500/60" : "")}>
-                  <label className="flex items-center gap-2.5 break-words text-sm font-medium">
-                    <input
-                      type="checkbox"
-                      className="size-4 shrink-0 accent-violet-600"
-                      disabled={!!edit || !video || (blocked(a) && !d?.selected)}
-                      checked={!!d?.selected}
-                      onChange={(e) =>
-                        change(a.key, {
-                          selected: e.target.checked,
-                          ...(!d && trial && a.platform === "instagram" ? { trial: "manual" as const } : {}),
-                        })
-                      }
-                    />
-                    <span className="min-w-0">
-                      {name}
-                      <span className="block text-xs font-normal text-muted-foreground">{a.workspace}</span>
-                    </span>
-                  </label>
-                  {a.publishingCheckFailed && <p className={muted}>Last check failed. Using previously verified Page access.</p>}
-                  {(blocked(a) || (d?.selected && !a.publishingPermission)) && (
-                    <p className={muted} role="alert">
-                      {blocked(a) ? "Publishing permission is missing or expired. " : "Publishing permission hasn’t been verified. "}
-                      <a className="underline" href="/settings/connectors">
-                        Sign in again
-                      </a>
-                    </p>
-                  )}
-                  {d?.selected && (
-                    <>
+                {unavailable && <Alert error="An account was disconnected. Close and reopen to choose accounts again." />}
+                <div role="group" aria-label="Post to" className="space-y-2">
+                  <h3 className="text-sm font-medium">Post to</h3>
+                  <div className="flex flex-wrap gap-2">
+                    {choices.map((a) => {
+                      const d = current[a.key];
+                      return (
+                        <label
+                          key={a.key}
+                          className={
+                            "flex min-w-0 items-center gap-2 rounded-lg border px-3 py-2 text-sm " +
+                            (d?.selected
+                              ? "border-violet-500 bg-violet-500/5"
+                              : blocked(a)
+                                ? "opacity-60"
+                                : "cursor-pointer hover:bg-muted")
+                          }
+                        >
+                          <PlatformMark platform={a.platform} />
+                          <span className="min-w-0">
+                            <span className="block truncate font-medium">
+                              {a.platform === "youtube" ? "YouTube Shorts" : a.platform === "instagram" ? "Instagram" : "Facebook"}
+                            </span>
+                            <span className="block truncate text-xs text-muted-foreground">@{a.handle}</span>
+                          </span>
+                          <input
+                            type="checkbox"
+                            aria-label={destinationName(a)}
+                            className="size-4 shrink-0 accent-violet-600"
+                            disabled={!!edit || !video || (blocked(a) && !d?.selected)}
+                            checked={!!d?.selected}
+                            onChange={(e) =>
+                              change(a.key, {
+                                selected: e.target.checked,
+                                ...(!d && trial && a.platform === "instagram" ? { trial: "manual" as const } : {}),
+                              })
+                            }
+                          />
+                        </label>
+                      );
+                    })}
+                  </div>
+                  {choices
+                    .filter((a) => blocked(a))
+                    .map((a) => (
+                      <p key={a.key} className="text-xs text-muted-foreground">
+                        {destinationName(a)} ·{" "}
+                        <a className="underline" href="/settings/connectors">
+                          Sign in again to publish
+                        </a>
+                      </p>
+                    ))}
+                </div>
+                {choices.map((a) => {
+                  const d = current[a.key];
+                  const name = destinationName(a);
+                  const last = attempts(a.key)[0];
+                  const list = waiting(a.key);
+                  const uncertain = last?.state === "unconfirmed";
+                  if (!d?.selected) return null;
+                  return (
+                    <div key={a.key} className="min-w-0 space-y-3 rounded-xl border p-4">
+                      <h3 className="flex items-center gap-2 break-all text-sm font-semibold">
+                        <PlatformMark platform={a.platform} />
+                        {name}
+                      </h3>
+                      {a.publishingCheckFailed && <p className={muted}>Last check failed. Using previously verified Page access.</p>}
+                      {!a.publishingPermission && (
+                        <p className={muted} role="alert">
+                          Publishing permission hasn’t been verified.{" "}
+                          <a className="underline" href="/settings/connectors">
+                            Sign in again
+                          </a>
+                        </p>
+                      )}
                       {a.platform === "instagram" && (
                         <label className="block text-sm">
                           Audience
@@ -369,11 +431,15 @@ export function PostComposer({
                         <textarea
                           aria-label={"Post description for " + name}
                           className={input}
-                          rows={3}
+                          rows={6}
                           value={d.caption}
                           onChange={(e) => change(a.key, { caption: e.target.value })}
                         />
-                        <span className={"block text-right text-xs " + (d.caption.length > POST_LIMIT ? "text-red-500" : "text-muted-foreground")}>
+                        <span
+                          className={
+                            "block text-right text-xs " + (d.caption.length > POST_LIMIT ? "text-red-500" : "text-muted-foreground")
+                          }
+                        >
                           {d.caption.length} / {POST_LIMIT}
                         </span>
                       </label>
@@ -381,12 +447,18 @@ export function PostComposer({
                         <p className={muted}>
                           <strong>YouTube title · {shortTitle(d.caption, video?.label ?? "")}</strong>
                           <span className="block">
-                            The first line also becomes the title, up to 100 characters. Use a square or vertical video up to three minutes long.
+                            The first line also becomes the title, up to 100 characters. Use a square or vertical video up to three minutes
+                            long.
                           </span>
                         </p>
                       )}
                       {video && (
-                        <DescriptionDraft video={video} account={a.key} caption={d.caption} apply={(caption) => change(a.key, { caption })} />
+                        <DescriptionDraft
+                          video={video}
+                          account={a.key}
+                          caption={d.caption}
+                          apply={(caption) => change(a.key, { caption })}
+                        />
                       )}
                       {later && schedules?.some((s) => s.account === a.key && s.slots.length > 0) && (
                         <Button
@@ -394,14 +466,14 @@ export function PostComposer({
                           variant="outline"
                           onClick={() => {
                             const at = nextOpening(a.key);
-                            if (at) change(a.key, { at: local(new Date(at)), instant: at });
+                            if (at) change(a.key, { at: local(at), instant: at });
                           }}
                         >
                           Use next opening
                         </Button>
                       )}
                       {later && (
-                        <div className="grid min-w-0 gap-2 text-sm sm:grid-cols-2">
+                        <div className="grid min-w-0 gap-3 text-sm sm:grid-cols-2 md:grid-cols-1 lg:grid-cols-2">
                           <label className="min-w-0">
                             Publish time
                             <input
@@ -459,18 +531,22 @@ export function PostComposer({
                           )}
                         </div>
                       )}
-                      {!later && video && (!d.pending || !!list.length) && d.previous !== latestId(video, a.key) && last?.state !== "running" && (
-                        <div role="alert" className="text-sm">
-                          The posting history changed. Check the account before posting again.{" "}
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => change(a.key, { previous: latestId(video, a.key), retry: undefined, pending: undefined })}
-                          >
-                            I checked the account
-                          </Button>
-                        </div>
-                      )}
+                      {!later &&
+                        video &&
+                        (!d.pending || !!list.length) &&
+                        d.previous !== latestId(video, a.key) &&
+                        last?.state !== "running" && (
+                          <div role="alert" className="text-sm">
+                            The posting history changed. Check the account before posting again.{" "}
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => change(a.key, { previous: latestId(video, a.key), retry: undefined, pending: undefined })}
+                            >
+                              I checked the account
+                            </Button>
+                          </div>
+                        )}
                       {last?.state === "running" && <p role="status">Already publishing</p>}
                       {uncertain && (
                         <div role="alert" className="space-y-1 text-sm">
@@ -485,37 +561,39 @@ export function PostComposer({
                           </label>
                         </div>
                       )}
-                    </>
-                  )}
-                </div>
-              );
-            })}
-            {!choices.length && (
-              <a className="text-sm underline" href="/settings/connectors">
-                Connect Instagram, Facebook or YouTube
-              </a>
-            )}
-          </fieldset>
+                    </div>
+                  );
+                })}
+                {!choices.length && (
+                  <a className="text-sm underline" href="/settings/connectors">
+                    Connect Instagram, Facebook or YouTube
+                  </a>
+                )}
+              </div>
+            </fieldset>
+          )}
         </div>
-        <div className="space-y-2 border-t bg-background px-4 py-3 sm:px-5">
+        <div className="shrink-0 space-y-2 border-t bg-background px-4 py-3 sm:px-5">
           <Alert error={save.error} />
           <div className="flex justify-end gap-2">
             <Button variant="outline" disabled={save.busy} onClick={() => close()}>
               Cancel
             </Button>
-            <Button
-              disabled={
-                save.busy ||
-                !video ||
-                !keys.length ||
-                unavailable ||
-                keys.some(conflict) ||
-                choices.some((a) => blocked(a) && current[a.key]?.selected)
-              }
-              onClick={submit}
-            >
-              {save.busy ? "Saving…" : action}
-            </Button>
+            {!picking && (
+              <Button
+                disabled={
+                  save.busy ||
+                  !video ||
+                  !keys.length ||
+                  unavailable ||
+                  keys.some(conflict) ||
+                  choices.some((a) => blocked(a) && current[a.key]?.selected)
+                }
+                onClick={submit}
+              >
+                {save.busy ? "Saving…" : action}
+              </Button>
+            )}
           </div>
         </div>
       </DialogContent>

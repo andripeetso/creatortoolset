@@ -1,19 +1,30 @@
 import { useEffect, useMemo, useState } from "react";
-import { Clock3, Plus, X } from "lucide-react";
+import { Plus, X } from "lucide-react";
 import { occupiedMinutes, openings, type PostingTimes, type WeeklySlot } from "@contracts/posting-times";
 import { Button } from "@/components/ui/button";
 import { undoRevision } from "@/lib/undo";
-import { Alert, card, input, muted, social, useAction, type Panel } from "./shared";
+import { ZonePicker, useClock } from "./PublisherClock";
+import { Alert, card, muted, social, useAction, type Panel } from "./shared";
 
-const local = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const panel = card + " dark:bg-zinc-900 dark:border-zinc-700";
 const days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const week = [1, 2, 3, 4, 5, 6, 0];
-const zones = Intl.supportedValuesOf?.("timeZone") ?? [];
+
 const saveTimes = (s: PostingTimes) => social<{ revision: string }>("/times", s);
 
-export function PostingEditor({ home, account, editable, refresh, suggestion, clear }: Panel & { suggestion?: WeeklySlot[]; clear: () => void }) {
-  const stored = home.schedules?.find((s) => s.account === account) ?? { account, timezone: local, slots: [], revision: "" };
-  const [edits, setDraft] = useState<PostingTimes | undefined>(() => (suggestion ? { ...stored, timezone: local, slots: suggestion } : undefined));
+export function PostingEditor({
+  home,
+  account,
+  editable,
+  refresh,
+  suggestion,
+  clear,
+}: Panel & { suggestion?: WeeklySlot[]; clear: () => void }) {
+  const { zone } = useClock();
+  const stored = home.schedules?.find((s) => s.account === account) ?? { account, timezone: zone, slots: [], revision: "" };
+  const [edits, setDraft] = useState<PostingTimes | undefined>(() =>
+    suggestion ? { ...stored, timezone: zone, slots: suggestion } : undefined,
+  );
   const draft = edits ?? stored;
   const [tick, advance] = useState(0);
   const [daysToAdd, choose] = useState(week.slice(0, 5));
@@ -27,7 +38,9 @@ export function PostingEditor({ home, account, editable, refresh, suggestion, cl
     const timer = setTimeout(() => advance((t) => t + 1), Math.min(2147483647, Math.max(1, first - Date.now())));
     return () => clearTimeout(timer);
   }, [first, tick]);
-  const additions = daysToAdd.filter((weekday) => !slots.some((s) => s.weekday === weekday && s.time === time)).map((weekday) => ({ weekday, time }));
+  const additions = daysToAdd
+    .filter((weekday) => !slots.some((s) => s.weekday === weekday && s.time === time))
+    .map((weekday) => ({ weekday, time }));
   const changed = timezone !== stored.timezone || JSON.stringify(slots) !== JSON.stringify(stored.slots);
   function submit() {
     if (!editable || save.busy || !changed) return;
@@ -46,38 +59,34 @@ export function PostingEditor({ home, account, editable, refresh, suggestion, cl
     );
   }
   return (
-    <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(16rem,1fr)]">
-      <section className={card}>
+    <div className="mx-auto grid max-w-6xl items-start gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(16rem,1fr)]">
+      <section className={panel + " !space-y-5"}>
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="font-medium">Weekly schedule</h2>
-          <select
-            aria-label="Time zone"
-            className={input + " w-auto max-w-full"}
-            disabled={!editable || save.busy}
-            value={timezone}
-            onChange={(e) => setDraft({ ...draft, timezone: e.target.value })}
-          >
-            {[...new Set([local, "UTC", timezone, ...zones])].map((t) => (
-              <option key={t} value={t}>
-                {t.replaceAll("_", " ")}
-              </option>
-            ))}
-          </select>
+          <h2 className="font-semibold">Weekly posting times</h2>
+          <div className="flex max-w-full flex-wrap items-center gap-2">
+            <span className={muted}>Time zone</span>
+            <ZonePicker disabled={!editable || save.busy} value={timezone} onChange={(timezone) => setDraft({ ...draft, timezone })} />
+          </div>
         </div>
-        <p className={muted}>New posts can use these times. Saving leaves the current queue unchanged.</p>
+        <p className={muted}>
+          Optional times for this account. Plan a series or ask the Assistant to fill the next openings. Saving times alone never publishes
+          or moves a post.
+        </p>
         {suggestion && (
           <p role="status" className="rounded-lg bg-violet-500/10 p-3 text-sm">
             Review the suggested week from Insights. Saving replaces the weekly schedule for this account.
           </p>
         )}
         {editable && (
-          <fieldset disabled={save.busy} className="space-y-3 rounded-lg bg-muted/50 p-3">
+          <fieldset disabled={save.busy} className="space-y-3 rounded-xl bg-muted/60 p-4">
+            <p className="text-sm font-medium">Repeat on</p>
             <div className="flex flex-wrap gap-1">
               {week.map((d) => (
                 <Button
                   key={d}
                   size="sm"
-                  variant={daysToAdd.includes(d) ? "default" : "outline"}
+                  variant="outline"
+                  className="aria-pressed:bg-foreground aria-pressed:text-background aria-pressed:border-foreground"
                   aria-pressed={daysToAdd.includes(d)}
                   aria-label={days[d]}
                   onClick={() => choose(daysToAdd.includes(d) ? daysToAdd.filter((day) => day !== d) : [...daysToAdd, d])}
@@ -90,7 +99,13 @@ export function PostingEditor({ home, account, editable, refresh, suggestion, cl
               </Button>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <input className={input + " w-auto"} type="time" aria-label="Posting time" value={time} onChange={(e) => setTime(e.target.value)} />
+              <input
+                className="h-9 w-32 rounded-md border bg-background px-3 text-sm tabular-nums"
+                type="time"
+                aria-label="Posting time"
+                value={time}
+                onChange={(e) => setTime(e.target.value)}
+              />
               <Button
                 size="sm"
                 variant="outline"
@@ -100,39 +115,62 @@ export function PostingEditor({ home, account, editable, refresh, suggestion, cl
                 <Plus />
                 Add time
               </Button>
+              <span role="status" className={muted}>
+                {!time
+                  ? "Choose a time."
+                  : !daysToAdd.length
+                    ? "Choose a day."
+                    : !additions.length
+                      ? "Already added."
+                      : additions.length + " " + (additions.length === 1 ? "day" : "days") + " to add"}
+              </span>
             </div>
           </fieldset>
         )}
-        <div className="divide-y">
-          {week.map((d) => {
-            const rows = slots.filter((s) => s.weekday === d).sort((a, b) => a.time.localeCompare(b.time));
-            return (
-              <div key={d} className="flex min-h-12 items-center gap-2 py-2 text-sm">
-                <span className="w-24 shrink-0 font-medium">{days[d]}</span>
-                <div className="flex flex-wrap gap-2">
-                  {!rows.length && <span className="text-muted-foreground">Off</span>}
-                  {rows.map((s) => (
-                    <span key={s.time} className="flex items-center gap-1 rounded-md bg-violet-500/10 px-2 py-1 tabular-nums">
-                      {s.time}
-                      {editable && (
-                        <button
-                          disabled={save.busy}
-                          aria-label={"Remove " + days[d] + " " + s.time}
-                          className="p-1 hover:text-destructive"
-                          onClick={() => setDraft({ ...draft, slots: slots.filter((slot) => slot !== s) })}
-                        >
-                          <X size={14} />
-                        </button>
-                      )}
-                    </span>
-                  ))}
+        {slots.length > 0 ? (
+          <div className="divide-y">
+            <h3 className="pb-2 text-sm font-medium">
+              {slots.length} {slots.length === 1 ? "time" : "times"} each week
+              {changed && <span className="ml-2 font-normal text-muted-foreground">Unsaved</span>}
+            </h3>
+            {week.map((d) => {
+              const rows = slots.filter((s) => s.weekday === d).sort((a, b) => a.time.localeCompare(b.time));
+              return (
+                <div key={d} className="flex min-h-12 items-center gap-2 py-2 text-sm">
+                  <span className="w-24 shrink-0 font-medium">{days[d]}</span>
+                  <div className="flex flex-wrap gap-2">
+                    {!rows.length && <span className="text-muted-foreground">Off</span>}
+                    {rows.map((s) => (
+                      <span key={s.time} className="flex items-center gap-1 rounded-md bg-violet-500/10 px-2 py-1 tabular-nums">
+                        {s.time}
+                        {editable && (
+                          <button
+                            disabled={save.busy}
+                            aria-label={"Remove " + days[d] + " " + s.time}
+                            className="p-1 hover:text-destructive"
+                            onClick={() => setDraft({ ...draft, slots: slots.filter((slot) => slot !== s) })}
+                          >
+                            <X size={14} />
+                          </button>
+                        )}
+                      </span>
+                    ))}
+                  </div>
                 </div>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+        ) : (
+          <p className={muted}>
+            {changed ? "Save to clear all weekly times." : "No weekly times set. You can always pick a date and time for each post."}
+          </p>
+        )}
         <Alert
-          error={draft.revision !== stored.revision ? "Posting times changed elsewhere. Discard your edits to load the latest schedule." : save.error}
+          error={
+            draft.revision !== stored.revision
+              ? "Posting times changed elsewhere. Discard your edits to load the latest schedule."
+              : save.error
+          }
         />
         {editable && (
           <div className="flex justify-end gap-2">
@@ -152,19 +190,19 @@ export function PostingEditor({ home, account, editable, refresh, suggestion, cl
           </div>
         )}
       </section>
-      <aside className={card}>
-        <h2 className="flex items-center gap-2 font-medium">
-          <Clock3 size={16} />
-          Next openings
-        </h2>
+      <aside className={panel}>
+        <h2 className="flex items-center gap-2 font-medium">{slots.length ? "Next openings" : "When to use this"}</h2>
         <p className={muted}>
           {slots.length
             ? "Skips times already in the queue. Shown in " + timezone.replaceAll("_", " ") + "."
-            : "Add a time above to see the next available dates."}
+            : "For two videos a day, add 08:00 and 18:00 for every day. A series of eight videos can then fill four days if those times are free."}
         </p>
+        {changed && !!slots.length && <p className="text-xs text-muted-foreground">Preview of your unsaved changes</p>}
         {next.map((at) => (
-          <div className="flex justify-between text-sm" key={at}>
-            <span>{new Date(at).toLocaleDateString(undefined, { timeZone: timezone, weekday: "short", month: "short", day: "numeric" })}</span>
+          <div className="flex justify-between border-t pt-3 text-sm" key={at}>
+            <span>
+              {new Date(at).toLocaleDateString(undefined, { timeZone: timezone, weekday: "short", month: "short", day: "numeric" })}
+            </span>
             <strong className="font-medium tabular-nums">
               {new Date(at).toLocaleTimeString(undefined, { timeZone: timezone, timeStyle: "short" })}
             </strong>

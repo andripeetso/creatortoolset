@@ -73,6 +73,14 @@ export interface SocialHome {
   posts: CalendarPost[];
   rules: ReplyRule[];
 }
+export interface GridPost {
+  id: string;
+  at: number;
+  title: string;
+  cover?: string;
+  url: string;
+  shared?: boolean;
+}
 export interface RecentPost {
   id: string;
   title: string;

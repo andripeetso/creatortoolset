@@ -1,3 +1,4 @@
+import { useClock, localZone, publisherClock, zoneName } from "./PublisherClock";
 import { useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { Link } from "react-router";
 import { ChevronLeft, ChevronRight, Clock3, Plus } from "lucide-react";
@@ -5,8 +6,8 @@ import { occupiedMinutes, slotsBetween, type PostingTimes } from "@contracts/pos
 import { destinationName, type CalendarPost } from "@contracts/social";
 import type { PublishAccount } from "@contracts/publish";
 import { Button } from "@/components/ui/button";
-import { dayKey, needsAttention, postsByDay, status, thumb, time, zone } from "./planning";
-import { muted, when } from "./shared";
+import { dayKey, needsAttention, postsByDay, status, thumb } from "./planning";
+import { muted } from "./shared";
 
 export const network = (name: string) => (name === "instagram" ? "IG" : name === "facebook" ? "FB" : "YT");
 const shift = (date: Date, offset: number) => new Date(date.getFullYear(), date.getMonth(), date.getDate() + offset);
@@ -18,14 +19,11 @@ export function weekOf(day: Date) {
 }
 
 // A day drop keeps wall-clock time. A slot drop uses its exact instant, even in a repeated hour.
-export function dropTime(post: CalendarPost, date: Date, at?: number) {
+export function dropTime(post: CalendarPost, date: Date, at?: number, clock = publisherClock(localZone)) {
   if (at !== undefined) return at;
-  const original = new Date(post.at);
-  if (dayKey(original) === dayKey(date)) return post.at;
-  const moved = new Date(date);
-  moved.setHours(original.getHours(), original.getMinutes(), original.getSeconds(), original.getMilliseconds());
-  if (dayKey(moved) !== dayKey(date) || time(moved) !== time(original)) return null;
-  return +moved;
+  if (clock.key(post.at) === dayKey(date)) return post.at;
+  const moved = clock.instant(dayKey(date) + "T" + clock.time(post.at));
+  return Number.isFinite(moved) ? moved + (post.at % 60000) : null;
 }
 
 type Slot = { account: PublishAccount; at: number };
@@ -44,11 +42,16 @@ type Props = {
 };
 
 export function Week({ day, setDay, posts, accounts, schedules, editable, disabled, actions, onSelect, onNew, onMove }: Props) {
+  const clock = useClock();
+  const { when } = clock;
   const days = weekOf(day);
-  const from = +days[0]!;
-  const until = +shift(days[6]!, 1);
+  const from = clock.start(dayKey(days[0]!));
+  const until = clock.start(dayKey(shift(days[6]!, 1)));
   const now = Date.now();
-  const byDay = postsByDay(posts.filter((p) => p.at >= from && p.at < until));
+  const byDay = postsByDay(
+    posts.filter((p) => p.at >= from && p.at < until),
+    clock.key,
+  );
   const open = new Map<string, Slot[]>();
   for (const schedule of schedules) {
     const account = accounts.find((a) => a.key === schedule.account);
@@ -56,7 +59,7 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
     const occupied = occupiedMinutes(posts, account.key);
     for (const at of slotsBetween(schedule, Math.max(from, now + 1), until)) {
       if (occupied.has(Math.floor(at / 60000))) continue;
-      const key = dayKey(new Date(at));
+      const key = clock.key(at);
       if (!open.has(key)) open.set(key, []);
       open.get(key)!.push({ at, account });
     }
@@ -93,7 +96,7 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
         e.preventDefault();
         e.stopPropagation();
         clear();
-        if (allowed) onMove(drag, dropTime(drag, date, slot?.at));
+        if (allowed) onMove(drag, dropTime(drag, date, slot?.at, clock));
       },
     };
   }
@@ -108,16 +111,19 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
         <Button variant="ghost" size="icon-sm" disabled={disabled} aria-label="Next week" onClick={() => setDay(shift(day, 7))}>
           <ChevronRight />
         </Button>
-        <Button variant="outline" size="sm" disabled={disabled} onClick={() => setDay(new Date())}>
+        <Button variant="outline" size="sm" disabled={disabled} onClick={() => setDay(clock.day(now))}>
           Today
         </Button>
         <div className="ml-auto flex gap-2">{actions}</div>
       </div>
-      <div ref={calendar} className="relative grid grid-cols-[repeat(7,minmax(8.75rem,1fr))] divide-x overflow-x-auto rounded-xl border bg-card">
+      <div
+        ref={calendar}
+        className="relative grid grid-cols-[repeat(7,minmax(8.75rem,1fr))] divide-x overflow-x-auto rounded-xl border bg-card"
+      >
         {days.map((date) => {
           const key = dayKey(date);
-          const today = key === dayKey(new Date(now));
-          const future = +shift(date, 1) > now;
+          const today = key === clock.key(now);
+          const future = clock.start(dayKey(shift(date, 1))) > now;
           const rows = [...(byDay.get(key) ?? []), ...(open.get(key) ?? [])].sort((a, b) => a.at - b.at);
           return (
             <section
@@ -131,7 +137,9 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
             >
               <div className="flex items-center justify-between border-b pb-2">
                 <h3 className="flex items-center gap-2 text-sm">
-                  <span className={"grid size-7 place-items-center rounded-full font-semibold " + (today ? "bg-violet-600 text-white" : "")}>
+                  <span
+                    className={"grid size-7 place-items-center rounded-full font-semibold " + (today ? "bg-violet-600 text-white" : "")}
+                  >
                     {date.getDate()}
                   </span>
                   {date.toLocaleString(undefined, { weekday: "short" })}
@@ -149,7 +157,7 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
                 )}
               </div>
               {rows.map((row) => {
-                const at = time(new Date(row.at));
+                const at = clock.time(row.at);
                 if (!("id" in row)) {
                   const slot = slotKey(row.account.key, row.at);
                   return (
@@ -160,7 +168,11 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
                       aria-label={"Open slot · " + when(row.at) + " · " + destinationName(row.account)}
                       className={
                         "block w-full space-y-1 rounded-lg border border-dashed p-2 text-left text-xs text-muted-foreground enabled:hover:border-violet-500 enabled:hover:text-violet-600 " +
-                        (hover === slot ? "bg-violet-500/10 ring-2 ring-violet-500 " : drag && drag.account !== row.account.key ? "opacity-40" : "")
+                        (hover === slot
+                          ? "bg-violet-500/10 ring-2 ring-violet-500 "
+                          : drag && drag.account !== row.account.key
+                            ? "opacity-40"
+                            : "")
                       }
                       onClick={() => onNew(date, row)}
                     >
@@ -181,7 +193,9 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
                     key={row.id}
                     draggable={movable}
                     disabled={disabled}
-                    aria-label={[row.label, when(row.at), destinationName(row), row.trial && "Trial", status[row.state]].filter(Boolean).join(" · ")}
+                    aria-label={[row.label, when(row.at), destinationName(row), row.trial && "Trial", status[row.state]]
+                      .filter(Boolean)
+                      .join(" · ")}
                     onDragStart={(e) => {
                       if (!movable) {
                         e.preventDefault();
@@ -211,11 +225,15 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
                         {at}
                       </span>
                       {row.trial && (
-                        <span className="absolute bottom-1.5 left-1.5 rounded bg-violet-700 px-1.5 py-0.5 text-xs font-medium text-white">Trial</span>
+                        <span className="absolute bottom-1.5 left-1.5 rounded bg-violet-700 px-1.5 py-0.5 text-xs font-medium text-white">
+                          Trial
+                        </span>
                       )}
                     </span>
                     <span className="block space-y-1 p-2 text-xs">
-                      <span className="line-clamp-2 break-words font-semibold">{row.label.replace(/\.(mp4|mov|m4v)$/i, "") || row.title}</span>
+                      <span className="line-clamp-2 break-words font-semibold">
+                        {row.label.replace(/\.(mp4|mov|m4v)$/i, "") || row.title}
+                      </span>
                       <span className="block truncate text-muted-foreground">
                         {network(row.platform)} · @{row.handle}
                       </span>
@@ -249,7 +267,7 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
             <span>Drag to a day or open time, or select a post to edit it.</span>
           </>
         )}
-        <span className="ml-auto">{zone}</span>
+        <span className="ml-auto">{zoneName(clock.zone)}</span>
       </div>
     </section>
   );

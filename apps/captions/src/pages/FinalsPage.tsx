@@ -1,7 +1,7 @@
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
 import { toast } from "sonner";
 import { Link, UNSAFE_NavigationContext, useParams, useSearchParams } from "react-router";
-import { CalendarDays, Check, Clapperboard, Folder, GalleryHorizontalEnd, ImageOff, Layers, LayoutGrid, Megaphone, MonitorPlay, RotateCcw, Trash2, Upload, UploadCloud, X } from "lucide-react";
+import { Send, Check, Clapperboard, Folder, GalleryHorizontalEnd, ImageOff, Layers, LayoutGrid, Megaphone, MonitorPlay, RotateCcw, Trash2, Upload, UploadCloud, X } from "lucide-react";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -984,7 +984,7 @@ export default function FinalsPage() {
                 Pieces
               </Button>
               <Button asChild variant="outline" size="sm">
-                <Link to="/scheduler"><CalendarDays /> Scheduler</Link>
+                <Link to="/scheduler"><Send /> Publisher</Link>
               </Button>
               <Button size="sm" variant={trashView ? "default" : "outline"} aria-pressed={trashView} onClick={() => setTrashView(true)}>
                 Trash{trashView ? ` (${trashed.length})` : ""}

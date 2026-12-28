@@ -1,8 +1,10 @@
+import { useClock, zoneName } from "./PublisherClock";
+import { PlatformMark } from "./PlatformMark";
 import { useState, type ReactNode } from "react";
-import { ChevronDown, CircleAlert, CircleCheck, Clock3, ExternalLink, FlaskConical, Search } from "lucide-react";
+import { ChevronDown, CircleAlert, CircleCheck, Clock3, ExternalLink, Search } from "lucide-react";
 import { destinationName, type CalendarPost } from "@contracts/social";
 import { Button } from "@/components/ui/button";
-import { dayKey, needsAttention, postsByDay, status, thumb, time, zone } from "./planning";
+import { dayKey, needsAttention, postsByDay, status, thumb } from "./planning";
 import { input, muted } from "./shared";
 
 type Props = {
@@ -15,18 +17,21 @@ type Props = {
   setDay: (key: string) => void;
 };
 export function Queue({ posts, details, actions, day, setDay, older, loading }: Props) {
+  const clock = useClock();
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("All");
   const [expanded, setExpanded] = useState("");
   const [limit, setLimit] = useState(40);
   const now = Date.now();
   const week = Array.from({ length: 7 }, (_, i) => {
-    const date = new Date(now);
+    const date = clock.day(now);
     date.setDate(date.getDate() + i);
     return dayKey(date);
   });
   const needle = search.trim().toLowerCase();
-  const matching = posts.filter((p) => !needle || [p.title, p.label, p.handle, p.caption, p.platform].some((s) => s.toLowerCase().includes(needle)));
+  const matching = posts.filter(
+    (p) => !needle || [p.title, p.label, p.handle, p.caption, p.platform].some((s) => s.toLowerCase().includes(needle)),
+  );
   const checks: Record<string, (post: CalendarPost) => boolean> = {
     All: () => true,
     Upcoming: (p) => p.state === "scheduled" || p.state === "running",
@@ -35,7 +40,7 @@ export function Queue({ posts, details, actions, day, setDay, older, loading }: 
     "Needs attention": (p) => needsAttention(p, now),
   };
   const filtered = matching.filter(checks[filter]!);
-  const days = postsByDay(filtered);
+  const days = postsByDay(filtered, clock.key);
   const activeDay = week.includes(day) ? day : "";
   const visible = activeDay ? (days.get(activeDay) ?? []) : filtered;
   const sections: [string, CalendarPost[]][] = [
@@ -65,7 +70,7 @@ export function Queue({ posts, details, actions, day, setDay, older, loading }: 
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
           <span>Next 7 days</span>
-          <span>{zone}</span>
+          <span>{zoneName(clock.zone)}</span>
         </div>
         <div className="grid grid-cols-7 divide-x overflow-hidden rounded-xl border bg-card">
           {week.map((key, i) => {
@@ -92,7 +97,8 @@ export function Queue({ posts, details, actions, day, setDay, older, loading }: 
                     <span
                       key={p.id}
                       className={
-                        "size-1.5 rounded-full " + (needsAttention(p, now) ? "bg-amber-500" : p.state === "done" ? "bg-emerald-500" : "bg-violet-500")
+                        "size-1.5 rounded-full " +
+                        (needsAttention(p, now) ? "bg-amber-500" : p.state === "done" ? "bg-emerald-500" : "bg-violet-500")
                       }
                     />
                   ))}
@@ -149,7 +155,7 @@ export function Queue({ posts, details, actions, day, setDay, older, loading }: 
               </h2>
               <div className="divide-y overflow-hidden rounded-xl border bg-card">
                 {rows.slice(0, limit).map((p) => {
-                  const date = new Date(p.at);
+                  const date = clock.day(p.at);
                   const open = expanded === p.id;
                   const warning = needsAttention(p, now);
                   const Icon = warning ? CircleAlert : p.state === "done" ? CircleCheck : Clock3;
@@ -163,21 +169,26 @@ export function Queue({ posts, details, actions, day, setDay, older, loading }: 
                         >
                           <span className="hidden w-24 shrink-0 text-xs text-muted-foreground sm:block">
                             {date.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })}
-                            <span className="block text-base font-semibold tabular-nums text-foreground">{time(date)}</span>
+                            <span className="block text-base font-semibold tabular-nums text-foreground">{clock.time(p.at)}</span>
                           </span>
-                          <img alt="" loading="lazy" className="h-16 w-12 shrink-0 rounded-md bg-muted object-cover" src={thumb(p.versionId)} />
+                          <img
+                            alt=""
+                            loading="lazy"
+                            className="h-20 w-14 shrink-0 rounded-md bg-muted object-cover"
+                            src={thumb(p.versionId)}
+                          />
                           <span className="min-w-0 flex-1 space-y-1 text-sm">
                             <span className="block text-xs text-muted-foreground sm:hidden">
-                              {date.toLocaleDateString()} · {time(date)}
+                              {date.toLocaleDateString()} · {clock.time(p.at)}
                             </span>
                             <span className="block truncate font-semibold">{p.label.replace(/\.(mov|mp4|m4v)$/i, "") || p.title}</span>
                             <span className="block truncate text-xs text-muted-foreground">
+                              <PlatformMark platform={p.platform} className="mr-1 inline size-4 align-text-bottom" />
                               {destinationName(p)} · {p.title}
                             </span>
                             <span className="flex flex-wrap items-center gap-2 text-xs">
                               {p.trial && (
                                 <span className="inline-flex items-center gap-1 font-medium text-violet-700 dark:text-violet-300">
-                                  <FlaskConical size={13} />
                                   {p.trial === "manual" ? "Manual trial" : "Automatic trial"}
                                 </span>
                               )}

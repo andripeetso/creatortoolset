@@ -2,14 +2,16 @@ import { status, thumb, trialRates } from "./planning";
 import { useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
-import { Play, RefreshCw, Star } from "lucide-react";
+import { ChevronDown, Play, RefreshCw, Star } from "lucide-react";
 import type { AdReport, AdResult, Audience, CalendarPost, SocialVideo, Topic, TrialStats } from "@contracts/social";
 import { Button } from "@/components/ui/button";
 import { canChange, useMe } from "@/lib/auth";
 import { patchPieceItem } from "@/lib/library";
 import { undoable } from "@/lib/undo";
 import { createSession, sessionPath } from "@/lib/workshop";
-import { Alert, base, card, input, muted, useAction, useReport, when, type Panel } from "./shared";
+import { useClock } from "./PublisherClock";
+import { Popover, PopoverTrigger, PopoverContent } from "@/components/ui/popover";
+import { Alert, base, card, muted, useAction, useReport, type Panel } from "./shared";
 
 const explain = {
   audience: "Questions from recent comments and inbox conversations, grouped by wording. Start a draft from any idea.",
@@ -19,6 +21,7 @@ const explain = {
 
 export function Reports(props: Panel & { page: keyof typeof explain; initialPiece?: string | null }) {
   const { page, account } = props;
+  const { when } = useClock();
   const [piece, setPiece] = useState(() => props.home.videos.find((v) => v.pieceId === props.initialPiece)?.pieceId ?? "");
   const [limit, setLimit] = useState(5);
   const byVersion = new Map(props.home.videos.map((v) => [v.versionId, v.pieceId]));
@@ -53,6 +56,11 @@ export function Reports(props: Panel & { page: keyof typeof explain; initialPiec
           <RefreshCw /> {report.busy ? "Reading…" : "Refresh"}
         </Button>
       </div>
+      {report.busy && !report.data && page !== "trials" && (
+        <div role="status" className="rounded-xl border bg-muted/40 p-6 text-sm text-muted-foreground">
+          Loading {page === "ads" ? "ad results" : "audience questions"}…
+        </div>
+      )}
       <Alert error={report.error} />
       {report.checked && (
         <p className="text-xs text-muted-foreground">
@@ -111,12 +119,22 @@ function Ideas({ report }: { report: Audience }) {
           {report.comments === null ? "Comments unavailable" : report.comments + " comments"} ·{" "}
           {report.messages === null ? "Messages unavailable" : report.messages + " inbound messages"}
         </p>
-        <select aria-label="Question filter" className={input + " sm:w-auto"} value={filter} onChange={(e) => setFilter(e.target.value)}>
-          <option value="all">All questions</option>
-          <option value="recurring">Recurring questions</option>
-          <option value="comments">In comments</option>
-          <option value="messages">In messages</option>
-        </select>
+        <div role="group" aria-label="Question filter" className="flex flex-wrap gap-1 rounded-lg bg-muted/60 p-1">
+          {Object.entries({ all: "All questions", recurring: "Recurring", comments: "Comments", messages: "Messages" }).map(
+            ([key, name]) => (
+              <Button
+                key={key}
+                size="sm"
+                variant="ghost"
+                className="aria-pressed:bg-card aria-pressed:shadow-sm"
+                aria-pressed={filter === key}
+                onClick={() => setFilter(key)}
+              >
+                {name}
+              </Button>
+            ),
+          )}
+        </div>
       </div>
       <Alert error={draft.error} />
       {unavailable && !missing && <p className={card}>This source is unavailable.</p>}
@@ -182,6 +200,69 @@ function trialComparison(rows: TrialRow[], metric: Metric) {
   );
 }
 
+function ReportPicker({
+  label,
+  value,
+  choices,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  choices: [string, string][];
+  onChange: (value: string) => void;
+}) {
+  const [query, search] = useState("");
+  const [open, toggle] = useState(false);
+  const visible = choices.filter(([id, text]) => !id || text.toLowerCase().includes(query.trim().toLowerCase()));
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        toggle(next);
+        search("");
+      }}
+    >
+      <PopoverTrigger asChild>
+        <Button variant="outline" aria-label={label} value={value} className="max-w-full sm:max-w-sm">
+          {label === "Rank by" && <span className="text-muted-foreground">Rank by</span>}
+          <span className="truncate">{choices.find(([id]) => id === value)?.[1] ?? label}</span>
+          <ChevronDown />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-80 max-w-[90vw] space-y-1 p-2">
+        {label === "Piece to test" && (
+          <input
+            type="search"
+            className="w-full rounded-lg border bg-background px-3 py-2 text-sm"
+            aria-label="Find a piece"
+            placeholder="Find a piece"
+            value={query}
+            onChange={(e) => search(e.target.value)}
+          />
+        )}
+        <div className="max-h-[min(20rem,50dvh)] overflow-y-auto">
+          {visible.map(([id, title]) => (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={id === value}
+              className="block w-full rounded-md px-3 py-2 text-left text-sm hover:bg-muted aria-pressed:bg-muted aria-pressed:font-medium"
+              onClick={() => {
+                onChange(id);
+                search("");
+                toggle(false);
+              }}
+            >
+              {title}
+            </button>
+          ))}
+          {query && visible.length === 1 && <p className="p-3 text-sm text-muted-foreground">No matching pieces</p>}
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 function Trials({
   account,
   home,
@@ -192,6 +273,7 @@ function Trials({
   piece,
   setPiece,
 }: Panel & { report: TrialStats[]; visible: string[]; piece: string; setPiece: (id: string) => void }) {
+  const { when } = useClock();
   const [preview, setPreview] = useState<SocialVideo>();
   const [metric, setMetric] = useState<Metric>("views");
   const results = new Map(report.map((r) => [r.id, trialRates(r)]));
@@ -214,26 +296,8 @@ function Trials({
   return (
     <>
       <div className="flex flex-wrap gap-2">
-        <select
-          aria-label="Piece to test"
-          value={piece}
-          className={input + " sm:w-auto sm:max-w-sm"}
-          onChange={(e) => setPiece(e.target.value)}
-        >
-          <option value="">All tested pieces</option>
-          {[...pieces].map(([id, name]) => (
-            <option key={id} value={id}>
-              {name}
-            </option>
-          ))}
-        </select>
-        <select aria-label="Rank by" value={metric} className={input + " sm:w-auto"} onChange={(e) => setMetric(e.target.value as Metric)}>
-          {Object.entries(metrics).map(([k, label]) => (
-            <option key={k} value={k}>
-              Rank by {label.toLowerCase()}
-            </option>
-          ))}
-        </select>
+        <ReportPicker label="Piece to test" value={piece} choices={[["", "All tested pieces"], ...pieces]} onChange={setPiece} />
+        <ReportPicker label="Rank by" value={metric} choices={Object.entries(metrics)} onChange={(value) => setMetric(value as Metric)} />
       </div>
       <Alert error={mark.error} />
       {!groups.length && (
@@ -280,7 +344,7 @@ function Trials({
                     type="button"
                     onClick={() => setPreview(v)}
                     aria-label={"Preview first 5 seconds of " + v.label}
-                    className="group relative grid aspect-video w-full place-items-center overflow-hidden bg-neutral-800 text-white"
+                    className="group relative grid aspect-[4/3] w-full place-items-center overflow-hidden bg-neutral-800 text-white"
                   >
                     <img
                       loading="lazy"
@@ -471,38 +535,77 @@ function Ads({ report, home }: Panel & { report: AdReport }) {
   const rows = group ? byVideo(report.rows) : report.rows;
   if (!rows.length)
     return (
-      <p className={card}>
-        {report.warnings.length ? "Some ad results are unavailable." : "No ads matched this Page over the last 30 days."}
-      </p>
+      <section className="mx-auto max-w-xl space-y-2 rounded-xl border bg-card p-8 text-center dark:bg-zinc-900">
+        <h2 className="font-semibold">
+          {report.warnings.length ? "Some ad results are unavailable" : "No matching ads in the last 30 days"}
+        </h2>
+        <p className={muted}>
+          Choose another profile above or check which accounts are connected in{" "}
+          <Link className="underline" to="/settings/connectors">
+            Social accounts
+          </Link>
+          .
+        </p>
+      </section>
     );
+  const columns = ["Impressions", "Spend", "Purchases", "Cost / purchase", "Revenue", "ROAS"];
+  const totals = new Map<string, { spend: number; impressions: number; purchases: number }>();
+  for (const r of report.rows) {
+    const sum = totals.get(r.currency) ?? { spend: 0, impressions: 0, purchases: 0 };
+    sum.spend += r.spend;
+    sum.impressions += r.impressions;
+    sum.purchases += r.purchases;
+    totals.set(r.currency, sum);
+  }
   return (
     <section className={card}>
+      {[...totals].map(([currency, total]) => {
+        const money = new Intl.NumberFormat(undefined, { style: "currency", currency, currencyDisplay: "code" });
+        return (
+          <dl key={currency} className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            {Object.entries({
+              Spend: money.format(total.spend),
+              Impressions: number(total.impressions),
+              Purchases: number(total.purchases),
+              "Cost per purchase": total.purchases ? money.format(total.spend / total.purchases) : "—",
+            }).map(([name, value]) => (
+              <div key={name} className="rounded-lg bg-muted/50 p-3">
+                <dt className="text-xs text-muted-foreground">{name}</dt>
+                <dd className="mt-1 break-words font-semibold tabular-nums sm:text-xl">{value}</dd>
+              </div>
+            ))}
+          </dl>
+        );
+      })}
       <div className="flex gap-2">
-        <Button size="sm" variant={group ? "default" : "outline"} onClick={() => setGroup(true)}>
+        <Button size="sm" aria-pressed={group} variant={group ? "secondary" : "ghost"} onClick={() => setGroup(true)}>
           By creative
         </Button>
-        <Button size="sm" variant={group ? "outline" : "default"} onClick={() => setGroup(false)}>
+        <Button size="sm" aria-pressed={!group} variant={group ? "ghost" : "secondary"} onClick={() => setGroup(false)}>
           By ad
         </Button>
       </div>
       <div className="overflow-x-auto">
-        <table className="w-full text-right text-sm tabular-nums">
-          <thead className="text-muted-foreground">
+        <table className="block w-full text-left text-sm tabular-nums md:table md:text-right">
+          <thead className="sr-only text-muted-foreground md:not-sr-only">
             <tr>
-              {["Creative", "Impressions", "Spend", "Purchases", "Cost / purchase", "Revenue", "ROAS"].map((h) => (
+              {[group ? "Creative" : "Ad", ...columns].map((h) => (
                 <th className="whitespace-nowrap px-2 py-3 font-medium first:text-left" key={h}>
                   {h}
                 </th>
               ))}
             </tr>
           </thead>
-          <tbody>
+          <tbody className="block md:table-row-group">
             {rows.map((r) => {
               const post = home.posts.find((p) => p.mediaId && (p.mediaId === r.mediaId || p.mediaId === r.video));
               const money = (n: number) => n.toLocaleString(undefined, { style: "currency", currency: r.currency });
               return (
-                <tr key={r.id} className="border-t [&>td]:whitespace-nowrap [&>td]:p-2">
-                  <td className="text-left">
+                <tr key={r.id} className="grid grid-cols-2 border-t py-2 md:table-row [&>td]:p-2">
+                  <td className="col-span-2 break-words text-left md:min-w-48 md:max-w-xs">
+                    {post && (
+                      <img alt="" src={thumb(post.versionId)} className="float-left mr-3 h-14 w-10 rounded object-cover" loading="lazy" />
+                    )}
                     {post?.url ? (
                       <a className="underline" href={post.url} target="_blank" rel="noreferrer">
                         {post.title} · {post.label}
@@ -510,16 +613,21 @@ function Ads({ report, home }: Panel & { report: AdReport }) {
                     ) : (
                       r.name
                     )}
-                    <p className="text-xs text-muted-foreground">
-                      {r.account} · {r.video ? "Video " + r.video : r.mediaId || r.name}
-                    </p>
+                    <p className="text-xs text-muted-foreground">{r.account}</p>
                   </td>
-                  <td>{number(r.impressions)}</td>
-                  <td>{money(r.spend)}</td>
-                  <td>{number(r.purchases)}</td>
-                  <td>{r.purchases ? money(r.spend / r.purchases) : "—"}</td>
-                  <td>{r.value === undefined ? "—" : money(r.value)}</td>
-                  <td>{r.value !== undefined && r.spend ? (r.value / r.spend).toFixed(2) + "×" : "—"}</td>
+                  {[
+                    number(r.impressions),
+                    money(r.spend),
+                    number(r.purchases),
+                    r.purchases ? money(r.spend / r.purchases) : "—",
+                    r.value === undefined ? "—" : money(r.value),
+                    r.value !== undefined && r.spend ? (r.value / r.spend).toFixed(2) + "×" : "—",
+                  ].map((value, i) => (
+                    <td key={columns[i]} className="break-words md:whitespace-nowrap">
+                      <span className="block text-xs text-muted-foreground md:hidden">{columns[i]}</span>
+                      {value}
+                    </td>
+                  ))}
                 </tr>
               );
             })}

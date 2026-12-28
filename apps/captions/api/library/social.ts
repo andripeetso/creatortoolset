@@ -9,7 +9,7 @@ import type { BatchPlan, BatchResult, CalendarPost, Plan, ReplyRule, RuleInput, 
 import { matchesComment } from "../../contracts/social";
 import { shortTitle, postCaption, POST_LIMIT, TRIALS } from "../../contracts/publish";
 import { sessionOf, type AuthVars } from "../auth";
-import { adReport, audience, comments, problem, recent, replySender, trialStats } from "../lib/connectors/social";
+import { adReport, audience, comments, instagramGrid, problem, recent, replySender, trialStats } from "../lib/connectors/social";
 import { publishingPermission, readConnectors, type StoredAccount } from "../lib/connectors/store";
 import { readyToPublish } from "../lib/connectors/linked-page";
 import { env } from "../lib/env";
@@ -711,6 +711,8 @@ socialApp.get("/:report", async (c) => {
       case "insights":
         if (a.platform !== "instagram") throw new Invalid("Choose an Instagram account.");
         return c.json(await schedulerInsights(a, calendar(s, await videos(s)), c.req.query("timezone")));
+      case "grid":
+        return c.json(await instagramGrid(a));
       case "posts":
         return c.json(await recent(a));
       case "audience":

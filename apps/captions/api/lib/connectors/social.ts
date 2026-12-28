@@ -1,4 +1,4 @@
-import { questionIdeas, type AdReport, type AdResult, type Audience, type RecentPost, type Sample, type TrialStats } from "../../../contracts/social";
+import { questionIdeas, type AdReport, type AdResult, type Audience, type RecentPost, type GridPost, type Sample, type TrialStats } from "../../../contracts/social";
 import { appFor } from "./platforms";
 import { META_VERSION } from "../instagram/graph";
 import type { StoredAccount } from "./store";
@@ -73,6 +73,35 @@ async function pages<T>(token: string | undefined, path: string, query: Record<s
 const isIg = (a: StoredAccount) => a.platform === "instagram";
 const pageId = async (a: StoredAccount) => (isIg(a) ? (await graph<{ id: string }>(a.token, "me", { fields: "id" })).id : a.platformId);
 const mediaPath = (a: StoredAccount) => a.platformId + (isIg(a) ? "/media" : "/posts");
+/** A single recent page. A Reel missing the feed flag may be a trial. Never expose a video download URL. */
+export async function instagramGrid(a: StoredAccount): Promise<GridPost[]> {
+  if (!isIg(a)) throw new Error("Choose an Instagram account.");
+  type Tile = Media & {
+    media_type: string;
+    media_product_type: string;
+    thumbnail_url?: string;
+    media_url?: string;
+    is_shared_to_feed?: boolean;
+  };
+  const feed = await graph<Edge<Tile>>(a.token, mediaPath(a), {
+    fields: "id,caption,permalink,timestamp,media_type,media_product_type,thumbnail_url,media_url,is_shared_to_feed",
+    limit: "50",
+  });
+  return feed.data.flatMap((p) => {
+    const at = Date.parse(p.timestamp ?? "");
+    if (!p.permalink?.startsWith("https://") || !Number.isFinite(at) || p.media_product_type === "STORY") return [];
+    const cover = p.thumbnail_url || (p.media_type === "VIDEO" ? undefined : p.media_url);
+    return [{
+      id: p.id,
+      at,
+      title: p.caption?.slice(0, 110) || "Instagram post",
+      cover: cover?.startsWith("https://") ? cover : undefined,
+      url: p.permalink,
+      shared: p.media_product_type === "REELS" ? p.is_shared_to_feed : true,
+    }];
+  });
+}
+
 export async function recent(a: StoredAccount): Promise<RecentPost[]> {
   const posts = await graph<Edge<Media>>(a.token, mediaPath(a), {
     fields: isIg(a) ? "id,caption,permalink" : "id,message,permalink_url",

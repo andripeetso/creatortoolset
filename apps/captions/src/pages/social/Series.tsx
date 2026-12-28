@@ -1,3 +1,5 @@
+import { useClock } from "./PublisherClock";
+import { PlatformMark } from "./PlatformMark";
 import { DescriptionDraft } from "./DescriptionDraft";
 import { occupiedMinutes, openings } from "@contracts/posting-times";
 import { useMemo, useState } from "react";
@@ -6,8 +8,8 @@ import { POST_LIMIT, shortTitle, type Trial } from "@contracts/publish";
 import { destinationName, type BatchPlan, type BatchResult, type SocialHome, type SocialVideo } from "@contracts/social";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { Alert, input, muted, social, useAction, when } from "./shared";
-import { dayKey, fillSlots, thumb, usualTimes, zone } from "./planning";
+import { Alert, input, muted, social, useAction } from "./shared";
+import { dayKey, fillSlots, thumb, usualTimes } from "./planning";
 
 type Props = {
   home: SocialHome;
@@ -21,6 +23,7 @@ type Props = {
 };
 
 export function Series({ home, live, refreshing, reload, error, account, day, close }: Props) {
+  const { zone, when, key: dateKey, start: midnight } = useClock();
   const choices = home.accounts.filter((a) => a.publishingPermission !== "expired" && a.publishingPermission !== "missing");
   const [key, setKey] = useState(account || choices.find((a) => a.here && a.platform === "instagram")?.key || choices[0]?.key || "");
   const target = choices.find((a) => a.key === key);
@@ -36,11 +39,11 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
   function editCaption(v: SocialVideo, caption: string) {
     setCopy((prev) => ({ ...prev, [key]: { ...prev[key], [v.versionId]: caption } }));
   }
-  const [start, setStart] = useState(dayKey(+day < Date.now() ? new Date() : day));
+  const [start, setStart] = useState(dayKey(day) < dateKey(Date.now()) ? dateKey(Date.now()) : dayKey(day));
   const schedule = home.schedules?.find((s) => s.account === key && s.slots.length);
   const [daily, setDaily] = useState(false);
   const weekly = !daily && schedule;
-  const suggested = usualTimes(home.posts, key);
+  const suggested = usualTimes(home.posts, key, zone);
   const [times, setTimes] = useState<string[]>(suggested.length ? suggested : ["09:00", "18:00"]);
   const save = useAction();
   const needle = search.toLowerCase().trim();
@@ -56,16 +59,16 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
   const slots = useMemo(
     () =>
       weekly
-        ? openings(weekly, Math.max(+new Date(start + "T00:00"), basis.now + 1), Math.max(1, selected.length), occupiedMinutes(basis.posts, key))
-        : fillSlots(start, times, Math.max(1, selected.length), basis.posts, key, basis.now),
-    [weekly, start, times, selected.length, basis, key],
+        ? openings(weekly, Math.max(midnight(start), basis.now + 1), Math.max(1, selected.length), occupiedMinutes(basis.posts, key))
+        : fillSlots(start, times, Math.max(1, selected.length), basis.posts, key, basis.now, zone),
+    [weekly, start, times, selected.length, basis, key, zone, midnight],
   );
   const conflicts = slots.map((at) =>
     at <= now ? "This time has passed." : occupied.has(Math.floor(at / 60000)) ? "This time is taken." : undefined,
   );
   function recalculate() {
     setBasis({ posts: live, now: Date.now() });
-    if (start < dayKey(new Date())) setStart(dayKey(new Date()));
+    if (start < dateKey(Date.now())) setStart(dateKey(Date.now()));
     setIssues(new Map());
   }
   const valid =
@@ -124,34 +127,43 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
       <DialogContent className="flex max-h-[92dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-4xl">
         <div className="shrink-0 space-y-1 border-b p-4">
           <DialogTitle>Plan a series</DialogTitle>
-          <DialogDescription>Fill the next open times in {zone} and skip slots already taken on this account.</DialogDescription>
+          <DialogDescription>
+            Fill the next open times in {zone.replaceAll("_", " ")} and skip slots already taken on this account.
+          </DialogDescription>
         </div>
         <div className="min-h-0 overflow-y-auto">
           <fieldset disabled={save.busy} className="min-w-0 space-y-4 p-4 text-sm">
-            <div className="grid gap-3 sm:grid-cols-3">
-              <label>
-                Account
-                <select
-                  value={key}
-                  className={input}
-                  onChange={(e) => {
-                    setKey(e.target.value);
+            <div role="group" aria-label="Post to" className="flex flex-wrap items-center gap-2">
+              <h3 className="mr-1 font-medium">Post to</h3>
+              {choices.map((a) => (
+                <button
+                  type="button"
+                  key={a.key}
+                  aria-label={destinationName(a)}
+                  aria-pressed={a.key === key}
+                  className="flex min-w-0 items-center gap-2 rounded-lg border px-3 py-2 text-left hover:bg-muted aria-pressed:border-violet-500 aria-pressed:bg-violet-500/5"
+                  onClick={() => {
+                    if (a.key === key) return;
+                    setKey(a.key);
                     setBasis({ posts: live, now: Date.now() });
                     setIssues(new Map());
                   }}
                 >
-                  {!target && <option value={key}>Choose an account</option>}
-                  {choices.map((a) => (
-                    <option key={a.key} value={a.key}>
-                      {destinationName(a)}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  <PlatformMark platform={a.platform} />
+                  <span className="truncate">{destinationName(a)}</span>
+                </button>
+              ))}
+            </div>
+            <div className="flex flex-wrap gap-3 [&>label]:min-w-0 [&>label]:space-y-1">
               {target?.platform === "instagram" && (
                 <label>
                   Reel type
-                  <select className={input} value={trial} onChange={(e) => setAudiences({ ...audiences, [key]: e.target.value as Trial | "" })}>
+                  <select
+                    aria-label="Reel type"
+                    className={input}
+                    value={trial}
+                    onChange={(e) => setAudiences({ ...audiences, [key]: e.target.value as Trial | "" })}
+                  >
                     <option value="">Regular Reel</option>
                     <option value="manual">Manual trial</option>
                     <option value="auto">Automatic trial</option>
@@ -160,7 +172,7 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
               )}
               <label>
                 Start date
-                <input type="date" min={dayKey(new Date())} className={input} value={start} onChange={(e) => setStart(e.target.value)} />
+                <input type="date" min={dateKey(Date.now())} className={input} value={start} onChange={(e) => setStart(e.target.value)} />
               </label>
             </div>
             {!choices.length && (
@@ -222,7 +234,7 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
             )}
             {!weekly && new Set(times).size !== times.length && <Alert error="Choose a different time for each post." />}
             <div className="grid min-w-0 gap-4 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
-              <div className="min-w-0 space-y-2">
+              <div className="min-w-0 space-y-2 sm:sticky sm:top-0 sm:self-start sm:bg-background">
                 <div className="flex items-center justify-between">
                   <h3 className="font-medium">Finals</h3>
                   <Button
@@ -272,8 +284,9 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
                   <p className="rounded-lg border border-dashed p-6 text-center text-muted-foreground">Choose videos from Finals</p>
                 )}
                 {selected.map((v, i) => (
-                  <div className="rounded-lg border p-2" key={v.versionId}>
+                  <div className="space-y-2 rounded-lg border bg-card p-3" key={v.versionId}>
                     <div className="flex items-center gap-1">
+                      <img src={thumb(v.versionId)} alt="" className="mr-1 h-14 w-10 shrink-0 rounded-md bg-muted object-cover" />
                       <div className="min-w-0 flex-1">
                         <span className="text-xs font-medium text-primary">{slots[i] ? when(slots[i]!) : "Check the date and times"}</span>
                         <p className="truncate">{v.label}</p>
@@ -300,12 +313,14 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
                       </Button>
                     </div>
                     <Alert
-                      error={issues.get(v.versionId) ?? (used.has(v.versionId) ? "Already in the queue or history for this account." : undefined)}
+                      error={
+                        issues.get(v.versionId) ?? (used.has(v.versionId) ? "Already in the queue or history for this account." : undefined)
+                      }
                     />
                     <Alert error={conflicts[i]} />
                     {target?.platform === "youtube" && <p className={muted}>YouTube title · {shortTitle(v.caption, v.label)}</p>}
                     <details>
-                      <summary className="cursor-pointer text-xs text-muted-foreground">
+                      <summary className="cursor-pointer border-t pt-2 text-xs text-muted-foreground">
                         Post description · {v.caption.length}/{POST_LIMIT}
                       </summary>
                       <textarea
@@ -334,7 +349,7 @@ export function Series({ home, live, refreshing, reload, error, account, day, cl
               Checking availability…
             </p>
           ) : (
-            (selected.some((v) => issues.has(v.versionId)) || conflicts.some(Boolean) || (start && start < dayKey(new Date()))) && (
+            (selected.some((v) => issues.has(v.versionId)) || conflicts.some(Boolean) || (start && start < dateKey(Date.now()))) && (
               <div className="flex flex-wrap items-center justify-between gap-1 text-sm">
                 <span>Check the highlighted posts before scheduling.</span>
                 <Button size="sm" variant="outline" disabled={save.busy || !!error} onClick={recalculate}>

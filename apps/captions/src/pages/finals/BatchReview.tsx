@@ -509,7 +509,7 @@ function Session({ start, storageKey, cards, close, initial, home, plan, setPlan
                         </>
                       )}
                       <a className="block text-sm underline" href="/scheduler">
-                        Scheduler
+                        Publisher
                       </a>
                     </>
                   )}

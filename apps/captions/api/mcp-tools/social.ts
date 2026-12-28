@@ -34,7 +34,7 @@ function futureTime(value: unknown) {
 
 function freeTimes(home: SocialHome, a: Args) {
   const schedule = home.schedules?.find((s) => s.account === a.openings_for);
-  if (!schedule?.slots.length) throw new ToolError("Set weekly posting times for this account in Scheduler first.");
+  if (!schedule?.slots.length) throw new ToolError("Set weekly posting times for this account in Publisher first.");
   const from = a.starting === undefined ? Date.now() + 1 : futureTime(a.starting);
   const busy = occupiedMinutes(home.posts, schedule.account);
   return slotsBetween(schedule, from, from + 14 * 86400000).filter((at) => !busy.has(Math.floor(at / 60000)));

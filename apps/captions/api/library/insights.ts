@@ -106,7 +106,7 @@ export async function schedulerInsights(a: StoredAccount, posts: CalendarPost[],
     // Saved connector posts lack the feed flag. Only the scoped publication log can identify their type.
     measuredAt = a.pulledAt;
     reels = (a.posts ?? []).filter((p) => p.kind === "reel").map((p) => ({ id: p.id, at: p.at, caption: p.text, url: p.url, views: p.views }));
-    warnings.push("Could not refresh Instagram. Only saved results for Reels posted through Scheduler can be compared.");
+    warnings.push("Could not refresh Instagram. Only saved results for Reels posted through Publisher can be compared.");
   }
   if (a.pulledAt && measuredAt === now) {
     const saved = new Map(a.posts?.filter((p) => p.kind === "reel").map((p) => [p.id, p.views]));

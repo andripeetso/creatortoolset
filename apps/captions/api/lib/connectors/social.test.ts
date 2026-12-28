@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { matchesComment, questionIdeas } from "../../../contracts/social";
-import { adReport, audience, comments, replySender, trialStats } from "./social";
+import { adReport, audience, comments, instagramGrid, replySender, trialStats } from "./social";
 import { publicAccount, type StoredAccount } from "./store";
 
 const a: StoredAccount = {
@@ -134,4 +134,16 @@ it("uses the private ads grant, filters other Pages and counts each purchase onl
   expect(await adReport(a)).toMatchObject({ warnings: [], rows: [{ id: "one", video: "video", purchases: 5, value: 120, spend: 50.5 }] });
   expect(new Set(headers)).toEqual(new Set(["Bearer ad-grant"]));
   await expect(adReport({ ...a, adsToken: undefined })).rejects.toThrow("Ad reporting needs");
+});
+
+it("reads grid covers and visibility without returning Reel download URLs", async () => {
+  const post = { permalink: "https://example.invalid/post", timestamp: "2026-11-02T12:00:00Z", media_url: "https://example.invalid/file" };
+  vi.stubGlobal("fetch", async () => Response.json({ data: [
+    { ...post, id: "still", media_type: "IMAGE" },
+    { ...post, id: "reel", media_type: "VIDEO", media_product_type: "REELS", is_shared_to_feed: false },
+    { ...post, id: "story", media_product_type: "STORY" },
+  ] }));
+  const items = await instagramGrid(a);
+  expect(items.map(p => [p.id, p.shared, p.cover])).toEqual([["still", true, post.media_url], ["reel", false, undefined]]);
+  expect(JSON.stringify(items[1])).not.toContain(post.media_url);
 });

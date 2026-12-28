@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useState, type CSSProperties } from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router";
-import { ArrowRight, ChevronRight, CalendarDays, Lock, ScreenShare, Star, X, type LucideIcon } from "lucide-react";
+import { ArrowRight, ChevronRight, Send, Lock, ScreenShare, Star, X, type LucideIcon } from "lucide-react";
 import { firstDestination, type FirstTask } from "@contracts/first-task";
 import { useStudio } from "@/lib/store";
 import { firstWriter } from "@/lib/first-task";
@@ -53,11 +53,11 @@ const PAGE: Record<Key, { to: string; phoneTo?: string; desc: string }> = {
   guides: { to: "/documents", desc: "Turn recordings into guides and SOPs." },
   // the Mac app's recorder (apps/mac Recorder.swift); Review and Video Notes start it too
   record: { to: "/record", desc: "Record your screen, a window or an area, with your camera and voice." },
-  scheduler: { to: "/scheduler", desc: "Schedule Reels, check what went live and compare trials." },
+  scheduler: { to: "/scheduler", desc: "Plan posts, manage replies and compare results." },
   finals: { to: "/finals", desc: "Your finished reels, carousels and other pieces, with the winner, versions and where each was posted." },
 };
-const NAME: Record<Key, string> = { ...TOOL_NAMES, record: "Screen Recorder", finals: "Finals", scheduler: "Scheduler" };
-const ICON: Record<Key, LucideIcon> = { ...TOOL_ICONS, record: ScreenShare, finals: Star, scheduler: CalendarDays };
+const NAME: Record<Key, string> = { ...TOOL_NAMES, record: "Screen Recorder", finals: "Finals", scheduler: "Publisher" };
+const ICON: Record<Key, LucideIcon> = { ...TOOL_ICONS, record: ScreenShare, finals: Star, scheduler: Send };
 
 /** The plug-in tiles (lib/tools.ts): each joins the box its stage names; a stage with no box here (Distribute) goes to Extras. */
 let tiles: ReturnType<typeof withPluginTiles> | undefined;
@@ -76,7 +76,7 @@ const boxLook = (id: string) =>
     ? "border-[color-mix(in_srgb,var(--tint)_30%,transparent)] bg-[color-mix(in_srgb,var(--tint)_5%,transparent)]"
     : "border-zinc-800/80 bg-zinc-900/30";
 
-/** Finals and Scheduler use the Media Library; the rest is the tile's own rule (canUseTile: the Screen Recorder's is there). */
+/** Finals and Publisher use the Media Library; the rest is the tile's own rule (canUseTile: the Screen Recorder's is there). */
 const canUseKey = (me: Me | null, k: Key) => (k === "finals" || k === "scheduler" ? canUse(me, "media") : canUseTile(me, k));
 
 export default function ToolsetHome() {
@@ -146,7 +146,7 @@ export default function ToolsetHome() {
   /** What a tile still needs, from the account's setup, in one line ("Needs an Apify key"); null when nothing. */
   const statusOf = (k: Key): string | null => {
     if (!view || !canUseKey(me, k)) return null;
-    // the recorder needs nothing Review doesn't; Finals and Scheduler use the Media Library
+    // the recorder needs nothing Review doesn't; Finals and Publisher use the Media Library
     const tool = k === "record" ? "review" : k === "finals" || k === "scheduler" ? "media" : k;
     if (view.tools && !view.tools.includes(tool)) return null;
     const missing = readiness(tool, view.have).missing;
