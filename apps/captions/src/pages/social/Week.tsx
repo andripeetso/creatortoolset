@@ -1,5 +1,5 @@
 import { useClock, localZone, publisherClock, zoneName } from "./PublisherClock";
-import { useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
+import { useState, type DragEvent, type ReactNode } from "react";
 import { Link } from "react-router";
 import { ChevronLeft, ChevronRight, Clock3, Plus } from "lucide-react";
 import { occupiedMinutes, slotsBetween, type PostingTimes } from "@contracts/posting-times";
@@ -64,14 +64,9 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
       open.get(key)!.push({ at, account });
     }
   }
-  const calendar = useRef<HTMLDivElement>(null);
+
   const [drag, setDrag] = useState<CalendarPost | null>(null);
   const [hover, setHover] = useState("");
-  useEffect(() => {
-    const container = calendar.current;
-    const selected = container?.children[(day.getDay() + 6) % 7] as HTMLElement | undefined;
-    if (container && selected) container.scrollLeft = selected.offsetLeft - (container.clientWidth - selected.clientWidth) / 2;
-  }, [day]);
   function clear() {
     setHover("");
     setDrag(null);
@@ -102,24 +97,47 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
   }
   const format = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
   return (
-    <section className="min-w-0 space-y-3">
+    <section className="[container-type:inline-size] min-w-0 space-y-3">
       <div className="flex flex-wrap items-center gap-1">
-        <Button variant="ghost" size="icon-sm" disabled={disabled} aria-label="Previous week" onClick={() => setDay(shift(day, -7))}>
-          <ChevronLeft />
-        </Button>
-        <h2 className="text-sm font-semibold sm:text-base">{format.formatRange(days[0]!, days[6]!)}</h2>
-        <Button variant="ghost" size="icon-sm" disabled={disabled} aria-label="Next week" onClick={() => setDay(shift(day, 7))}>
-          <ChevronRight />
-        </Button>
         <Button variant="outline" size="sm" disabled={disabled} onClick={() => setDay(clock.day(now))}>
           Today
         </Button>
+        <Button variant="ghost" size="icon-sm" disabled={disabled} aria-label="Previous week" onClick={() => setDay(shift(day, -7))}>
+          <ChevronLeft />
+        </Button>
+        <Button variant="ghost" size="icon-sm" disabled={disabled} aria-label="Next week" onClick={() => setDay(shift(day, 7))}>
+          <ChevronRight />
+        </Button>
+        <h2 className="text-xs font-semibold sm:text-base">{format.formatRange(days[0]!, days[6]!)}</h2>
         <div className="ml-auto flex gap-2">{actions}</div>
       </div>
-      <div
-        ref={calendar}
-        className="relative grid grid-cols-[repeat(7,minmax(8.75rem,1fr))] divide-x overflow-x-auto rounded-xl border bg-card"
-      >
+      <div className="grid grid-cols-7 gap-1 [@container(min-width:980px)]:hidden" role="group" aria-label="Day of week">
+        {days.map((date) => {
+          const key = dayKey(date);
+          const entries = byDay.get(key) ?? [];
+          const selected = dayKey(day) === key;
+          return (
+            <button
+              key={key}
+              type="button"
+              disabled={disabled}
+              aria-pressed={selected}
+              aria-current={key === clock.key(now) ? "date" : undefined}
+              aria-label={date.toDateString() + ", " + entries.length + " posts"}
+              onClick={() => setDay(date)}
+              className={"rounded-lg py-2 text-xs " + (selected ? "bg-violet-700 text-white" : "hover:bg-muted")}
+            >
+              {date.toLocaleString(undefined, { weekday: "short" })}
+              <span className="block text-base font-semibold">{date.getDate()}</span>
+              <span className="block h-4">
+                {entries.some((p) => needsAttention(p, now)) ? "! " : ""}
+                {entries.length || ""}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      <div className="grid grid-cols-1 divide-x rounded-xl border bg-card [@container(min-width:980px)]:grid-cols-7">
         {days.map((date) => {
           const key = dayKey(date);
           const today = key === clock.key(now);
@@ -132,6 +150,7 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
               {...target(date)}
               className={
                 "min-h-72 min-w-0 space-y-2 p-2 " +
+                (key === dayKey(day) ? "" : "hidden [@container(min-width:980px)]:block ") +
                 (hover === key ? "bg-violet-500/10 ring-2 ring-inset ring-violet-500" : today ? "bg-violet-500/5" : "")
               }
             >
@@ -147,6 +166,7 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
                 {editable && future && (
                   <Button
                     size="icon-xs"
+                    className="size-10 [@container(min-width:980px)]:size-7"
                     variant="ghost"
                     disabled={disabled}
                     aria-label={"New post on " + date.toDateString()}
@@ -208,12 +228,12 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
                     onDragEnd={clear}
                     onClick={() => onSelect(row)}
                     className={
-                      "block w-full overflow-hidden rounded-lg border bg-card text-left shadow-sm hover:border-violet-500 focus-visible:ring-2 focus-visible:ring-violet-500 " +
+                      "flex w-full items-center overflow-hidden [@container(min-width:980px)]:block rounded-lg border bg-card text-left shadow-sm hover:border-violet-500 focus-visible:ring-2 focus-visible:ring-violet-500 " +
                       (movable ? "cursor-grab active:cursor-grabbing " : "") +
                       (drag?.id === row.id ? "opacity-40" : "")
                     }
                   >
-                    <span className="relative block aspect-[4/3] bg-muted">
+                    <span className="relative block w-20 shrink-0 aspect-[3/4] bg-muted [@container(min-width:980px)]:aspect-[4/3] [@container(min-width:980px)]:w-full">
                       <img
                         alt=""
                         draggable={false}
@@ -230,7 +250,7 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
                         </span>
                       )}
                     </span>
-                    <span className="block space-y-1 p-2 text-xs">
+                    <span className="block min-w-0 space-y-1 p-2 text-sm [@container(min-width:980px)]:text-xs">
                       <span className="line-clamp-2 break-words font-semibold">
                         {row.label.replace(/\.(mp4|mov|m4v)$/i, "") || row.title}
                       </span>
@@ -264,7 +284,10 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
             <Link to="/scheduler/times" className="underline">
               Posting times
             </Link>
-            <span>Drag to a day or open time, or select a post to edit it.</span>
+            <span>
+              Select a post to edit it.
+              <span className="hidden [@container(min-width:980px)]:inline"> Drag to a day or open time to move it.</span>
+            </span>
           </>
         )}
         <span className="ml-auto">{zoneName(clock.zone)}</span>

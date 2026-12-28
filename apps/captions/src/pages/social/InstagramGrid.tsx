@@ -65,7 +65,7 @@ function Profile({ account, posts, loading, onSelect }: Pick<Props, "posts" | "l
     .filter((p) => p.trial && (p.state === "scheduled" || p.state === "running" || p.state === "done"))
     .sort((a, b) => b.at - a.at);
   const upcoming = posts.filter((p) => !p.trial && p.state === "scheduled").sort((a, b) => a.at - b.at);
-  const trial = choice ?? (!published.length && !upcoming.length && !!trials.length);
+  const trial = choice ?? (!live.length && !upcoming.length && !!trials.length && (!!report.data || !!report.error));
   const count = Math.min(step ?? upcoming.length, upcoming.length);
   const tiles = trial ? trials.map(localTile) : [...upcoming.slice(0, count).reverse().map(localTile), ...live];
   const planned = trial ? trials.filter((p) => p.state === "scheduled").reverse() : upcoming;
@@ -88,7 +88,7 @@ function Profile({ account, posts, loading, onSelect }: Pick<Props, "posts" | "l
                   setLimit(12);
                 }}
               >
-                {t ? "Trial Reels" : "Feed"} · {t ? trials.length : live.length + count}
+                {t ? "Trial Reels" : "Feed"} · {t ? trials.length : !report.data && report.busy ? "…" : live.length + count}
               </Button>
             ))}
           </div>
@@ -118,7 +118,7 @@ function Profile({ account, posts, loading, onSelect }: Pick<Props, "posts" | "l
             </div>
             <input
               type="range"
-              className="w-full accent-violet-600"
+              className="h-10 w-full accent-violet-600"
               aria-label={"Scheduled posts to include for @" + account.handle}
               min={0}
               max={upcoming.length}
@@ -147,7 +147,9 @@ function Profile({ account, posts, loading, onSelect }: Pick<Props, "posts" | "l
                 )}
                 <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 to-transparent p-2 pt-8 text-xs text-white">
                   {trial && <span className="mb-1 block truncate font-medium">{tile.title}</span>}
-                  <span className={p && p.state !== "done" ? "" : "hidden group-hover:block group-focus-visible:block"}>
+                  <span
+                    className={p && p.state !== "done" ? "" : "[@media(hover:hover)]:hidden group-hover:block group-focus-visible:block"}
+                  >
                     <span className="hidden sm:inline">{when(tile.at)}</span>
                     <span className="block truncate text-[10px] sm:hidden">
                       {day(tile.at).toLocaleDateString(undefined, { month: "short", day: "numeric" })} · {time(tile.at)}

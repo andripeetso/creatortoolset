@@ -87,14 +87,21 @@ export function Calendar(
             : p,
         )
       : posts;
+  const week = view === "week" ? weekOf(day) : [];
+  const rangeStart = view === "week" ? week[0]! : new Date(day.getFullYear(), day.getMonth(), 1);
+  const rangeEnd =
+    view === "week"
+      ? new Date(rangeStart.getFullYear(), rangeStart.getMonth(), rangeStart.getDate() + 7)
+      : new Date(day.getFullYear(), day.getMonth() + 1, 1);
+  const from = dayKey(rangeStart);
+  const until = dayKey(rangeEnd);
   const filteredEmpty =
+    view !== "grid" &&
     (props.platform || account) &&
     !visible.some((p) => {
       if (props.queue) return true;
-      const date = clock.day(p.at);
-      return view === "week"
-        ? weekOf(day).some((d) => dayKey(d) === dayKey(date))
-        : date.getMonth() === day.getMonth() && date.getFullYear() === day.getFullYear();
+      const date = clock.key(p.at);
+      return date >= from && date < until;
     });
   const selected = visible.find((p) => p.id === preview);
   const destinations = home.accounts.filter((a) => (!props.platform || props.platform === a.platform) && (!account || a.key === account));
@@ -206,7 +213,7 @@ export function Calendar(
             {!!p.lateMinutes && <p className="text-xs text-muted-foreground">Skip after {p.lateMinutes} minutes</p>}
             {p.state === "scheduled" && p.at < Date.now() && <p className="text-amber-400">Past the scheduled time</p>}
           </div>
-          {p.caption && <p className="max-h-[32dvh] overflow-auto whitespace-pre-line break-words pr-2 leading-relaxed">{p.caption}</p>}
+          {p.caption && <p className="whitespace-pre-line break-words pr-2 leading-relaxed">{p.caption}</p>}
           <div className="flex flex-wrap gap-2">
             {p.trial && (
               <Link
@@ -374,6 +381,7 @@ export function Calendar(
           {view === "month" ? (
             <Month
               {...{ day, setDay, posts: visible, actions, disabled }}
+              previewing={!!selected || !!action}
               onSelect={(p) => setPreview(p.id)}
               onNew={editable ? (day) => setAction({ kind: "new", day }) : undefined}
             />
@@ -445,6 +453,7 @@ const eventStyle = {
 };
 
 function Month({
+  previewing,
   day,
   setDay,
   posts,
@@ -459,6 +468,7 @@ function Month({
   actions: React.ReactNode;
   disabled: boolean;
   onSelect: (post: CalendarPost) => void;
+  previewing: boolean;
   onNew?: (day: Date) => void;
 }) {
   const [agenda, open] = useState<Date>();
@@ -516,6 +526,7 @@ function Month({
           const key = dayKey(date);
           const events = byDay.get(key) ?? [];
           const now = key === dayKey(today);
+          const warning = events.some((p) => needsAttention(p, Date.now()));
           return (
             <div
               key={key}
@@ -531,13 +542,7 @@ function Month({
                   open(date);
                 }}
                 aria-current={now ? "date" : undefined}
-                aria-label={
-                  date.toDateString() +
-                  ", " +
-                  events.length +
-                  " posts" +
-                  (events.some((p) => needsAttention(p, Date.now())) ? ", check posting status" : "")
-                }
+                aria-label={date.toDateString() + ", " + events.length + " posts" + (warning ? ", check posting status" : "")}
                 className={
                   "grid size-7 place-items-center rounded-full font-medium after:absolute after:inset-0 hover:after:bg-foreground/5 " +
                   (now ? "bg-violet-600 text-white" : key === dayKey(day) ? "ring-1 ring-violet-500" : "")
@@ -546,10 +551,13 @@ function Month({
                 {date.getDate()}
               </button>
               {!!events.length && (
-                <span className="pointer-events-none flex flex-wrap justify-center gap-1 sm:hidden">
-                  {events.slice(0, 3).map((p) => (
-                    <span key={p.id} className={"size-2 rounded-full border-2 " + eventStyle[p.platform]} />
-                  ))}
+                <span className="pointer-events-none flex items-center justify-center gap-1 sm:hidden">
+                  {warning && <span className="rounded bg-amber-400 px-1 font-bold text-black">!</span>}
+                  {events.length > 3 || warning ? (
+                    <span>{events.length}</span>
+                  ) : (
+                    events.map((p) => <span key={p.id} className={"size-2 rounded-full border-2 " + eventStyle[p.platform]} />)
+                  )}
                 </span>
               )}
               {events.slice(0, 2).map((p) => {
@@ -604,7 +612,7 @@ function Month({
         )}
         <span className="ml-auto">{zone}</span>
       </div>
-      {agenda && (
+      {agenda && !previewing && (
         <Dialog
           open
           onOpenChange={(value) => {
@@ -618,10 +626,7 @@ function Month({
               <button
                 key={p.id}
                 className="flex items-center gap-3 rounded-lg p-2 text-left text-sm hover:bg-muted"
-                onClick={() => {
-                  open(undefined);
-                  onSelect(p);
-                }}
+                onClick={() => onSelect(p)}
               >
                 <img className="h-14 w-11 rounded-md bg-muted object-cover" alt="" src={thumb(p.versionId)} />
                 <span className="min-w-0">

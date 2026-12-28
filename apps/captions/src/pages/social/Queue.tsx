@@ -1,6 +1,6 @@
 import { useClock, zoneName } from "./PublisherClock";
 import { PlatformMark } from "./PlatformMark";
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { ChevronDown, CircleAlert, CircleCheck, Clock3, ExternalLink, Search } from "lucide-react";
 import { destinationName, type CalendarPost } from "@contracts/social";
 import { Button } from "@/components/ui/button";
@@ -29,9 +29,8 @@ export function Queue({ posts, details, actions, day, setDay, older, loading }: 
     return dayKey(date);
   });
   const needle = search.trim().toLowerCase();
-  const matching = posts.filter(
-    (p) => !needle || [p.title, p.label, p.handle, p.caption, p.platform].some((s) => s.toLowerCase().includes(needle)),
-  );
+  const matches = (p: CalendarPost) =>
+    !needle || [p.title, p.label, p.handle, p.caption, p.platform].some((s) => s.toLowerCase().includes(needle));
   const checks: Record<string, (post: CalendarPost) => boolean> = {
     All: () => true,
     Upcoming: (p) => p.state === "scheduled" || p.state === "running",
@@ -39,10 +38,11 @@ export function Queue({ posts, details, actions, day, setDay, older, loading }: 
     Trials: (p) => !!p.trial,
     "Needs attention": (p) => needsAttention(p, now),
   };
-  const filtered = matching.filter(checks[filter]!);
-  const days = postsByDay(filtered, clock.key);
+
+  const days = useMemo(() => postsByDay(posts, clock.key), [posts, clock]);
   const activeDay = week.includes(day) ? day : "";
-  const visible = activeDay ? (days.get(activeDay) ?? []) : filtered;
+  const matching = (activeDay ? (days.get(activeDay) ?? []) : posts).filter(matches);
+  const visible = matching.filter(checks[filter]!);
   const sections: [string, CalendarPost[]][] = [
     ["Needs attention", visible.filter((p) => needsAttention(p, now)).reverse()],
     ["Up next", visible.filter((p) => !needsAttention(p, now) && p.state !== "done")],
@@ -75,7 +75,7 @@ export function Queue({ posts, details, actions, day, setDay, older, loading }: 
         <div className="grid grid-cols-7 divide-x overflow-hidden rounded-xl border bg-card">
           {week.map((key, i) => {
             const date = new Date(key + "T12:00");
-            const events = days.get(key) ?? [];
+            const events = (days.get(key) ?? []).filter((p) => matches(p) && checks[filter]!(p));
             const selected = activeDay === key;
             return (
               <button
@@ -121,20 +121,28 @@ export function Queue({ posts, details, actions, day, setDay, older, loading }: 
             aria-pressed={filter === label}
             onClick={() => {
               setFilter(label);
-              setDay("");
               setLimit(40);
             }}
           >
             {label}{" "}
             <span className="text-xs tabular-nums text-muted-foreground">
               {matching.filter(check).length}
-              {older && !["Upcoming", "Needs attention"].includes(label) && "+"}
+              {older && !activeDay && !["Upcoming", "Needs attention"].includes(label) && "+"}
             </span>
           </Button>
         ))}
-        {activeDay && (
-          <Button size="sm" variant="outline" onClick={() => setDay("")}>
-            Show all days
+        {(activeDay || needle || filter !== "All") && (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              setDay("");
+              setFilter("All");
+              setSearch("");
+              setLimit(40);
+            }}
+          >
+            Clear filters
           </Button>
         )}
       </div>
@@ -171,12 +179,14 @@ export function Queue({ posts, details, actions, day, setDay, older, loading }: 
                             {date.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })}
                             <span className="block text-base font-semibold tabular-nums text-foreground">{clock.time(p.at)}</span>
                           </span>
-                          <img
-                            alt=""
-                            loading="lazy"
-                            className="h-20 w-14 shrink-0 rounded-md bg-muted object-cover"
-                            src={thumb(p.versionId)}
-                          />
+                          {!open && (
+                            <img
+                              alt=""
+                              loading="lazy"
+                              className="h-20 w-14 shrink-0 rounded-md bg-muted object-cover"
+                              src={thumb(p.versionId)}
+                            />
+                          )}
                           <span className="min-w-0 flex-1 space-y-1 text-sm">
                             <span className="block text-xs text-muted-foreground sm:hidden">
                               {date.toLocaleDateString()} · {clock.time(p.at)}

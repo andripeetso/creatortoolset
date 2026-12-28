@@ -227,3 +227,28 @@ it("prefills the exact time and account of an open slot when a video is chosen",
   expect(dialog.querySelector<HTMLInputElement>('input[type="datetime-local"]')?.value).toBe("2030-12-31T17:00");
   expect(dialog.querySelector('input[type="checkbox"]:checked')?.closest("label")?.textContent).toContain("@tiny2");
 });
+
+it("lets a touch user pick a weekday and keeps that date in Month", async () => {
+  await show();
+  const pick = document.querySelector<HTMLButtonElement>('button[aria-label="' + tuesday.toDateString() + ', 0 posts"]')!;
+  await click(pick);
+  expect(pick.getAttribute("aria-pressed")).toBe("true");
+  await click(button("Month"));
+  expect(document.querySelector('button[aria-label="' + tuesday.toDateString() + ', 0 posts"]')?.className).toContain("ring-1");
+});
+
+it("intersects the queue day and status filters and clears them together", async () => {
+  const posts = [post, { ...post, id: "second", label: "Tuesday cut", at: +tuesday }];
+  await act(async () =>
+    root.render(
+      <MemoryRouter>
+        <Calendar queue home={{ ...home, posts }} account="" editable={false} refresh={vi.fn()} />
+      </MemoryRouter>,
+    ),
+  );
+  await click(document.querySelector<HTMLButtonElement>('button[aria-label="' + monday.toDateString() + ', 1 posts"]')!);
+  await click(button("Trials 1"));
+  expect(document.body.textContent).not.toContain("Tuesday cut");
+  await click(button("Clear filters"));
+  expect(document.body.textContent).toContain("Tuesday cut");
+});
