@@ -270,6 +270,17 @@ describe("a Media Library whose Hosted media is originals only", () => {
     expect(d.prepare("SELECT 1 FROM derivatives WHERE version_id = ? AND kind = 'proxy'").get(id)).toBeUndefined();
   });
 
+  it("queues no strip for a video with no length: there are no frames to take across it", async () => {
+    const probe = { duration: 0, width: 1920, height: 1080, fps: 30, rotation: 0, format: "matroska,webm", vcodec: "vp9", pixFmt: "yuv420p", acodec: "" };
+    const none = direct("lib_p", "NoLength.webm");
+    await afterProbe(d, shape(none), probe, "owner-a");
+    expect(jobs(none)).not.toContain("sprite");
+    // a control: the same clip with a length gets one
+    const has = direct("lib_p", "Length.webm");
+    await afterProbe(d, shape(has), { ...probe, duration: 5 }, "owner-a");
+    expect(jobs(has)).toContain("sprite");
+  });
+
   it("the backfill queues no proxy either, though the library's proxies are kept in the cloud and the switch is on", () => {
     const needs = { duration: 5, width: 3840, height: 2160, fps: 30, rotation: 0, format: "mp4", vcodec: "hevc", pixFmt: "yuv420p", acodec: "" };
     d.prepare(`UPDATE libraries SET storage_config = ? WHERE id = 'lib_orig'`).run(JSON.stringify({ proxies: { kind: "s3" } }));

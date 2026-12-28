@@ -29,7 +29,8 @@ export async function turnVersion(db: DatabaseSync, versionId: string, turn: num
     .prepare("SELECT a.library_id, v.source_key, v.probe, v.created_by FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?")
     .get(versionId) as { library_id: string; source_key: string; probe: string | null; created_by: string } | undefined;
   if (!v?.probe) return;
-  const was = asTurn((JSON.parse(v.probe) as { turn?: number }).turn);
+  const p = JSON.parse(v.probe) as { turn?: number; duration: number };
+  const was = asTurn(p.turn);
   const to = asTurn(turn);
   if (to === was) return;
   db.prepare("UPDATE asset_versions SET probe = json_set(probe, '$.turn', ?) WHERE id = ?").run(to, versionId);
@@ -37,6 +38,6 @@ export async function turnVersion(db: DatabaseSync, versionId: string, turn: num
   // the picture and the strip are made again, upright, from the clip: a library job (DECODES), so on a computer unless
   // the server's video work is on; the old picture shows until then
   enqueueJob(db, v.library_id, versionId, "thumb", v.created_by, true);
-  if (!v.source_key.startsWith("mac:")) enqueueJob(db, v.library_id, versionId, "sprite", v.created_by, true);
+  if (!v.source_key.startsWith("mac:") && p.duration > 0) enqueueJob(db, v.library_id, versionId, "sprite", v.created_by, true);
   libraryChanged(v.library_id);
 }

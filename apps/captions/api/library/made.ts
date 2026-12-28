@@ -68,7 +68,8 @@ const watched = (more: string) => `EXISTS (SELECT 1 FROM timelines x WHERE x.ver
  */
 const SPEC: Record<MadeKind, { job?: string; of: string; have: string; can?: string; open?: string }> = {
   thumb: { job: "thumb", of: "a.kind IN ('video', 'image')", have: derived("thumb"), can: HERE },
-  sprite: { job: "sprite", of: `a.kind = 'video' AND NOT ${MUSIC}`, have: derived("sprite"), can: HERE },
+  // a video with no length has no strip to make (worker.ts afterProbe): never missing, never queued
+  sprite: { job: "sprite", of: `a.kind = 'video' AND NOT ${MUSIC} AND json_extract(v.probe, '$.duration') > 0`, have: derived("sprite"), can: HERE },
   wave: { job: "wave", of: "a.kind IN ('video', 'audio')", have: derived("wave"), can: HERE },
   fingerprint: { job: "fingerprint", of: `a.kind = 'video' AND NOT ${MUSIC}`, have: derived("fingerprint"), can: HERE },
   // Face Blur's copies (no job here: a Mac makes each, editor-steps/blur-faces). Has it: a blurred copy, or a no that was
@@ -460,7 +461,7 @@ export function retryFailedPictures(now = Date.now()): number {
     .prepare(
       `SELECT j.library_id, j.version_id, j.kind, IFNULL(j.actor, v.created_by) AS actor FROM jobs j JOIN assets a ON a.current_version_id = j.version_id
        JOIN asset_versions v ON v.id = j.version_id
-       WHERE j.kind IN ('thumb', 'sprite') AND j.state = 'failed' AND v.created_at > ?
+       WHERE (j.kind = 'thumb' OR (j.kind = 'sprite' AND json_extract(v.probe, '$.duration') > 0)) AND j.state = 'failed' AND v.created_at > ?
          AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}`,
     )
     .all(now - PICTURE_RETRY_DAYS * 86_400_000) as { library_id: string; version_id: string; kind: string; actor: string | null }[];

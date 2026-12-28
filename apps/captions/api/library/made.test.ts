@@ -371,6 +371,18 @@ describe("what's made", () => {
     expect((await row("look")).failure).toBe("Video download failed. Check the connection and free space on your computer");
   });
 
+  it("a video with no length has no strip to make: it is not missing, and Make queues none for it", async () => {
+    const before = (await row("sprite")).missing;
+    const v = clip("ast-nolength", { seconds: 0, at: Date.now() });
+    expect((await row("sprite")).missing).toBe(before);
+    makeMissing("lib_m", "sprite", "local");
+    expect(job(v, "sprite")).toBeUndefined();
+    // one that failed before this was known is not tried again at each start
+    d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor, error, started_at) VALUES ('lib_m', ?, 'sprite', 'failed', 'local', 'x', ?)").run(v, Date.now());
+    retryFailedPictures();
+    expect(job(v, "sprite")?.state).toBe("failed");
+  });
+
   it("blurred copies that wait say why and where it is changed, as the slot that covers them says", async () => {
     const before = (await row("blur")).queued;
     const v = clip("ast-toblur", { kind: "image" });

@@ -662,6 +662,7 @@ export async function backfillSprite(): Promise<boolean> {
       .prepare(
         `SELECT v.id, a.library_id, v.created_by FROM assets a JOIN asset_versions v ON v.id = a.current_version_id JOIN libraries l ON l.id = a.library_id
          WHERE a.kind = 'video' AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED} AND v.state = 'ready'
+           AND json_extract(v.probe, '$.duration') > 0
            AND (l.storage_kind = 'local' OR EXISTS (SELECT 1 FROM derivatives x WHERE x.version_id = v.id AND x.kind = 'proxy'))
            AND EXISTS (SELECT 1 FROM jobs f WHERE f.version_id = v.id AND f.kind = 'fingerprint')
            AND NOT EXISTS (SELECT 1 FROM derivatives d WHERE d.version_id = v.id AND d.kind = 'sprite')
@@ -847,8 +848,9 @@ export async function afterProbe(
   if (p.acodec && !music && librarySetting(v.library_id, "transcribe")) enqueueJob(db, v.library_id, v.id, "transcribe", actor);
   // the duplicate check compares videos only (similar.ts): a photo's fingerprint would never be read
   if (video && !music && v.kind !== "image") want("fingerprint");
-  // a photo is probed as a one-frame video: only a video asset gets a strip
-  if (video && !music && v.kind === "video") want("sprite");
+  // a photo is probed as a one-frame video: only a video asset gets a strip, and only one with a length to take
+  // frames across (a computer's send makes none for it either, work/library.ts `still`)
+  if (video && !music && v.kind === "video" && p.duration > 0) want("sprite");
   // after transcribe in the queue, so the description reads what is said
   if (video && !music && librarySetting(v.library_id, "describe")) enqueueJob(db, v.library_id, v.id, "describe", actor);
   // plug-ins that work on what comes in (Face Blur's automatic covers): not for music

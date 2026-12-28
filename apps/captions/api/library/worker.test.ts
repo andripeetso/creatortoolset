@@ -375,7 +375,9 @@ describe("strips of frames", () => {
     add("song", "video"); // from a music folder: never checked for duplicates
     add("binned", "video", { trashed: true });
     add("broken", "video", { state: "failed" });
-    for (const v of ["old", "new", "photo", "binned", "broken"]) d.prepare("INSERT INTO jobs (library_id, version_id, kind, state) VALUES ('lib_a', ?, 'fingerprint', 'done')").run(v);
+    add("nolength", "video", { created: 9 }); // no length: no frames to take across it, so it is never tried
+    d.prepare("UPDATE asset_versions SET probe = json_set(probe, '$.duration', 0) WHERE id = 'nolength'").run();
+    for (const v of ["old", "new", "photo", "binned", "broken", "nolength"]) d.prepare("INSERT INTO jobs (library_id, version_id, kind, state) VALUES ('lib_a', ?, 'fingerprint', 'done')").run(v);
     const sprite = () => d.prepare("SELECT version_id, state, error FROM jobs WHERE kind = 'sprite' ORDER BY id").all() as { version_id: string; state: string; error: string }[];
     // their files are not video here: each try fails, and is kept so it is not tried again
     expect(await backfillSprite()).toBe(true);
