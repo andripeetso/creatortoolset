@@ -83,8 +83,8 @@ async function pages<T>(
 const isIg = (a: StoredAccount) => a.platform === "instagram";
 const pageId = async (a: StoredAccount) => (isIg(a) ? (await graph<{ id: string }>(a.token, "me", { fields: "id" })).id : a.platformId);
 const mediaPath = (a: StoredAccount) => a.platformId + (isIg(a) ? "/media" : "/posts");
-/** A single recent page. A Reel missing the feed flag may be a trial. Never expose a video download URL. */
-export async function instagramGrid(a: StoredAccount): Promise<GridPost[]> {
+/** The grid uses the latest page. Calendar dates use all pages within [from, until). */
+export async function instagramGrid(a: StoredAccount, range?: { from: number; until: number; signal: AbortSignal }): Promise<GridPost[]> {
   if (!isIg(a)) throw new Error("Choose an Instagram account.");
   type Tile = Media & {
     media_type: string;
@@ -93,13 +93,16 @@ export async function instagramGrid(a: StoredAccount): Promise<GridPost[]> {
     media_url?: string;
     is_shared_to_feed?: boolean;
   };
-  const feed = await graph<Edge<Tile>>(a.token, mediaPath(a), {
-    fields: "id,caption,permalink,timestamp,media_type,media_product_type,thumbnail_url,media_url,is_shared_to_feed",
-    limit: "50",
-  });
-  return feed.data.flatMap((p) => {
+  const fields = "id,caption,permalink,timestamp,media_type,media_product_type,thumbnail_url,media_url,is_shared_to_feed";
+  const feed = range
+    ? await pages<Tile>(a.token, mediaPath(a), {
+        fields, limit: "100", since: String(Math.floor(range.from / 1000) - 1), until: String(Math.ceil(range.until / 1000)),
+      }, { strict: true, signal: range.signal })
+    : (await graph<Edge<Tile>>(a.token, mediaPath(a), { fields, limit: "50" })).data;
+  return feed.flatMap((p): GridPost[] => {
     const at = Date.parse(p.timestamp ?? "");
     if (!p.permalink?.startsWith("https://") || !Number.isFinite(at) || p.media_product_type === "STORY") return [];
+    if (range && (at < range.from || at >= range.until)) return [];
     const cover = p.thumbnail_url || (p.media_type === "VIDEO" ? undefined : p.media_url);
     return [{
       id: p.id,
@@ -108,6 +111,7 @@ export async function instagramGrid(a: StoredAccount): Promise<GridPost[]> {
       cover: cover?.startsWith("https://") ? cover : undefined,
       url: p.permalink,
       shared: p.media_product_type === "REELS" ? p.is_shared_to_feed : true,
+      ...(range && { caption: p.caption, kind: p.media_product_type === "REELS" ? "Reel" : p.media_type === "CAROUSEL_ALBUM" ? "Carousel" : "Post" }),
     }];
   });
 }

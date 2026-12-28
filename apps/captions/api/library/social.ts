@@ -15,7 +15,7 @@ import type { ReviewData, ReviewProgress } from "../../contracts/finals-review";
 import type { BatchPlan, BatchResult, CalendarPost, Plan, ReplyRule, RuleInput, SocialHome, SocialVideo } from "../../contracts/social";
 import { matchesComment } from "../../contracts/social";
 import { shortTitle, postCaption, POST_LIMIT, TRIALS } from "../../contracts/publish";
-import { sessionOf, type AuthVars } from "../auth";
+import { isPhoneSession, sessionOf, type AuthVars } from "../auth";
 import { adReport, audience, comments, instagramGrid, ownReel, reelVisibility, problem, recent, replySender, trialStats } from "../lib/connectors/social";
 import { publishingPermission, readConnectors, type StoredAccount } from "../lib/connectors/store";
 import { readyToPublish } from "../lib/connectors/linked-page";
@@ -31,6 +31,7 @@ import { currentPublication, deliveryProblem, destinations, originalAvailable, p
 import { mayServe } from "./upload-gate";
 
 interface Scope {
+  mobile?: boolean;
   owner: string;
   workspace: string;
 }
@@ -123,7 +124,7 @@ function calendar(s: Scope, items: SocialVideo[], filter?: { posts?: string[] })
   const queue = db()
     .prepare(
       `SELECT q.id, q.account, q.handle, q.platform, q.item itemId, q.version versionId, q.at,
-    q.trial, q.caption, q.title, q.label, q.revision, q.late_minutes lateMinutes, q.started startedAt, p.created_at attemptAt, p.finished_at finishedAt, p.url, p.media_id mediaId,
+    q.mobile, q.trial, q.caption, q.title, q.label, q.revision, q.late_minutes lateMinutes, q.started startedAt, p.created_at attemptAt, p.finished_at finishedAt, p.url, p.media_id mediaId,
     CASE WHEN q.cancelled IS NOT NULL THEN 'cancelled' WHEN q.error IS NOT NULL THEN 'failed'
       WHEN q.started IS NULL THEN 'scheduled' ELSE COALESCE(p.state,'unconfirmed') END state,
     COALESCE(q.error,p.error) error
@@ -135,7 +136,7 @@ function calendar(s: Scope, items: SocialVideo[], filter?: { posts?: string[] })
   const immediate = db()
     .prepare(
       `SELECT p.id, p.account, p.handle, p.platform, p.piece_item_id itemId, p.version_id versionId,
-    p.created_at at, p.finished_at finishedAt, p.trial, p.state, p.error, p.url, p.media_id mediaId, p.title, p.label, p.caption FROM publications p
+    p.created_at at, p.finished_at finishedAt, p.mobile, p.trial, p.state, p.error, p.url, p.media_id mediaId, p.title, p.label, p.caption FROM publications p
     WHERE p.created_by=? AND NOT EXISTS (SELECT 1 FROM social_schedule s WHERE s.id=p.id)
     ${selection("p.id", "p.piece_item_id", "p.version_id")}`,
     )
@@ -247,11 +248,11 @@ function timeProblem(p: Plan) {
 
 function insertSchedule(key: string, s: Scope, p: Plan, video: SocialVideo, account: StoredAccount) {
   db().prepare(
-    `INSERT INTO social_schedule(id,owner,workspace,account,handle,platform,item,version,caption,trial,title,label,at,late_minutes,retry,revision)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    `INSERT INTO social_schedule(id,owner,workspace,account,handle,platform,item,version,caption,trial,title,label,at,late_minutes,retry,revision,mobile)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
   ).run(
     key, s.owner, s.workspace, account.key, account.handle, account.platform, video.itemId, video.versionId, p.caption.trim(), p.trial ?? null,
-    video.title, video.label, p.at, p.lateMinutes ?? null, p.retry ?? null, randomUUID(),
+    video.title, video.label, p.at, p.lateMinutes ?? null, p.retry ?? null, randomUUID(), s.mobile ? 1 : null,
   );
 }
 
@@ -381,7 +382,7 @@ async function batch(s: Scope, plans: BatchPlan[], confirm: boolean): Promise<Ba
     for (const { p, post, account, result } of ready) {
       result.id = randomUUID();
       if (p.at) insertSchedule(result.id, s, p, post, account);
-      else uploads.push(reservePublication(result.id, post, account));
+      else uploads.push(reservePublication(result.id, { ...post, mobile: s.mobile }, account));
     }
     return true;
   };
@@ -745,11 +746,11 @@ socialApp.post("/repost-source", async (c) => {
 socialApp.post("/batch", async (c) => {
   const b = await c.req.json<{ plans: BatchPlan[]; confirm?: boolean }>().catch(() => null);
   if (!b || (b.confirm !== undefined && typeof b.confirm !== "boolean")) throw new Invalid("Check the plan and confirm it before posting.");
-  return c.json(await batch(await scope(c.get("user")), b.plans, b.confirm === true));
+  return c.json(await batch({ ...await scope(c.get("user")), mobile: isPhoneSession(c, c.get("user").username) }, b.plans, b.confirm === true));
 });
 socialApp.post("/schedule", async (c) => {
   const b = await c.req.json<{ plans: Plan[]; id?: string; revision?: string }>();
-  return c.json({ ids: await schedule(await scope(c.get("user")), b.plans, b.id, b.revision) });
+  return c.json({ ids: await schedule({ ...await scope(c.get("user")), mobile: isPhoneSession(c, c.get("user").username) }, b.plans, b.id, b.revision) });
 });
 socialApp.post("/times", async (c) => {
   const s = await scope(c.get("user"));
@@ -843,6 +844,55 @@ socialApp.post("/rules", async (c) => {
   const b = await c.req.json<{ rule: RuleInput; id?: string; revision?: string }>();
   return c.json({ id: await saveRule(await scope(c.get("user")), b.rule, b.id, b.revision) });
 });
+// History is display-only. It never enters the posting queue or the duplicate checks for Finals.
+socialApp.get("/calendar-history", async c => {
+  const s = await scope(c.get("user"));
+  const from = Number(c.req.query("from"));
+  const until = Number(c.req.query("until"));
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(until) || from >= until)
+    throw new Invalid("Choose calendar dates.");
+  const profiles = accounts(s).filter(a => a.platform === "instagram");
+  const warnings: string[] = [];
+  const groups = await Promise.all(profiles.map(async a => {
+    try {
+      const feed = await instagramGrid(a, { from, until, signal: c.req.raw.signal });
+      const report = storedReport(s, a);
+      const trials = new Map((report ? withDecisions(s, a, report).rows : []).map(r => [r.id, r]));
+      const phone = new Set(db().prepare("SELECT media FROM social_phone_posts WHERE " + profileWhere)
+        .all(...trialKeys(s, a)).map(r => r.media));
+      return feed.map((m): CalendarPost => {
+        const trial = trials.get(m.id);
+        const confirmed = trial && (!trial.inferred || trial.classification === "trial");
+        const kind = m.kind !== "Reel" ? m.kind ?? "Post"
+          : confirmed ? (m.shared || trial.released ? "Released trial" : "Trial")
+          : trial?.classification !== "regular" && m.shared === false ? "Likely trial" : "Reel";
+        return {
+          id: "instagram/" + a.key + "/" + m.id, mediaId: m.id, account: a.key, handle: a.handle, platform: "instagram",
+          itemId: "", versionId: "", title: m.title, label: m.title, caption: m.caption ?? "", at: m.at, finishedAt: m.at,
+          url: m.url, state: "done", instagram: { cover: m.cover, kind }, mobile: phone.has(m.id) ? 1 : null,
+        };
+      });
+    } catch {
+      warnings.push("Couldn’t load Instagram history for @" + a.handle + ".");
+      return [];
+    }
+  }));
+  return c.json({ posts: groups.flat(), warnings });
+});
+
+socialApp.post("/calendar-phone", async c => {
+  const user = c.get("user");
+  const s = await scope(user);
+  const body = await c.req.json().catch(() => null);
+  const a = metaAccount(s, body?.account);
+  if (user.viewOnly || a.platform !== "instagram" || !(await permitted(s)) ||
+      typeof body.mediaId !== "string" || !/^\d+$/.test(body.mediaId) || typeof body.phone !== "boolean")
+    throw new Invalid("Check the selected Instagram post.");
+  db().prepare(body.phone ? "INSERT OR IGNORE INTO social_phone_posts VALUES(?,?,?,?)"
+    : "DELETE FROM social_phone_posts WHERE " + profileWhere + " AND media=?").run(...trialKeys(s, a), body.mediaId);
+  return c.json({ ok: true });
+});
+
 socialApp.get("/:report", async (c) => {
   const s = await scope(c.get("user"));
   const a = metaAccount(s, c.req.query("account"));

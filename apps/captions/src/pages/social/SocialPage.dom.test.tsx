@@ -420,7 +420,8 @@ it("shows recent Queue posts immediately during revalidation and replaces them o
 it("allows rapid month changes and ignores superseded history responses", async () => {
   const waiting: ((data: SocialHome) => void)[] = [];
   let slow = false;
-  await show(() => (slow ? new Promise<SocialHome>((resolve) => waiting.push(resolve)) : home), "/scheduler");
+  await show(url => url.includes("/calendar-history?") ? { posts: [], warnings: [] } :
+    (slow ? new Promise<SocialHome>((resolve) => waiting.push(resolve)) : home), "/scheduler");
   slow = true;
   await press("Next month");
   expect(document.body.textContent).toContain("Loading calendar history");
@@ -557,4 +558,59 @@ it("separates inferred trials from confirmed ones and lets the owner correct a c
   expect(button("Confirm trial")).toBeTruthy();
   await press("Not the same video");
   expect(decision).toEqual({ account: "ig2", mediaId: "123", field: "match", value: "different" });
+});
+
+it("merges Instagram history with local trials and keeps imported events read-only", async () => {
+  const at = Date.parse("2025-03-11T13:00Z");
+  const done = { ...post, state: "done", at, mediaId: "111", label: "Finished", mobile: 1 };
+  const remote = { ...done, instagram: { kind: "Reel" }, itemId: "", versionId: "", trial: undefined, mobile: null };
+  await show(url => url.includes("/calendar-history?") ? { warnings: [], posts: [
+    { ...remote, id: "duplicate", label: "Duplicate" },
+    { ...remote, id: "external", mediaId: "222", label: "From Instagram", url: "https://www.instagram.com/reel/sample/" },
+  ] } : { ...home, posts: [done] }, "/scheduler/calendar?account=ig2&day=" + at);
+  expect(document.querySelector('button[title*="Duplicate"]')).toBeNull();
+  const local = document.querySelector<HTMLButtonElement>('button[title*="Finished"]')!;
+  expect(local.textContent).toContain("Trial");
+  expect(local.textContent).toContain("Publisher · Mobile");
+  await click(local);
+  expect(button("Release or repost")).toBeTruthy();
+  await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+  await click(document.querySelector<HTMLButtonElement>('button[title*="From Instagram"]')!);
+  const dialog = document.querySelector('[role="dialog"]')!;
+  expect(dialog.textContent).toContain("Instagram import");
+  expect(dialog.textContent).toContain("Mark as posted from phone");
+  expect(dialog.querySelector("video")).toBeNull();
+  expect(dialog.textContent).not.toMatch(/Cancel schedule|Move to|Open in Finals/);
+});
+
+it("offers regular publishing immediately or later from the video picker", async () => {
+  await show(() => home, "/scheduler/calendar?account=ig2");
+  await press("New post");
+  await press("Publish now");
+  await click(document.querySelector<HTMLButtonElement>("[data-video-choice]")!);
+  expect(document.querySelector<HTMLSelectElement>('[aria-label="Reel type"]')?.value).toBe("");
+  expect(button("Publish now").disabled).toBe(false);
+  await press("Schedule");
+  expect(button("Schedule post")).toBeTruthy();
+  expect(document.querySelector<HTMLSelectElement>('[aria-label="Reel type"]')?.value).toBe("");
+});
+
+it("keeps local posts visible during a month jump and discards late Instagram results", async () => {
+  let resolve!: (v: unknown) => void;
+  const at = Date.parse("2025-03-11T13:00Z");
+  const requests: string[] = [];
+  await show(url => {
+    if (!url.includes("/calendar-history?")) return { ...home, posts: [{ ...post, at }] };
+    requests.push(url);
+    if (requests.length === 1) return new Promise(r => { resolve = r; });
+    return { warnings: ["Instagram unavailable"], posts: [] };
+  }, "/scheduler/calendar?day=" + at);
+  expect(document.querySelector('button[title*="Trial"]')).toBeTruthy();
+  await press("Jump to month");
+  await press("Previous year");
+  await press(new Date(2024, 2, 1).toLocaleString(undefined, { month: "short" }));
+  expect(requests.at(-1)).toContain("from=" + Date.UTC(2024, 2, -7));
+  await act(async () => resolve({ posts: [], warnings: ["Stale result"] }));
+  expect(document.body.textContent).toContain("Instagram unavailable");
+  expect(document.body.textContent).not.toContain("Stale result");
 });

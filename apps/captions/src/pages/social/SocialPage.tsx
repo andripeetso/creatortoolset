@@ -4,7 +4,7 @@ import type { WeeklySlot } from "@contracts/posting-times";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { ChevronDown, RefreshCw } from "lucide-react";
-import type { SocialHome } from "@contracts/social";
+import type { InstagramHistory, SocialHome } from "@contracts/social";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { Channels } from "./Channels";
 import { publisherClock, ZoneContext, ZonePicker, localZone } from "./PublisherClock";
@@ -88,10 +88,12 @@ function Social() {
   }, [linkedDay, zone]);
   const planning = page === "calendar" || page === "queue";
   let path = "?tab=" + page;
+  let historyPath: string | null = null;
   if (page === "calendar") {
     const from = Date.UTC(day.getFullYear(), day.getMonth(), -7);
     const until = Date.UTC(day.getFullYear(), day.getMonth() + 1, 9);
     path += "&from=" + from + "&until=" + until;
+    if (from <= Date.now()) historyPath = "/calendar-history?from=" + from + "&until=" + until;
   }
   const {
     data: home,
@@ -115,6 +117,10 @@ function Social() {
     ? accounts.find((a) => (account ? a.key === account : a.platform === query.get("platform")))?.platform
     : undefined;
 
+  const imported = useReport<InstagramHistory>(
+    !grid && (!platform || platform === "instagram") && accounts.some(a => a.platform === "instagram") ? historyPath : null,
+    5 * 60000,
+  );
   const destination = (key: string) =>
     key === "times" && planning && account ? base + "times?account=" + encodeURIComponent(account) : link(key);
   const props = home && { home, editable, account, refresh };
@@ -187,7 +193,7 @@ function Social() {
               </div>
             )}
             {(planning || page === "times" || page === "replies") && (
-              <Button variant="outline" size="icon-sm" className="shrink-0" aria-label="Refresh" disabled={busy} onClick={refresh}>
+              <Button variant="outline" size="icon-sm" className="shrink-0" aria-label="Refresh" disabled={busy} onClick={() => { refresh(); imported.refresh(); }}>
                 <RefreshCw className={busy ? "animate-spin" : ""} />
               </Button>
             )}
@@ -229,6 +235,13 @@ function Social() {
               )}
             </p>
           )}
+          {imported.busy && !imported.data && <p role="status" className={muted}>Loading Instagram history…</p>}
+          {(imported.error || !!imported.data?.warnings?.length) && (
+            <div className="flex flex-wrap items-center gap-2 text-sm" role="status">
+              {imported.error || imported.data?.warnings.join(" ")}
+              <Button size="sm" variant="outline" disabled={imported.busy} onClick={imported.refresh}>Retry history</Button>
+            </div>
+          )}
           {props &&
             (!needsProfile || account || !accounts.length) &&
             (planning ? (
@@ -238,7 +251,9 @@ function Social() {
                 schedules={home?.schedules}
                 queue={page === "queue"}
                 checked={checked}
-                loadingRange={partial}
+                loadingRange={partial || (imported.busy && !imported.data)}
+                imported={imported.data?.posts}
+                refreshHistory={imported.refresh}
                 {...props}
                 day={day}
                 setDay={setDay}

@@ -35,7 +35,15 @@ export interface BatchPlan extends Plan {
 export interface BatchResult {
   results: Array<{ error?: string; id?: string }>;
 }
+export interface InstagramHistory {
+  posts: CalendarPost[];
+  warnings: string[];
+}
+
 export interface CalendarPost extends Omit<Publication, "state"> {
+  /** Verified Publisher mobile session, or a manual label on imported Instagram posts. */
+  mobile?: number | null;
+  instagram?: { cover?: string; kind: "Trial" | "Likely trial" | "Released trial" | "Reel" | "Post" | "Carousel" };
   state: Publication["state"] | "scheduled" | "cancelled";
   title: string;
   label: string;
@@ -74,6 +82,8 @@ export interface SocialHome {
   rules: ReplyRule[];
 }
 export interface GridPost {
+  caption?: string;
+  kind?: "Reel" | "Carousel" | "Post";
   id: string;
   at: number;
   title: string;

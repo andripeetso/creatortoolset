@@ -2,7 +2,7 @@ import { ownedProjects } from "../lib/workshop/workspace";
 import { Hono } from "hono";
 import { randomBytes, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
-import type { AuthVars } from "../auth";
+import { isPhoneSession, type AuthVars } from "../auth";
 import { shortTitle, PUBLISH_LABEL, PUBLISH_MOVES, TRIALS, type DestinationOptions, type PendingPost, type Publication, type PublishAccount, type PublishInput, type PublishPlatform, type PublishState, type PublishView, type Trial } from "../../contracts/publish";
 import { publishReel, UnconfirmedPost } from "../lib/connectors/publish";
 import { freshToken } from "../lib/connectors/platforms";
@@ -139,7 +139,7 @@ export async function deliveryProblem(key: string, trial: boolean, available = o
   }
 }
 
-type Target = { title: string; label: string; retry?: string; user: string; libraryId: string; pieceId: string; itemId: string; versionId: string; key: string; type: string; caption: string; trial?: Trial };
+type Target = { mobile?: boolean; title: string; label: string; retry?: string; user: string; libraryId: string; pieceId: string; itemId: string; versionId: string; key: string; type: string; caption: string; trial?: Trial };
 
 /** Recheck the exact file and connection after every wait that precedes a public post. */
 export function currentPublication(o: Target, account: StoredAccount): boolean {
@@ -287,7 +287,7 @@ publishApp.post("/:id/pieces/:pid/items/:iid/publish", async (c) => {
   if (!gate.ok) return c.json(gate.body, gate.status);
   const problem = await deliveryProblem(v.source_key, jobs.some((j) => !!j.options?.trial));
   if (problem) return c.json({ error: problem, code: "conflict" }, 409);
-  const target: Target = { title: piece.label, label: item.label || v.title || "Video", user, libraryId, pieceId: piece.id, itemId: item.id, versionId: item.version_id, key: v.source_key, type: v.mime ?? "video/mp4", caption: "" };
+  const target: Target = { mobile: isPhoneSession(c, user), title: piece.label, label: item.label || v.title || "Video", user, libraryId, pieceId: piece.id, itemId: item.id, versionId: item.version_id, key: v.source_key, type: v.mime ?? "video/mp4", caption: "" };
   const conflict = startPosts(target, jobs);
   if (conflict) return c.json({ error: conflict, code: "conflict" }, 409);
   return c.json(await viewOf(user, libraryId, piece.id), 202);
@@ -306,9 +306,9 @@ export function retryProblem(version: string, account: string, retry?: string, p
 
 /** Reserve inside writeBatch. The caller only starts the upload after the transaction commits. */
 export function reservePublication(id: string, target: Target, account: StoredAccount) {
-  db().prepare(`INSERT INTO publications (id, piece_item_id, account, platform, handle, trial, state, created_by, created_at, version_id, title, label, caption)
-    VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)`).run(id, target.itemId, account.key, account.platform, account.handle,
-    target.trial ?? null, target.user, Date.now(), target.versionId, target.title, target.label, target.caption);
+  db().prepare(`INSERT INTO publications (id, piece_item_id, account, platform, handle, trial, state, created_by, created_at, version_id, title, label, caption, mobile)
+    VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)`).run(id, target.itemId, account.key, account.platform, account.handle,
+    target.trial ?? null, target.user, Date.now(), target.versionId, target.title, target.label, target.caption, target.mobile ? 1 : null);
   return () => run(id, target, account);
 }
 

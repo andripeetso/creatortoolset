@@ -969,3 +969,52 @@ it("saves account-scoped trial history and reversible corrections without repeat
   expect(await load()).toMatchObject({ facebook: "review", classification: "trial" });
   expect(seen.length).toBe(count);
 });
+
+it("loads paginated Instagram history within calendar boundaries and persists manual phone labels", async () => {
+  const from = Date.parse("2025-05-01T06:00Z");
+  const until = Date.parse("2025-06-01T06:00Z");
+  const item = (id: string, at: number) => ({
+    id, timestamp: new Date(at).toISOString(), media_product_type: "REELS", media_type: "VIDEO",
+    permalink: "https://www.instagram.com/reel/" + id + "/", caption: "A clip", media_url: "https://example.com/private",
+  });
+  const seen = meta(url => url.includes("after=next") ?
+    { data: [item("102", from - 1), { ...item("103", from), is_shared_to_feed: false }] } :
+    { data: [item("100", until), item("101", until - 1)], paging: { next: "ignore", cursors: { after: "next" } } });
+  const read = async () => (await (await call("/api/library/social/calendar-history?from=" + from + "&until=" + until)).json()) as SocialHome;
+  const history = await read();
+  expect(seen).toHaveLength(2);
+  expect(history.posts.map(p => [p.mediaId, p.instagram?.kind, p.mobile])).toEqual([
+    ["101", "Reel", null], ["103", "Likely trial", null],
+  ]);
+  expect(JSON.stringify(history)).not.toContain("private");
+  const body = { account: "instagram:ig1", mediaId: "103", phone: true };
+  const route = "/api/library/social/calendar-phone";
+  expect((await call(route, body, nico)).status).toBe(400);
+  expect((await call(route, body)).status).toBe(200);
+  expect((await read()).posts[1]?.mobile).toBe(1);
+  await call(route, { ...body, phone: false });
+  expect((await read()).posts[1]?.mobile).toBeNull();
+});
+
+it("records mobile Publisher sessions for immediate and scheduled regular Reels", async () => {
+  const { issueSession } = await import("../lib/clients");
+  const { token } = issueSession({ subject: "ana", scopes: ["read", "write"], client: { deviceType: "mobile" } });
+  const mobile = { ...auth, authorization: "Bearer " + token };
+  const now = await final();
+  const later = await final();
+  const account = "instagram:ig1";
+  const seen = meta();
+  expect((await now.send({ accounts: [account], caption: "First" }, mobile)).status).toBe(202);
+  await settled(now.at);
+  const item = later.piece.items[0]!;
+  const at = Date.now() + 30 * 86400000;
+  const scheduled = await call("/api/library/social/schedule", {
+    plans: [{ account, itemId: item.id, versionId: item.versionId, at, caption: "Next" }],
+  }, mobile);
+  expect(scheduled.status).toBe(200);
+  const posts = ((await (await call("/api/library/social?tab=calendar")).json()) as SocialHome).posts;
+  for (const id of [now.piece.items[0]!.id, item.id]) {
+    expect(posts.find(p => p.itemId === id)).toMatchObject({ mobile: 1, trial: null });
+  }
+  expect(seen.find(r => r.url.endsWith("/ig1/media"))?.body).toMatchObject({ share_to_feed: true });
+});

@@ -2,7 +2,7 @@ import { useClock, zoneName } from "./PublisherClock";
 import { PlatformMark } from "./PlatformMark";
 import { useState } from "react";
 import { Link, useSearchParams } from "react-router";
-import { ChevronLeft, ChevronRight, Plus } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import { destinationName, type CalendarPost, type Plan, type SocialHome } from "@contracts/social";
 import type { PendingPost, Publication } from "@contracts/publish";
 import { Button } from "@/components/ui/button";
@@ -10,13 +10,14 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { occupiedMinutes, type PostingTimes } from "@contracts/posting-times";
 import { InstagramGrid } from "./InstagramGrid";
 import { Week, weekOf } from "./Week";
+import { TrialActions } from "./TrialActions";
 import { PostComposer } from "./PostComposer";
 import { undoable, undoRevision } from "@/lib/undo";
 import { Alert, base, input, social, useAction, useReport, type Panel } from "./shared";
 
 import { Queue } from "./Queue";
 import { Series } from "./Series";
-import { dayKey, status, thumb, postsByDay, needsAttention } from "./planning";
+import { dayKey, status, thumb, calendarCover, calendarKind, calendarSource, mergeHistory, postsByDay, needsAttention } from "./planning";
 
 const planOf = (p: CalendarPost): Plan => ({
   at: p.at,
@@ -35,6 +36,8 @@ type DialogAction =
 export function Calendar(
   props: Panel & {
     queue?: boolean;
+    imported?: CalendarPost[];
+    refreshHistory?: () => void;
     schedules?: PostingTimes[];
     checked?: number;
     loadingRange?: boolean;
@@ -64,6 +67,7 @@ export function Calendar(
   const picker = useReport<SocialHome>(editable && action && props.day ? "?tab=composer" : null);
   const data = props.day ? picker.data : home;
   const edit = action && "post" in action ? action.post : undefined;
+  const source = useAction();
   const cancel = useAction();
   const move = useAction();
   const [proposal, setProposal] = useState<{ id: string; revision: string; at: number; confirmed?: string }>();
@@ -77,7 +81,7 @@ export function Calendar(
   // The live feed owns every pending post and warning. Only merge older completed rows on demand.
   const liveIds = new Set(home.posts.map((p) => p.id));
   const older = history.data?.posts.filter((p) => p.state === "done" && (!props.queue || !p.error) && !liveIds.has(p.id)) ?? [];
-  const posts = [...older, ...home.posts].filter(
+  const posts = mergeHistory([...older, ...home.posts], props.imported ?? []).filter(
     (p) => (!props.platform || props.platform === p.platform) && (!account || p.account === account) && p.state !== "cancelled",
   );
   const visible =
@@ -168,9 +172,17 @@ export function Calendar(
   function detailsFor(p: CalendarPost) {
     const matches = (v: SocialHome["videos"][number]) => v.itemId === p.itemId && v.versionId === p.versionId;
     const v = home.videos.find(matches) ?? history.data?.videos.find(matches);
+    const markPhone = (phone: boolean) => social("/calendar-phone", { account: p.account, mediaId: p.mediaId, phone });
     return (
       <article className="grid min-w-0 items-start gap-4 text-sm sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] sm:gap-6" key={p.id}>
         <div className="overflow-hidden rounded-xl bg-black sm:sticky sm:top-0">
+          {p.instagram ? (
+            <a href={p.url} target="_blank" rel="noreferrer" className="block text-center text-sm text-white">
+              {p.instagram.cover && <img className="mx-auto max-h-[36dvh] w-full object-contain sm:max-h-[60dvh]"
+                src={p.instagram.cover} referrerPolicy="no-referrer" alt={p.label} />}
+              <span className="block py-3">Open in Instagram ↗</span>
+            </a>
+          ) : <>
           <video
             controls
             playsInline
@@ -186,12 +198,14 @@ export function Calendar(
           <p hidden className="px-3 py-2 text-sm text-white">
             Preview unavailable. Check the video in Finals.
           </p>
+          </>}
         </div>
         <div className="min-w-0 space-y-3">
           <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
             <PlatformMark platform={p.platform} />
             {destinationName(p)}
-            {p.trial && <span className="rounded-md bg-violet-500/10 px-2 py-1 text-violet-300">Trial reel</span>}
+            {calendarKind(p) && <span className="rounded-md bg-violet-500/10 px-2 py-1 text-violet-700 dark:text-violet-300">{calendarKind(p)}</span>}
+            <span className="text-muted-foreground">{calendarSource(p)}</span>
           </div>
           <div>
             <h3 className="break-words text-lg font-semibold leading-tight">
@@ -216,15 +230,26 @@ export function Calendar(
           </div>
           {p.caption && <p className="whitespace-pre-line break-words pr-2 leading-relaxed">{p.caption}</p>}
           <div className="flex flex-wrap gap-2">
-            {p.trial && (
+            {p.state === "done" && (p.trial || p.instagram?.kind === "Trial") && (
+              <TrialActions home={home} account={p.account} editable={editable} refresh={refresh}
+                title={p.label || p.title} post={p} url={p.url} mediaId={p.mediaId} cover={p.instagram?.cover}
+                onRelease={props.refreshHistory} />
+            )}
+            {p.instagram && editable && <Button size="sm" variant="outline" disabled={source.busy} onClick={() =>
+              void source.run(() => markPhone(!p.mobile), () => {
+                props.refreshHistory?.();
+                undoable("Phone label updated", () => markPhone(!!p.mobile).then(props.refreshHistory));
+              })}>{p.mobile ? "Remove phone label" : "Mark as posted from phone"}</Button>}
+            {p.instagram && <Alert error={source.error} />}
+            {(p.trial || (p.instagram && !["Post", "Carousel", "Reel"].includes(p.instagram.kind))) && (
               <Link
                 className="rounded-md border px-3 py-1.5 font-medium hover:bg-muted"
-                to={base + "trials?" + new URLSearchParams({ account: p.account, ...(v && { piece: v.pieceId }) })}
+                to={base + "trials?" + new URLSearchParams({ account: p.account, ...(p.instagram ? { view: "facebook" } : v && { piece: v.pieceId }) })}
               >
                 Trial results
               </Link>
             )}
-            {p.url && (
+            {p.url && !p.instagram && (
               <a className="rounded-md border px-3 py-1.5 font-medium hover:bg-muted" target="_blank" rel="noreferrer" href={p.url}>
                 View post
               </a>
@@ -427,7 +452,7 @@ export function Calendar(
           }
           initialAt={action.kind === "new" ? action.at : undefined}
           schedules={props.schedules}
-          trial={!!query.get("trial")}
+          trial={query.get("trial") === "manual"}
           initial={initial}
           day={action.kind === "new" ? (action.day ?? postingDay) : postingDay}
           later={action.kind !== "publish"}
@@ -471,6 +496,7 @@ function Month({
   onNew?: (day: Date) => void;
 }) {
   const [agenda, open] = useState<Date>();
+  const [jump, setJump] = useState<number>();
   const clock = useClock();
   const { when } = clock;
   const zone = zoneName(clock.zone);
@@ -509,8 +535,33 @@ function Month({
             <ChevronRight />
           </Button>
           <h2 className="ml-1 text-lg font-semibold tracking-tight sm:text-xl">
-            {day.toLocaleString(undefined, { month: "long", year: "numeric" })}
+            <button aria-label="Jump to month" aria-haspopup="dialog" className="inline-flex items-center gap-1 rounded-md px-1 py-1 hover:bg-muted"
+              disabled={disabled} onClick={() => setJump(year)}>
+              {day.toLocaleString(undefined, { month: "long", year: "numeric" })}<ChevronDown className="size-4" />
+            </button>
           </h2>
+          {jump !== undefined && (
+            <Dialog open onOpenChange={value => { if (!value) setJump(undefined); }}>
+              <DialogContent className="max-w-sm">
+                <DialogTitle>Jump to month</DialogTitle>
+                <DialogDescription className="sr-only">Choose a year and month for the calendar.</DialogDescription>
+                <div className="flex items-center justify-between">
+                  <Button variant="outline" size="icon" aria-label="Previous year" onClick={() => setJump(jump - 1)}><ChevronLeft /></Button>
+                  <strong aria-live="polite">{jump}</strong>
+                  <Button variant="outline" size="icon" aria-label="Next year" onClick={() => setJump(jump + 1)}><ChevronRight /></Button>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {Array.from({ length: 12 }, (_, index) => {
+                    const date = new Date(jump, index, 1);
+                    return <Button key={index} className="min-h-11" variant={jump === year && index === month ? "default" : "outline"}
+                      onClick={() => { setDay(date); setJump(undefined); }}>
+                      {date.toLocaleString(undefined, { month: "short" })}
+                    </Button>;
+                  })}
+                </div>
+              </DialogContent>
+            </Dialog>
+          )}
         </div>
         {actions}
       </div>
@@ -560,7 +611,7 @@ function Month({
                 </span>
               )}
               {events.slice(0, 2).map((p) => {
-                const description = [clock.time(p.at), destinationName(p), p.trial && "Trial", label(p), status[p.state]]
+                const description = [clock.time(p.at), destinationName(p), calendarKind(p), calendarSource(p), label(p), status[p.state]]
                   .filter(Boolean)
                   .join(" · ");
                 return (
@@ -578,7 +629,7 @@ function Month({
                     <img
                       alt=""
                       loading="lazy"
-                      src={thumb(p.versionId)}
+                      referrerPolicy="no-referrer" src={calendarCover(p)}
                       className="hidden h-9 w-7 shrink-0 rounded bg-muted object-cover lg:block"
                     />
                     <span className="min-w-0">
@@ -586,10 +637,12 @@ function Month({
                         <PlatformMark className="size-3.5 shrink-0" platform={p.platform} />
                         {clock.time(p.at)}
                         <span className="truncate text-[11px] font-normal">
-                          {needsAttention(p, Date.now()) ? "Check" : p.state === "done" ? "Published" : p.trial ? "Trial" : ""}
+                          {p.state === "done" && !!calendarKind(p) && "✓ "}
+                          {needsAttention(p, Date.now()) ? "Check" : calendarKind(p) || (p.state === "done" ? "Published" : "")}
                         </span>
                       </span>
                       <span className="block truncate">{label(p)}</span>
+                      {(p.instagram || !!p.mobile) && <span className="block truncate text-[10px] opacity-80">{calendarSource(p)}</span>}
                     </span>
                   </button>
                 );
@@ -627,11 +680,11 @@ function Month({
                 className="flex items-center gap-3 rounded-lg p-2 text-left text-sm hover:bg-muted"
                 onClick={() => onSelect(p)}
               >
-                <img className="h-14 w-11 rounded-md bg-muted object-cover" alt="" src={thumb(p.versionId)} />
+                <img className="h-14 w-11 rounded-md bg-muted object-cover" alt="" referrerPolicy="no-referrer" src={calendarCover(p)} />
                 <span className="min-w-0">
                   <span className="block text-xs text-muted-foreground">
                     {clock.time(p.at)} · {destinationName(p)} · {status[p.state]}
-                    {p.trial && " · Trial"}
+                    {calendarKind(p) && " · " + calendarKind(p)} · {calendarSource(p)}
                   </span>
                   {label(p)}
                 </span>

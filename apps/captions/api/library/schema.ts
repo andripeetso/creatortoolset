@@ -1071,4 +1071,10 @@ export const MIGRATIONS: string[] = [
      owner TEXT NOT NULL, workspace TEXT NOT NULL, account TEXT NOT NULL, media TEXT NOT NULL,
      classification TEXT, match TEXT, PRIMARY KEY(owner,workspace,account,media)
    );`,
+  `ALTER TABLE social_schedule ADD COLUMN mobile INTEGER;
+   ALTER TABLE publications ADD COLUMN mobile INTEGER;
+   CREATE TABLE social_phone_posts (
+     owner TEXT NOT NULL, workspace TEXT NOT NULL, account TEXT NOT NULL, media TEXT NOT NULL,
+     PRIMARY KEY(owner,workspace,account,media)
+   );`,
 ];

@@ -6,7 +6,7 @@ import { occupiedMinutes, slotsBetween, type PostingTimes } from "@contracts/pos
 import { destinationName, type CalendarPost } from "@contracts/social";
 import type { PublishAccount } from "@contracts/publish";
 import { Button } from "@/components/ui/button";
-import { dayKey, needsAttention, postsByDay, status, thumb } from "./planning";
+import { dayKey, needsAttention, postsByDay, status, calendarCover, calendarKind, calendarSource } from "./planning";
 import { muted } from "./shared";
 
 export const network = (name: string) => (name === "instagram" ? "IG" : name === "facebook" ? "FB" : "YT");
@@ -213,7 +213,7 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
                     key={row.id}
                     draggable={movable}
                     disabled={disabled}
-                    aria-label={[row.label, when(row.at), destinationName(row), row.trial && "Trial", status[row.state]]
+                    aria-label={[row.label, when(row.at), destinationName(row), calendarKind(row), calendarSource(row), status[row.state]]
                       .filter(Boolean)
                       .join(" · ")}
                     onDragStart={(e) => {
@@ -239,14 +239,14 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
                         draggable={false}
                         loading="lazy"
                         className="absolute inset-0 h-full w-full object-cover"
-                        src={thumb(row.versionId)}
+                        referrerPolicy="no-referrer" src={calendarCover(row)}
                       />
                       <span className="absolute left-1.5 top-1.5 rounded bg-black/75 px-1.5 py-0.5 text-xs font-medium tabular-nums text-white">
                         {at}
                       </span>
-                      {row.trial && (
+                      {calendarKind(row) && (
                         <span className="absolute bottom-1.5 left-1.5 rounded bg-violet-700 px-1.5 py-0.5 text-xs font-medium text-white">
-                          Trial
+                          {calendarKind(row)}
                         </span>
                       )}
                     </span>
@@ -267,7 +267,7 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
                               : "text-muted-foreground")
                         }
                       >
-                        {warning ? "Needs attention" : status[row.state]}
+                        {warning ? "Needs attention" : status[row.state]}{(row.instagram || !!row.mobile) && " · " + calendarSource(row)}
                       </span>
                     </span>
                   </button>

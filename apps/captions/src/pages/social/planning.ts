@@ -5,6 +5,28 @@ import type { CalendarPost, TrialStats } from "@contracts/social";
 const pad = (n: number) => String(n).padStart(2, "0");
 export const dayKey = (d: Date) => [d.getFullYear(), pad(d.getMonth() + 1), pad(d.getDate())].join("-");
 export const thumb = (id: string) => "/api/library/media/" + encodeURIComponent(id) + "/thumb";
+export const calendarCover = (p: CalendarPost) => p.instagram ? p.instagram.cover : thumb(p.versionId);
+export const calendarKind = (p: CalendarPost) =>
+  p.instagram?.kind ?? (p.trial ? "Trial" : p.platform === "instagram" ? "Regular Reel" : "");
+export const calendarSource = (p: CalendarPost) =>
+  p.instagram ? (p.mobile ? "Instagram · Phone" : "Instagram import") : p.mobile ? "Publisher · Mobile" : "Publisher";
+
+// The same Reel can arrive from both Publisher and the Instagram feed, or on overlapping pages.
+export function mergeHistory(local: CalendarPost[], imported: CalendarPost[]) {
+  const seen = new Set<string>();
+  const keys = (p: CalendarPost) => [p.mediaId, p.url?.split(/[?#]/)[0]?.replace(/\/$/, "")]
+    .filter(Boolean).map(value => p.account + "/" + value);
+  for (const p of local) for (const key of keys(p)) seen.add(key);
+  const extra = imported.filter(p => {
+    if (!p.instagram) return false;
+    const aliases = keys(p);
+    if (aliases.some(k => seen.has(k))) return false;
+    for (const key of aliases) seen.add(key);
+    return true;
+  });
+  return [...local, ...extra].sort((a, b) => a.at - b.at);
+}
+
 export const status = {
   scheduled: "Scheduled",
   running: "Publishing",

@@ -266,6 +266,24 @@ export function PostComposer({
           </DialogDescription>
         </div>
         <div className="min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5">
+          {!edit && (
+            <div role="group" aria-label="Posting time" className="mx-auto mb-4 flex max-w-sm gap-1 rounded-lg bg-muted p-1">
+              {[false, true].map((value) => (
+                <Button
+                  key={String(value)}
+                  type="button"
+                  size="sm"
+                  className="flex-1"
+                  aria-pressed={later === value}
+                  variant={later === value ? "outline" : "ghost"}
+                  disabled={save.busy || !!confirmation}
+                  onClick={() => setLater(value)}
+                >
+                  {value ? "Schedule" : picking ? "Publish now" : "Now"}
+                </Button>
+              ))}
+            </div>
+          )}
           {selected && !video && <Alert error="This video changed. Review the current version in Finals." />}
           {picking ? (
             <div className="space-y-3">
@@ -360,23 +378,6 @@ export function PostComposer({
                 </div>
               )}
               <div className="min-w-0 space-y-4">
-                {!edit && (
-                  <div role="group" aria-label="Posting time" className="flex gap-1 rounded-lg bg-muted p-1">
-                    {[false, true].map((value) => (
-                      <Button
-                        key={String(value)}
-                        type="button"
-                        size="sm"
-                        className="flex-1"
-                        aria-pressed={later === value}
-                        variant={later === value ? "outline" : "ghost"}
-                        onClick={() => setLater(value)}
-                      >
-                        {value ? "Schedule" : "Now"}
-                      </Button>
-                    ))}
-                  </div>
-                )}
                 {unavailable && <Alert error="An account was disconnected. Close and reopen to choose accounts again." />}
                 {(!repost || choices.some(blocked)) && <div role="group" aria-label="Post to" className="space-y-2">
                   <h3 className="text-sm font-medium">Post to</h3>
@@ -454,7 +455,7 @@ export function PostComposer({
                       )}
                       {a.platform === "instagram" && !repost && (
                         <label className="block text-sm">
-                          Audience
+                          Reel type
                           <select
                             aria-label="Reel type"
                             className={input}
@@ -465,6 +466,7 @@ export function PostComposer({
                             <option value="manual">Manual trial</option>
                             <option value="auto">Automatic trial</option>
                           </select>
+                          {!d.trial && <span className="mt-1 block text-xs text-muted-foreground">Shared with followers and shown in your feed.</span>}
                           {d.trial && (
                             <span className="mt-1 block text-xs text-muted-foreground">
                               {d.trial === "manual"
@@ -635,6 +637,7 @@ export function PostComposer({
                       return (
                         <p key={a.key} className="break-words">
                           {repost ? "Regular Reel" : destinationName(a)}
+                          {!repost && !draft.trial && a.platform === "instagram" && " · Regular Reel"}
                           {draft.trial ? " · " + (draft.trial === "manual" ? "Manual trial" : "Automatic trial") : ""}
                           {" · "}
                           {later ? (Number.isFinite(at) && local(at) === draft.at ? when(at) : "Check time") : "Publish now"}
