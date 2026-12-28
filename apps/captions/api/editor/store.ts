@@ -1135,6 +1135,26 @@ export async function missingClips(username: string, versionIds: string[]): Prom
   return versionIds.filter((_, i) => !seen[i]);
 }
 
+/**
+ * What a step stopped for its footage says (worker.ts stillReadable). The owner of the edit's workspace is told which
+ * clip and what happened to it, so they can put it right; anyone else gets the plain line, never the name of a clip
+ * they may not see.
+ */
+export function footageStop(actor: string, e: EditMeta, variant?: string): string {
+  const plain = "Some footage was deleted or cannot be read by this account";
+  if (e.workspaceId !== homeOf(actor)) return plain;
+  const draft = variant ? readDraft(e.id, variant) : null;
+  const drafted = Object.values(draft?.timeline?.sources ?? {}).filter((s) => s.versionId && !s.file && !s.local).map((s) => s.versionId);
+  const state = libraryDb().prepare("SELECT a.title, a.trashed_at, a.left_hidden_at FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?");
+  const said = [...new Set([...e.sources, ...(typeof e.song === "string" ? [e.song] : []), ...drafted])].flatMap((id) => {
+    const row = state.get(id) as { title: string; trashed_at: number | null; left_hidden_at: number | null } | undefined;
+    if (!row) return [`“${id}” is not a clip in the Media Library`];
+    if (row.trashed_at) return [`“${row.title}” is in the trash`];
+    return row.left_hidden_at ? [`“${row.title}” is hidden while a folder on its computer is unread`] : [];
+  });
+  return said.length ? `${plain}: ${said.slice(0, 5).join("; ")}`.slice(0, 500) : plain;
+}
+
 /** Every library clip the edit uses: its footage, its song, its intro and each draft's B-roll (a timeline's sources except edit-own cards and uningested local clips). */
 export function clipsOf(e: EditMeta): string[] {
   const out = new Set([...e.sources, ...(e.song ? [e.song] : []), ...(e.intro ? [e.intro.source, ...(e.intro.reaction ? [e.intro.reaction] : [])] : [])]);

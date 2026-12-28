@@ -27,7 +27,7 @@ import { syncReviewMaterializingFlag } from "./materialize";
 import { editLeaves, markStart } from "./preview";
 import { reviseReqPath } from "./revise";
 import { draining } from "../server-update";
-import { DRAFT, draftNames, editRole, editSources, markDraftSync, ownerOf, purgeEdits, queueVersion, readDraft, readEdit, saveStep, sourcesWorkspace, spending, unreadNote, type EditMeta, seesEdit } from "./store";
+import { DRAFT, draftNames, editRole, editSources, footageStop, markDraftSync, ownerOf, purgeEdits, queueVersion, readDraft, readEdit, saveStep, sourcesWorkspace, spending, unreadNote, type EditMeta, seesEdit } from "./store";
 
 export type { StepContext } from "./engine";
 
@@ -326,7 +326,7 @@ async function runStep(db: DatabaseSync, job: JobRow, now: number, ctl: AbortCon
   }
   if (!edit || edit.trashedAt) return fail(db, job, "Edit not found"), true;
   // read again at every step: footage trashed since the edit was made, or the asker no longer in its workspace
-  if (!(await stillReadable(job.actor, edit, variant || undefined))) return fail(db, job, "Some footage was deleted or cannot be read by this account"), true;
+  if (!(await stillReadable(job.actor, edit, variant || undefined))) return fail(db, job, footageStop(job.actor, edit, variant || undefined)), true;
   if (ctl.signal.aborted) return true;
   const step = STEPS[job.kind] ?? BACKGROUND_STEPS[job.kind];
   if (!step) return fail(db, job, `No ${job.kind} step yet`), true;
@@ -412,7 +412,7 @@ export async function claimForDevice(
   const { editId, variant } = splitVersion(job);
   const edit = readEdit(editId);
   if (!edit || edit.trashedAt) return fail(db, job, "Edit not found"), null;
-  if (!(await stillReadable(job.actor ?? "", edit, variant || undefined))) return fail(db, job, "Some footage was deleted or cannot be read by this account"), null;
+  if (!(await stillReadable(job.actor ?? "", edit, variant || undefined))) return fail(db, job, footageStop(job.actor ?? "", edit, variant || undefined)), null;
   return { id: job.id, kind: job.kind, editId, variant };
 }
 
@@ -451,7 +451,7 @@ export async function claimForComputer(d: Device, now = Date.now()): Promise<{ j
     // (an edit with no footage yet, an empty timeline, has none to check)
     const files = jobFiles(job).map((f) => f.id);
     if (!(await stillReadable(job.actor ?? "", edit, variant || undefined)) || (files.length > 0 && sourcesWorkspace(ownerOf(edit), files) !== edit.workspaceId)) {
-      fail(db, job, "Some footage was deleted or cannot be read by this account");
+      fail(db, job, footageStop(job.actor ?? "", edit, variant || undefined));
       continue;
     }
     const gate = gates[job.kind];
