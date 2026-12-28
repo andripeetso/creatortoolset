@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createWriteStream } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { validTimes, type PostingTimes } from "../../contracts/posting-times";
 import { workspaceContext } from "../lib/workshop/context";
 import type { TrialDecision, TrialRanking } from "../../contracts/social";
@@ -721,7 +723,10 @@ socialApp.post("/repost-source", async (c) => {
   const filename = "Instagram-" + mediaId + ".mp4";
   const path = join(dir, filename);
   try {
-    await writeFile(path, Readable.fromWeb(source.body as import("node:stream/web").ReadableStream), { mode: 0o600 })
+    await pipeline(
+      Readable.fromWeb(source.body as import("node:stream/web").ReadableStream),
+      createWriteStream(path, { mode: 0o600 }),
+    )
       .catch(() => { throw new Invalid("Download interrupted. Retry or choose the original in Finals."); });
     const size = await probe(path).catch(() => null);
     if (!size || belowHd(size.width, size.height))

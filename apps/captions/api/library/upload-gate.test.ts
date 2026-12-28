@@ -596,6 +596,7 @@ const ROUTES: Record<string, string> = {
   "apps/captions/api/oauth.ts": "PASS: forms",
   "apps/captions/api/hfproxy.ts": "PASS: a model file downloaded to disk, not media",
   "apps/captions/api/lib/instagram/download.ts": "PASS: the person's own posts from Instagram, not a client upload",
+  "apps/captions/api/library/social.ts": "PASS: the account owner imports their own Instagram Reel into Finals",
   "apps/captions/api/library/storage/bunny.ts": "PASS: the server's own stored blob",
   "apps/captions/api/library/storage/cache.ts": "PASS: the server's own stored blob",
   "apps/captions/api/media-store.ts": "PASS: the server's own stored blob",
