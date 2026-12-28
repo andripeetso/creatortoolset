@@ -175,6 +175,19 @@ describe("a Workshop session's Claude session on the Mac", () => {
     expect(doc.caption?.text).not.toBe("First draft");
   });
 
+  it("keeps cached input and output separate across the calls behind one reply", async () => {
+    const { id, docId } = seed(["Piece"]);
+    mocked.mockImplementationOnce((async (_s: string, _u: string, _sig: unknown, parse: (t: string) => unknown, hooks: { onUsage: (u: unknown) => void }) => {
+      hooks.onUsage({ tokens: 1000, input: 100, cacheRead: 800, cacheWrite: 80, output: 20, costUsd: 0.01 });
+      hooks.onUsage({ tokens: 1010, input: 10, cacheRead: 980, output: 20, costUsd: 0.01 });
+      return { result: parse(JSON.stringify({ reply: "Done" })), provider: "Claude (Mac)" };
+    }) as never);
+    const sent = await send(id, docId, "Write the title.");
+    expect(await settled(id, sent.body.reply!.id)).toMatchObject({
+      status: "done", usage: { tokens: 2010, input: 110, cacheRead: 1780, cacheWrite: 80, output: 40, costUsd: 0.02 },
+    });
+  });
+
   it("the first folder turn keeps its session; the next one resumes it and carries only what is new", async () => {
     const { id, docId } = seed(["Piece"]);
     macReply("First.", "new", "c-1");
@@ -192,6 +205,12 @@ describe("a Workshop session's Claude session on the Mac", () => {
     expect(calls[1]!.user).not.toContain("Conversation so far");
     expect(calls[1]!.user).toContain("CHANGED since your last turn: no edits by the author, no new sources.");
     expect(calls[1]!.user).toContain("Author now: Shorter, please.");
+
+    macReply("Third.", "resumed");
+    const third = await send(id, docId, "Add a hook.");
+    expect((await settled(id, third.body.reply!.id)).status).toBe("done");
+    expect(calls[2]!.user).toContain("Author now: Add a hook.");
+    expect(calls[2]!.user).not.toContain("Make it punchy.");
   });
 
   it("when the CLI no longer has the session, the turn runs again as a new session and the reply says so", async () => {

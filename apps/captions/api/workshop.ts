@@ -153,7 +153,10 @@ const macErrorKind = (e: unknown): MacErrorKind | undefined =>
 const sumUsage = (a: MacUsage | undefined, b: MacUsage): MacUsage => ({
   tokens: (a?.tokens ?? 0) + b.tokens,
   costUsd: (a?.costUsd ?? 0) + b.costUsd,
+  input: (a?.input ?? 0) + (b.input ?? 0),
   cacheRead: (a?.cacheRead ?? 0) + (b.cacheRead ?? 0),
+  cacheWrite: (a?.cacheWrite ?? 0) + (b.cacheWrite ?? 0),
+  output: (a?.output ?? 0) + (b.output ?? 0),
 });
 /** A Mac folder turn resumes its session only within this time (Claude's prompt cache is gone after it anyway). */
 const RESUME_IDLE_MS = 24 * 3_600_000;
@@ -1968,7 +1971,7 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
       research,
       proposal,
       flags: flags?.length ? flags : undefined,
-      usage: usage && { tokens: usage.tokens, costUsd: usage.costUsd },
+      usage,
     });
     bumpUsage(user.username, { aiRuns: calls + (research ? 1 : 0) });
     if (blockIds.length || created) void nameSession(session.id, user, target.id).catch((e) => console.warn(`[workshop] naming ${session.id}: ${errorMessage(e)}`));

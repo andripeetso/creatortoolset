@@ -5,7 +5,7 @@ import { ExternalLink, Eye, FileText, Globe, Loader2, Mic, Paperclip, Plus, Quot
 import { ReplyText } from "@/components/ReplyText";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import type { InstagramPost } from "@/lib/instagram";
-import { CONTEXT_FIELD_LABELS, PART_LABELS, PASTE_AS_FILE, PDF_MAX_BYTES, STAGE_LABELS, TEXT_ATTACH_MAX, TURN_STOPPED, attachKind, fileBase64, imageUrl, inSlideOrder, shrinkImage, steerTurn, type PendingFile, type PendingImage, countUnits, docTabLabel, durationLabel, editSummary, pastedUrl, turnDocChange, type ChangeScope, type ChatMessage, type ContextSnippet, type LoadedSource, type PieceQuote, type WorkshopDocument } from "@/lib/workshop";
+import { CONTEXT_FIELD_LABELS, PART_LABELS, PASTE_AS_FILE, PDF_MAX_BYTES, STAGE_LABELS, TEXT_ATTACH_MAX, TURN_STOPPED, attachKind, fileBase64, imageUrl, inSlideOrder, shrinkImage, steerTurn, type PendingFile, type PendingImage, countUnits, docTabLabel, durationLabel, editSummary, pastedUrl, replyUsageText, turnDocChange, type ChangeScope, type ChatMessage, type ContextSnippet, type LoadedSource, type PieceQuote, type WorkshopDocument } from "@/lib/workshop";
 import { AuditOpenRow } from "./AuditCard";
 import { CopyButton } from "./CopyButton";
 import { SourceResultCard } from "./SourceResultCard";
@@ -1016,7 +1016,7 @@ function TurnMeta({
         {m.provider && !m.audit ? (
           <span
             className="rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground"
-            title={m.usage ? `This reply: ${(m.usage.tokens / 1000).toFixed(1)}k tokens · $${m.usage.costUsd.toFixed(2)} API-equivalent` : undefined}
+            title={m.usage ? replyUsageText(m.usage) : undefined}
           >
             {m.provider}
           </span>

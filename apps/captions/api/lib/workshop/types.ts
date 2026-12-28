@@ -1,4 +1,4 @@
-import type { Selection } from "../../../contracts/providers";
+import type { Selection, TokenUsage } from "../../../contracts/providers";
 import type { SocialPlatform } from "../../../contracts/connectors";
 import { canMove, move, type Moves } from "../transition";
 /** Content Workshop records. Mirrored for the browser in src/lib/workshop.ts. */
@@ -479,9 +479,8 @@ export interface ChatMessage {
   /** While thinking: what is happening, and who is answering. */
   stage?: "packing" | "thinking" | "writing" | "applying" | "searching" | "researching";
   provider?: string;
-  /** Claude on the Mac: measured tokens and what the API would have charged for this turn. */
-  /** Measured tokens and API-equivalent cost; a Mac folder turn adds its prompt size, time, cache reads and whether the Claude session was resumed. */
-  usage?: { tokens: number; costUsd: number };
+  /** All calls behind this reply, including cache reads. */
+  usage?: TokenUsage;
   edits?: { docId: string; blockIds: string[]; versionBefore?: string; versionAfter?: string; created?: boolean };
   revertedTo?: string;
   /** What the model pulled from the sources during this turn. */

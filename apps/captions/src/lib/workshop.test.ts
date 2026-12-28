@@ -1,7 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import { putCached, readCached } from "./local-cache";
-import { SAVED_SESSIONS, keepSession, sessionKeys } from "./workshop";
+import { SAVED_SESSIONS, keepSession, replyUsageText, sessionKeys } from "./workshop";
 import { useAuth } from "./auth";
+
+it("explains cache reads without treating a whole turn as generated text", () => {
+  const old = { tokens: 220, costUsd: 0.02 };
+  expect(replyUsageText(old)).toBe("220 tokens across all calls for this reply · $0.02 API-equivalent");
+  expect(replyUsageText({ ...old, cacheRead: 180, output: 30 })).toContain("180 read from cache · 30 output");
+});
 
 describe("keepSession", () => {
   it("keeps the most recent sessions' copies and drops the rest", () => {

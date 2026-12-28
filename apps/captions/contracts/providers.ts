@@ -588,6 +588,16 @@ export function retainedJobChecks(rows: JobCheck[], previous: ProviderInstance[]
   });
 }
 
+/** The total includes cached input on every call. Older replies have only the total and cost. */
+export interface TokenUsage {
+  tokens: number;
+  costUsd: number;
+  input?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  output?: number;
+}
+
 export interface ProvidersView {
   /** admins: editable; other accounts: shown (read-only) while an admin shares them with it, else null */
   workspace: { settings: ProviderSettings; editable: boolean } | null;
@@ -620,13 +630,7 @@ export interface ProvidersView {
     workspace?: string;
     model?: string;
     calls: number;
-    tokens: number;
-    costUsd: number;
-    input?: number;
-    cacheRead?: number;
-    cacheWrite?: number;
-    output?: number;
-  }>;
+  } & TokenUsage>;
   /** the plan limits of the identities this account's visible providers run on (never another person's) */
   limits: LimitsIdentity[];
   /**

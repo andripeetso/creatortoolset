@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { FindHit } from "@/lib/instagram";
 import type { SocialPlatform } from "@contracts/connectors";
-import type { Selection } from "@contracts/providers";
+import type { Selection, TokenUsage } from "@contracts/providers";
 import type { LibraryUpload } from "@contracts/library";
 import type { WorkspaceContents } from "@contracts/workspaces";
 import { SESSION_STATUSES as STAGE_IDS, TURN_STOPPED, type DraftStatus, type ProposalStatus, type ReplyStatus, type SessionStatus, type ShareProgressState } from "@contracts/workshop-statuses";
@@ -771,8 +771,8 @@ export interface ChatMessage {
   /** While thinking: what is happening, and who is answering. */
   stage?: "packing" | "thinking" | "writing" | "applying" | "searching" | "researching";
   provider?: string;
-  /** Measured tokens and API-equivalent cost. */
-  usage?: { tokens: number; costUsd: number };
+  /** All calls behind this reply, including cache reads. */
+  usage?: TokenUsage;
   edits?: { docId: string; blockIds: string[]; versionBefore?: string; versionAfter?: string; created?: boolean };
   revertedTo?: string;
   /** App-written notes: read-through findings, searches, slides left as locked. Not part of the reply text. */
@@ -968,6 +968,15 @@ export async function shrinkImage(file: File, max = 1568): Promise<PendingImage>
 /** Pastes this long become an attachment chip instead of filling the message box. */
 export const PASTE_AS_FILE = 1500;
 /** "Ask about this": a side chat about one slide or the selected words; it only answers. */
+/** Show what made up a turn without guessing a split on older replies. */
+export function replyUsageText(u: TokenUsage): string {
+  const parts = [`${u.tokens.toLocaleString()} tokens across all calls for this reply`];
+  if (u.cacheRead) parts.push(`${u.cacheRead.toLocaleString()} read from cache`);
+  if (u.output) parts.push(`${u.output.toLocaleString()} output`);
+  parts.push(`$${u.costUsd.toFixed(2)} API-equivalent`);
+  return parts.join(" · ");
+}
+
 /** One Claude answer's tokens and API-equivalent cost, shown under the answer. */
 export type AskUsage = { tokens: number; costUsd: number };
 export const askUsageText = (u: AskUsage) => `${(u.tokens / 1000).toFixed(1)}k tokens · $${u.costUsd.toFixed(2)} API-equivalent`;

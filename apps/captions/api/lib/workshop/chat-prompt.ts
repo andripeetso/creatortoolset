@@ -485,7 +485,7 @@ export function buildTurnPrompt(input: TurnPromptInput): { system: string; user:
   }
   // Recent user notes on this piece sit right above the new one, capped so long chats don't bloat or lock in superseded instructions.
   const allSaid = input.history.filter((m) => m.role === "user" && m.text.trim()).map((m) => m.text.trim().replace(/\n+/g, " "));
-  if (allSaid.length >= 2 && !captionOnly) {
+  if (allSaid.length >= 2 && !captionOnly && !resumed) {
     const window = allSaid.slice(-8);
     const items: string[] = [];
     let used = 0;

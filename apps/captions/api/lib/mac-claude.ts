@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { DRIVERS, EFFORTS, MAX_REPORTED_MODELS, MODE_RE, differentProviderAdvice, parseMachine, type AcpCommand, type Driver, type Effort, type MacReport, type ModelInfo, type ModelMode, type Scope } from "../../contracts/providers";
+import { DRIVERS, EFFORTS, MAX_REPORTED_MODELS, MODE_RE, differentProviderAdvice, parseMachine, type AcpCommand, type Driver, type Effort, type MacReport, type ModelInfo, type ModelMode, type Scope, type TokenUsage } from "../../contracts/providers";
 import type { AssistantReceipt as Receipt } from "../../contracts/assistant";
 import type { DeviceHint } from "../../contracts/devices";
 import { isLimitNotice, limitLine, limitMessage, limitResetAt } from "../../contracts/plans";
@@ -37,16 +37,7 @@ import { workspaceScope } from "./workshop/workspace";
  * A request nobody keeps is gone with the process, as before: the Mac's next post gets 404 and it stops.
  */
 
-export interface MacUsage {
-  tokens: number;
-  /** what the API would have charged (the CLI's total_cost_usd) */
-  costUsd: number;
-  /** input tokens read from Claude's prompt cache */
-  cacheRead?: number;
-  /** the rest of the split, where the answer gives one: input not from the cache, input written to it, and output */
-  input?: number;
-  cacheWrite?: number;
-  output?: number;
+export interface MacUsage extends TokenUsage {
   /** the model that answered, as the provider names it */
   model?: string;
   /** how big a kept Claude session is after this answer (its last message's whole input), from the Mac relay */
