@@ -37,27 +37,29 @@ struct MediaView: View {
     }
 }
 
-/// Publish: what is ready to post and every final, as one screen (`FinalsView`).
+/// Finals and the workspace's publishing calendar share the Publish tab.
 struct PublishView: View {
     @ObservedObject private var access = ToolsetAccess.shared
 
+    private var publisher: some View {
+        PageView(path: "/scheduler/calendar").navigationTitle("Publisher")
+    }
+
     var body: some View {
+        let available = ToolsetAccess.publishing(access.me)
         Group {
-            if access.me != nil, !access.uses(.publish) {
-                if access.allows("media") {
-                    PageView(path: "/scheduler/calendar").navigationTitle("Publisher")
-                } else {
-                    TabNote(text: "Publishing is off for this account", systemImage: "paperplane").navigationTitle("Publish")
-                }
-            } else {
+            switch available {
+            case .publisher:
+                publisher
+            case .unavailable where access.me != nil:
+                TabNote(text: "Publishing is off for this account", systemImage: "paperplane").navigationTitle("Publish")
+            default:
                 FinalsView()
                     .toolbar {
-                        if access.allows("media") {
+                        if available == .both {
                             ToolbarItem(placement: .topBarTrailing) {
                                 NavigationLink {
-                                    PageView(path: "/scheduler/calendar")
-                                        .navigationTitle("Publisher")
-                                        .toolbar(.hidden, for: .tabBar)
+                                    publisher.toolbar(.hidden, for: .tabBar)
                                 } label: {
                                     Label("Publisher", systemImage: "calendar")
                                 }

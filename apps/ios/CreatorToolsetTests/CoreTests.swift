@@ -62,6 +62,21 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(failure.message, "Not found")
     }
 
+    func testPublishingAccessAndWorkspace() {
+        typealias Access = ToolsetAccess
+        for (off, expected) in [([], Access.Publishing.both), (["media"], .finals),
+                                (["finals"], .publisher), (["media", "finals"], .unavailable)] {
+            let me = Access.Me(username: "tiny", role: "user", off: off)
+            XCTAssertEqual(Access.publishing(me), expected)
+            XCTAssertEqual(Access.uses(.publish, me: me), expected != .unavailable)
+        }
+        let api = API(server: URL(string: "https://studio.example.com/")!, cookie: nil, workspace: "other & team")
+        let calendar = api.pageURL("/scheduler/calendar?view=week")
+        XCTAssertEqual(Workspaces.asked(in: calendar.absoluteString), "other & team")
+        XCTAssertTrue(calendar.absoluteString.contains("view=week"))
+        XCTAssertEqual(api.pageURL("/scheduler/calendar?ws=linked").query, "ws=linked")
+    }
+
     func testTheTabsFollowTheAccount() {
         let admin = ToolsetAccess.Me(username: "sam", role: "admin", off: ["finals"])
         let helper = ToolsetAccess.Me(username: "kim", role: "user", off: ["finals", "media"])

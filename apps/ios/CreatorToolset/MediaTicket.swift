@@ -59,15 +59,18 @@ extension API {
     }
 
     /// Signs a web view in: the cookie of a session from before pairing, or a ticket for the whole API (writing when
-    /// the session may write) in a cookie. False when there was nothing to give it.
+    /// the session may write) in a cookie. An open local server needs neither.
     @MainActor
-    func signIn(_ store: WKHTTPCookieStore) async -> Bool {
+    func signIn(_ store: WKHTTPCookieStore, session: URLSession = API.session) async -> Bool {
+        guard !unrouted, !Task.isCancelled else { return false }
+        if cookie == nil && credential == nil { return true } // Local server without sign-in.
         if let c = webCookie {
             await store.setCookie(c)
             return true
         }
         guard webNeedsTicket,
-              let ticket = try? await mediaTicket("/api/", write: credential?.scopes?.contains("write") ?? true),
+              let ticket = try? await mediaTicket("/api/", write: credential?.scopes?.contains("write") ?? true, session: session),
+              !Task.isCancelled,
               let c = MediaTicket.cookie(ticket, for: server) else { return false }
         await store.setCookie(c)
         return true

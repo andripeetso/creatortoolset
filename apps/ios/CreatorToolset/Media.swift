@@ -215,41 +215,90 @@ extension API {
     }
 }
 
-/// The server's own web app, signed in as this phone: every tool the app has no screen for.
-struct WebAppView: UIViewRepresentable {
+extension API {
+    func pageURL(_ path: String) -> URL {
+        let address = url(path)
+        guard let workspace, !workspace.isEmpty, Workspaces.asked(in: path) == nil else { return address }
+        return address.appending(queryItems: [URLQueryItem(name: "ws", value: workspace)])
+    }
+}
+
+@MainActor
+final class WebSignIn: ObservableObject {
+    let store = WKWebsiteDataStore.nonPersistent()
+    @Published private(set) var ready = false
+    @Published private(set) var failed = false
+
+    /// Keep the mounted page and its edits through ticket renewal, including a failed attempt.
+    func refresh(_ api: API, session: URLSession = API.session) async -> Duration? {
+        let ok = await api.signIn(store.httpCookieStore, session: session)
+        guard !Task.isCancelled else { return nil }
+        failed = !ok
+        if ok { ready = true }
+        if !ok { return ready ? .seconds(10) : nil }
+        return api.webNeedsTicket ? MediaTicket.refresh : nil
+    }
+}
+
+struct WebAppView: View {
     let api: API
     var path = "/"
 
+    var body: some View {
+        let url = api.pageURL(path)
+        SignedPage(api: api, url: url)
+            .id([url.absoluteString, api.key, api.username, api.accountOwner])
+    }
+}
+
+private struct SignedPage: View {
+    let api: API
+    let url: URL
+    @StateObject private var signIn = WebSignIn()
+    @Environment(\.scenePhase) private var phase
+    @State private var retry = 0
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if signIn.failed {
+                HStack {
+                    Text(signIn.ready ? "Reconnecting…" : "Couldn’t connect to this server.")
+                    Button("Retry") { retry += 1 }
+                }
+                .padding()
+            }
+            if signIn.ready {
+                EmbeddedPage(store: signIn.store, url: url)
+            } else if !signIn.failed {
+                ProgressView("Connecting…")
+            }
+        }
+        .task(id: phase == .active ? retry : nil) {
+            guard phase == .active else { return }
+            while !Task.isCancelled, let delay = await signIn.refresh(api) {
+                do { try await Task.sleep(for: delay) } catch { return }
+            }
+        }
+    }
+}
+
+private struct EmbeddedPage: UIViewRepresentable {
+    let store: WKWebsiteDataStore
+    let url: URL
+
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = store
         configuration.allowsInlineMediaPlayback = true
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.allowsBackForwardNavigationGestures = true
         view.isOpaque = false
         view.backgroundColor = .systemBackground
-        let url = api.url(path)
-        // the cookie of a session from before pairing, or this device session's ticket (`MediaTicket`), then the page;
-        // a ticket lives 5 minutes, so a new one goes in before it runs out while the view is open
-        let store = view.configuration.websiteDataStore.httpCookieStore
-        context.coordinator.signIn = Task { @MainActor [api] in
-            _ = await api.signIn(store)
-            guard !Task.isCancelled else { return }
-            view.load(URLRequest(url: url))
-            guard api.webNeedsTicket else { return }
-            while (try? await Task.sleep(for: MediaTicket.refresh)) != nil { _ = await api.signIn(store) }
-        }
+        view.load(URLRequest(url: url))
         return view
     }
 
     func updateUIView(_ view: WKWebView, context: Context) {}
-
-    static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) { coordinator.signIn?.cancel() }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    final class Coordinator {
-        var signIn: Task<Void, Never>?
-    }
 }
 
 /// Reads the sign-in code the computer shows (Settings → Computers → Add your phone). In the app, not the

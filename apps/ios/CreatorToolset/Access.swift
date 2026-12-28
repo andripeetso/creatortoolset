@@ -58,14 +58,22 @@ final class ToolsetAccess: ObservableObject {
         return !(me.off ?? []).contains(key)
     }
 
+    enum Publishing: Equatable { case finals, publisher, both, unavailable }
+
+    nonisolated static func publishing(_ me: Me?) -> Publishing {
+        guard let me else { return .unavailable }
+        if allows("finals", me: me) { return allows("media", me: me) ? .both : .finals }
+        return allows("media", me: me) ? .publisher : .unavailable
+    }
+
     /// What a tab holds needs a known account that has its tool: Projects the Workshop, the AI Editor or Review, Publish
-    /// Finals. Chats and Tools ask for the sign-in themselves, and Media has its own gate (`media`). The tab shows
+    /// Finals or Publisher. Chats and Tools ask for the sign-in themselves, and Media has its own gate (`media`). The tab shows
     /// either way.
     nonisolated static func uses(_ tab: AppTab, me: Me?) -> Bool {
         switch tab {
         case .chats, .media, .tools: true
         case .projects: me != nil && (allows("workshop", me: me) || allows("editor", me: me) || allows("review", me: me))
-        case .publish: me != nil && allows("finals", me: me)
+        case .publish: publishing(me) != .unavailable
         }
     }
 

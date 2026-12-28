@@ -1,4 +1,5 @@
 import XCTest
+import WebKit
 import AVFoundation
 @testable import CreatorToolset
 
@@ -129,6 +130,47 @@ final class PhoneIntegrateTests: XCTestCase {
         let same = try await api.background(bearer, prefix: "/api/library/uploads/u1", session: StubServer.session)
         XCTAssertEqual(same, bearer)
         XCTAssertTrue(StubServer.asked.isEmpty)
+    }
+
+    func testWebSignInRetriesWithoutReplacingTheOpenPage() async {
+        StubServer.reset()
+        defer { StubServer.reset() }
+        let route = "/api/auth/media-ticket/media"
+        var api = API(server: URL(string: "https://mac.example/")!, cookie: nil)
+        let local = WebSignIn()
+        _ = await local.refresh(api, session: StubServer.session)
+        XCTAssertTrue(local.ready)
+        XCTAssertTrue(StubServer.asked.isEmpty)
+
+        api.credential = Credential(kind: .bearer, token: "cts_test")
+        let page = WebSignIn()
+        let store = page.store
+        XCTAssertFalse(store.isPersistent)
+        StubServer.answers[route] = (502, "{}")
+        let first = await page.refresh(api, session: StubServer.session)
+        XCTAssertNil(first)
+        XCTAssertFalse(page.ready)
+        XCTAssertTrue(page.failed)
+
+        StubServer.answers[route] = (200, #"{"ticket":"ctm_first"}"#)
+        let next = await page.refresh(api, session: StubServer.session)
+        XCTAssertEqual(next, .seconds(240))
+        XCTAssertTrue(page.ready)
+        XCTAssertFalse(page.failed)
+        let otherCookies = await local.store.httpCookieStore.allCookies()
+        XCTAssertTrue(otherCookies.isEmpty)
+
+        StubServer.answers[route] = (502, "{}")
+        let retry = await page.refresh(api, session: StubServer.session)
+        XCTAssertEqual(retry, .seconds(10))
+        XCTAssertTrue(page.ready)
+        XCTAssertTrue(page.failed)
+        StubServer.answers[route] = (200, #"{"ticket":"ctm_new"}"#)
+        _ = await page.refresh(api, session: StubServer.session)
+        XCTAssertTrue(page.store === store)
+        XCTAssertFalse(page.failed)
+        let cookies = await store.httpCookieStore.allCookies()
+        XCTAssertEqual(cookies.map(\.value), ["ctm_new"])
     }
 
     func testAWebViewsTicketCookieStaysOnItsHost() throws {
