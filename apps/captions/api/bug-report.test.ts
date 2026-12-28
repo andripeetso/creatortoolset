@@ -76,6 +76,9 @@ describe("bug report", () => {
     app.use("*", noteFailures as never);
     app.get("/api/bad", (c) => c.json({ error: "Could not read the folder" }, 409));
     app.get("/api/ok", (c) => c.json({}));
+    // an AI app asking for a stream: turned away by design, never counted
+    app.get("/api/mcp", (c) => c.body(null, 405, { Allow: "POST" }));
+    await app.request("/api/mcp", { headers: { "x-who": "sam" } });
     await app.request("/api/bad", { headers: { "x-who": "sam" } });
     await app.request("/api/ok", { headers: { "x-who": "sam" } });
     await app.request("/api/bad");

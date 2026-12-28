@@ -95,6 +95,8 @@ export const noteFailures: MiddlewareHandler<{ Variables: AuthVars }> = async (c
   const route = `${c.req.method} ${pattern || "other"}`;
   if (u && u.role !== VISITOR.role) noteAction(c.req.method, pattern);
   if (status < 400 || !u || u.role === VISITOR.role || /^\/api\/(bug-report|telemetry)/.test(c.req.path)) return;
+  // an AI app asking for a stream gets 405 by design (mcp.ts: everything is answered in the POST): not a failure
+  if (status === 405 && /^\/api\/mcp\/?$/.test(c.req.path)) return;
   const type = c.res.headers.get("content-type") ?? "";
   const note = (error?: string) => noteFailure(u.username, "request", `${c.req.method} ${unhome(c.req.path)}`, { status, error, route });
   if (!/json|text\/plain/.test(type)) return note();
