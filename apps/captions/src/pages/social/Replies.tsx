@@ -43,8 +43,8 @@ export function Replies({ home, account, editable, refresh }: Panel) {
           <div className="space-y-4">
             <h2 className="text-xl font-semibold tracking-tight">Send a private message from a comment</h2>
             <p className="text-sm leading-relaxed">
-              Invite people to comment a word like “guide” on a post. When a new comment matches, {name ?? "your account"} sends one private
-              reply with your message or link.
+              Invite people to comment a word like “guide” on a post. When a new comment matches, {name ?? "your account"} sends one
+              private reply with your message or link.
             </p>
             {editable && account && (
               <div className="flex flex-wrap gap-2">
@@ -103,7 +103,13 @@ export function Replies({ home, account, editable, refresh }: Panel) {
                             social("/rules", {
                               id: r.id,
                               revision: r.revision,
-                              rule: { account: r.account, keywords: r.keywords, post: r.post, message: r.message, enabled: !r.since },
+                              rule: {
+                                account: r.account,
+                                keywords: r.keywords,
+                                post: r.post,
+                                message: r.message,
+                                enabled: !r.since,
+                              },
                             }),
                           refresh,
                         )
@@ -136,8 +142,8 @@ export function Replies({ home, account, editable, refresh }: Panel) {
       <details className="text-sm">
         <summary className="cursor-pointer font-medium">Which comments get a reply?</summary>
         <p className={"mt-2 max-w-2xl " + muted}>
-          Only new comments after activation count. A rule for one post takes priority over rules for the latest 25 posts. If several rules
-          of the same kind match, the oldest one sends the message. Pausing stops future replies.
+          Only new comments after activation count. A rule for one post takes priority over rules for the latest 25 posts. If
+          several rules of the same kind match, the oldest one sends the message. Pausing stops future replies.
         </p>
       </details>
     </section>
@@ -299,6 +305,30 @@ function RuleEditor({
             onChange={(e) => setMessage(e.target.value)}
           />
         </label>
+      </fieldset>
+      <aside className={panel + " lg:sticky lg:top-4 lg:row-span-2"}>
+        <h2 className="font-semibold">Test your reply</h2>
+        <p className={muted}>This checks the keywords for this rule only. No message is sent.</p>
+        <label className="block space-y-2 text-sm font-medium">
+          <span>Sample comment</span>
+          <input className={input} placeholder="Try a comment" value={comment} onChange={(e) => setSample(e.target.value)} />
+        </label>
+        <div className="space-y-4 rounded-xl bg-muted/60 p-4">
+          <p role="status" className={"text-sm font-medium " + (match ? live : "")}>
+            {!valid
+              ? "Add a keyword to test."
+              : !comment
+                ? "Type a comment to test."
+                : !match
+                  ? "No match · no reply"
+                  : message.trim()
+                    ? "Keyword matched"
+                    : "Keyword matched · add a message"}
+          </p>
+          {comment && <Conversation comment={comment} reply={match ? message.trim() : undefined} />}
+        </div>
+      </aside>
+      <fieldset disabled={save.busy} className="min-w-0 space-y-2">
         <Alert error={save.error} />
         <div className="flex justify-end gap-2">
           <Button variant="outline" onClick={close}>
@@ -321,32 +351,10 @@ function RuleEditor({
               )
             }
           >
-            {save.busy ? "Saving…" : "Save paused"}
+            {save.busy ? "Saving…" : existing?.since ? "Save and pause" : "Save paused"}
           </Button>
         </div>
       </fieldset>
-      <aside className={panel + " lg:sticky lg:top-4"}>
-        <h2 className="font-semibold">Test your reply</h2>
-        <p className={muted}>This checks the keywords for this rule only. No message is sent.</p>
-        <label className="block space-y-2 text-sm font-medium">
-          <span>Sample comment</span>
-          <input className={input} placeholder="Try a comment" value={comment} onChange={(e) => setSample(e.target.value)} />
-        </label>
-        <div className="space-y-4 rounded-xl bg-muted/60 p-4">
-          <p role="status" className={"text-sm font-medium " + (match ? live : "")}>
-            {!valid
-              ? "Add a keyword to test."
-              : !comment
-                ? "Type a comment to test."
-                : !match
-                  ? "No match · no reply"
-                  : message.trim()
-                    ? "Keyword matched"
-                    : "Keyword matched · add a message"}
-          </p>
-          {comment && <Conversation comment={comment} reply={match ? message.trim() : undefined} />}
-        </div>
-      </aside>
     </div>
   );
 }

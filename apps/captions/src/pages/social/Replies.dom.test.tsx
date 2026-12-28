@@ -14,7 +14,12 @@ afterEach(() => {
 });
 const click = (label: string) =>
   act(async () => [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === label)!.click());
-const home: SocialHome = { accounts: [{ key: "ig", platform: "instagram", handle: "tiny", here: true }], posts: [], videos: [], rules: [] };
+const home: SocialHome = {
+  accounts: [{ key: "ig", platform: "instagram", handle: "tiny", here: true }],
+  posts: [],
+  videos: [],
+  rules: [],
+};
 
 it("tests whole words without sending, requires a selected post and saves paused before activation", async () => {
   const writes: unknown[] = [];
@@ -23,9 +28,11 @@ it("tests whole words without sending, requires a selected post and saves paused
     return Response.json(init.body ? { id: "one" } : [{ id: "recent", title: "An opening" }]);
   });
   root = createRoot(document.body.appendChild(document.createElement("div")));
-  const show = async (data: SocialHome) => act(async () => root.render(<Replies account="ig" home={data} editable refresh={() => {}} />));
+  const show = async (data: SocialHome) =>
+    act(async () => root.render(<Replies account="ig" home={data} editable refresh={() => {}} />));
   await show(home);
   await click("Try this example");
+  expect(document.body.textContent!.indexOf("Test your reply")).toBeLessThan(document.body.textContent!.indexOf("Save paused"));
   const sample = document.querySelector<HTMLInputElement>("aside input")!;
   const type = (text: string) =>
     act(async () => {
@@ -41,7 +48,9 @@ it("tests whole words without sending, requires a selected post and saves paused
   expect(writes).toEqual([]);
   await click("An opening");
   await click("Save paused");
-  expect(writes).toEqual([{ rule: { account: "ig", keywords: "guide", post: "recent", message: expect.any(String), enabled: false } }]);
+  expect(writes).toEqual([
+    { rule: { account: "ig", keywords: "guide", post: "recent", message: expect.any(String), enabled: false } },
+  ]);
   await show({
     ...home,
     rules: [

@@ -24,22 +24,26 @@ export function Reports(props: Panel & { page: keyof typeof explain; initialPiec
   const { when } = useClock();
   const [piece, setPiece] = useState(() => props.home.videos.find((v) => v.pieceId === props.initialPiece)?.pieceId ?? "");
   const [limit, setLimit] = useState(5);
-  const byVersion = new Map(props.home.videos.map((v) => [v.versionId, v.pieceId]));
-  const tested = [
-    ...new Set(
-      props.home.posts
-        .slice()
-        .reverse()
-        .flatMap((p) => {
-          const id = byVersion.get(p.versionId);
-          return id && p.account === account && p.trial && p.state !== "cancelled" ? [id] : [];
-        }),
-    ),
-  ];
+  const tested: string[] = [];
+  if (page === "trials") {
+    const byVersion = new Map(props.home.videos.map((v) => [v.versionId, v.pieceId]));
+    const seen = new Set<string>();
+    for (let i = props.home.posts.length - 1; i >= 0; i--) {
+      const p = props.home.posts[i]!;
+      if (p.account !== account || !p.trial || p.state === "cancelled") continue;
+      const id = byVersion.get(p.versionId);
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        tested.push(id);
+      }
+    }
+  }
   const visible = piece ? [piece] : tested.slice(0, limit);
   const query = new URLSearchParams({ account });
   if (page === "trials") for (const id of visible) query.append("piece", id);
-  const report = useReport<Audience | AdReport | TrialStats[]>(page === "trials" && !visible.length ? null : "/" + page + "?" + query);
+  const report = useReport<Audience | AdReport | TrialStats[]>(
+    page === "trials" && !visible.length ? null : "/" + page + "?" + query,
+  );
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-3">
@@ -76,7 +80,13 @@ export function Reports(props: Panel & { page: keyof typeof explain; initialPiec
       {report.data && !Array.isArray(report.data) && report.data.warnings.map((w) => <Alert key={w} error={w} />)}
       {page === "trials" && (
         <>
-          <Trials {...props} report={Array.isArray(report.data) ? report.data : []} piece={piece} setPiece={setPiece} visible={visible} />
+          <Trials
+            {...props}
+            report={Array.isArray(report.data) ? report.data : []}
+            piece={piece}
+            setPiece={setPiece}
+            visible={visible}
+          />
           {!piece && tested.length > limit && (
             <Button variant="outline" onClick={() => setLimit(limit + 5)}>
               Show more trials
@@ -104,7 +114,8 @@ function Ideas({ report }: { report: Audience }) {
   const partial = !missing && (report.comments === null || report.messages === null);
   const unavailable = (filter === "comments" && report.comments === null) || (filter === "messages" && report.messages === null);
   const topics = report.topics.filter(
-    (t) => filter === "all" || (filter === "recurring" ? t.comments + t.messages > 1 : filter === "comments" ? t.comments : t.messages),
+    (t) =>
+      filter === "all" || (filter === "recurring" ? t.comments + t.messages > 1 : filter === "comments" ? t.comments : t.messages),
   );
   function create(t: Topic) {
     void draft.run(
@@ -149,7 +160,7 @@ function Ideas({ report }: { report: Audience }) {
             <p className={"break-words " + muted}>{t.idea}</p>
             {write && (
               <Button size="sm" variant="outline" disabled={draft.busy} onClick={() => create(t)}>
-                Start in Content Workshop
+                {draft.busy ? "Creating draft…" : "Create draft in Workshop"}
               </Button>
             )}
           </article>
@@ -194,8 +205,8 @@ function trialComparison(rows: TrialRow[], metric: Metric) {
   if (first!.stats![metric] === second!.stats![metric]) return "The top cuts are tied on " + metrics[metric].toLowerCase() + ".";
   return (
     <>
-      <strong>{first!.v.label}</strong> leads {trials.length} cuts on {metrics[metric].toLowerCase()}. Preview the openings before choosing
-      a winner.
+      <strong>{first!.v.label}</strong> leads {trials.length} cuts on {metrics[metric].toLowerCase()}. Preview the openings before
+      choosing a winner.
     </>
   );
 }
@@ -279,6 +290,12 @@ function Trials({
   const results = new Map(report.map((r) => [r.id, trialRates(r)]));
   const mark = useAction();
   const posts = home.posts.filter((p) => p.account === account && p.trial && p.state !== "cancelled");
+  const byVersion = new Map<string, CalendarPost[]>();
+  for (const post of posts) {
+    const rows = byVersion.get(post.versionId) ?? [];
+    rows.push(post);
+    byVersion.set(post.versionId, rows);
+  }
   const pieces = new Map(home.videos.map((v) => [v.pieceId, v.title]));
   const groups = visible.flatMap((id) => (pieces.has(id) ? [[id, pieces.get(id)!] as const] : []));
   function winner(v: SocialVideo) {
@@ -297,7 +314,12 @@ function Trials({
     <>
       <div className="flex flex-wrap gap-2">
         <ReportPicker label="Piece to test" value={piece} choices={[["", "All tested pieces"], ...pieces]} onChange={setPiece} />
-        <ReportPicker label="Rank by" value={metric} choices={Object.entries(metrics)} onChange={(value) => setMetric(value as Metric)} />
+        <ReportPicker
+          label="Rank by"
+          value={metric}
+          choices={Object.entries(metrics)}
+          onChange={(value) => setMetric(value as Metric)}
+        />
       </div>
       <Alert error={mark.error} />
       {!groups.length && (
@@ -313,7 +335,7 @@ function Trials({
         const videos = home.videos.filter((v) => v.pieceId === id);
         const rows = videos
           .flatMap((v) => {
-            const trials = posts.filter((p) => p.itemId === v.itemId && p.versionId === v.versionId);
+            const trials = (byVersion.get(v.versionId) ?? []).filter((p) => p.itemId === v.itemId);
             return (trials.length ? trials : [undefined]).map((p) => ({
               v,
               p,
@@ -329,8 +351,8 @@ function Trials({
                 {title}
               </Link>
               <span className="text-xs text-muted-foreground">
-                {rows.filter((r) => r.p?.state === "done").length} published · {rows.filter((r) => r.p?.state === "scheduled").length}{" "}
-                scheduled
+                {rows.filter((r) => r.p?.state === "done").length} published ·{" "}
+                {rows.filter((r) => r.p?.state === "scheduled").length} scheduled
               </span>
             </div>
             {comparison && <p className={muted}>{comparison}</p>}
@@ -338,13 +360,13 @@ function Trials({
               {rows.map(({ v, p, stats }) => (
                 <article
                   key={p?.id ?? v.itemId}
-                  className="min-w-0 overflow-hidden rounded-xl border bg-card shadow-sm dark:border-zinc-700 dark:bg-zinc-900"
+                  className="grid grid-cols-[5rem_minmax(0,1fr)] sm:block min-w-0 overflow-hidden rounded-xl border bg-card shadow-sm dark:border-zinc-700 dark:bg-zinc-900"
                 >
                   <button
                     type="button"
                     onClick={() => setPreview(v)}
                     aria-label={"Preview first 5 seconds of " + v.label}
-                    className="group relative grid aspect-[4/3] w-full place-items-center overflow-hidden bg-neutral-800 text-white"
+                    className="group relative grid aspect-[3/4] sm:aspect-[4/3] self-start w-full place-items-center overflow-hidden bg-neutral-800 text-white"
                   >
                     <img
                       loading="lazy"
@@ -353,7 +375,7 @@ function Trials({
                       src={thumb(v.versionId)}
                     />
                     <span className="absolute inset-0 bg-gradient-to-b from-black/40 via-transparent to-black/20" />
-                    <span className="absolute left-3 top-3 flex items-center gap-1.5 rounded-full bg-black/70 px-2.5 py-1 text-xs font-medium">
+                    <span className="absolute left-3 top-3 hidden sm:flex items-center gap-1.5 rounded-full bg-black/70 px-2.5 py-1 text-xs font-medium">
                       <span
                         className={
                           "size-1.5 rounded-full " +
@@ -371,12 +393,20 @@ function Trials({
                     <span className="relative grid size-10 place-items-center rounded-full bg-black/50 ring-1 ring-white/40 group-hover:bg-black/80">
                       <Play size={16} fill="currentColor" />
                     </span>
-                    <span className="absolute bottom-2 right-2 rounded bg-black/70 px-1.5 py-0.5 text-xs">5s preview</span>
+                    <span className="hidden sm:block absolute bottom-2 right-2 rounded bg-black/70 px-1.5 py-0.5 text-xs">
+                      5s preview
+                    </span>
                   </button>
-                  <div className="flex flex-col items-start gap-3 p-4 [&>details]:w-full">
-                    <div className="space-y-1">
+                  <div className="flex min-w-0 flex-col items-start gap-2 p-3 sm:gap-3 sm:p-4 [&>details]:w-full">
+                    <div className="w-full space-y-1">
+                      <span className="text-xs font-medium text-muted-foreground sm:hidden">
+                        {p ? status[p.state] : "Unscheduled"}
+                      </span>
                       <h3 className="break-words font-semibold leading-snug">
-                        <Link className="hover:underline" to={"/finals/" + v.pieceId + "?version=" + encodeURIComponent(v.versionId)}>
+                        <Link
+                          className="hover:underline"
+                          to={"/finals/" + v.pieceId + "?version=" + encodeURIComponent(v.versionId)}
+                        >
                           {v.label.replace(/\.(mp4|mov|m4v|webm)$/i, "")}
                         </Link>
                         {!!v.winner && " · Winner"}
@@ -388,7 +418,12 @@ function Trials({
                             <>
                               {" "}
                               ·{" "}
-                              <a className="font-medium text-foreground hover:underline" target="_blank" rel="noreferrer" href={p.url}>
+                              <a
+                                className="font-medium text-foreground hover:underline"
+                                target="_blank"
+                                rel="noreferrer"
+                                href={p.url}
+                              >
                                 View Reel ↗
                               </a>
                             </>
@@ -409,19 +444,21 @@ function Trials({
                       />
                     </div>
                     {p?.state === "done" && (
-                      <details className="space-y-2 border-t pt-2">
+                      <details open className="space-y-2 border-t pt-2">
                         <summary className="cursor-pointer text-sm font-medium">
                           {metrics[metric]} ·{" "}
                           {metric === "watchMs" && stats?.watchMs !== undefined
                             ? (stats.watchMs / 1000).toFixed(1) + "s"
                             : number(stats?.[metric])}
                         </summary>
-                        <dl className="grid grid-cols-3 gap-y-2">
+                        <dl className="grid grid-cols-3 gap-y-2 [overflow-wrap:anywhere]">
                           {(Object.keys(metrics) as Metric[]).map((k) => (
                             <div
                               key={k}
                               className={
-                                k === "saveRate" || k === "shareRate" ? "col-span-3 flex items-center justify-between gap-1 text-sm" : ""
+                                k === "saveRate" || k === "shareRate"
+                                  ? "col-span-3 flex items-center justify-between gap-1 text-sm"
+                                  : ""
                               }
                             >
                               <dt className="text-xs text-muted-foreground">{metrics[k]}</dt>
@@ -441,7 +478,11 @@ function Trials({
                     {editable && (!p || p.state === "failed") && (
                       <Button asChild size="sm" variant="outline">
                         <Link
-                          to={base + "calendar?" + new URLSearchParams({ item: v.itemId, version: v.versionId, trial: "manual", account })}
+                          to={
+                            base +
+                            "calendar?" +
+                            new URLSearchParams({ item: v.itemId, version: v.versionId, trial: "manual", account })
+                          }
                         >
                           Schedule trial
                         </Link>
@@ -466,7 +507,9 @@ function Trials({
                                 to={
                                   existing
                                     ? base + "queue?" + new URLSearchParams({ account: a.key })
-                                    : base + "calendar?" + new URLSearchParams({ item: v.itemId, version: v.versionId, account: a.key })
+                                    : base +
+                                      "calendar?" +
+                                      new URLSearchParams({ item: v.itemId, version: v.versionId, account: a.key })
                                 }
                               >
                                 {existing ? "Check YouTube queue" : "Schedule Short"} · @{a.handle}
@@ -513,14 +556,15 @@ function Trials({
 }
 
 function byVideo(rows: AdResult[]) {
-  const grouped = new Map<string, AdResult>();
+  const grouped = new Map<string, AdResult & { ads: AdResult[] }>();
   for (const row of rows) {
     const id = row.currency + "/" + (row.video || row.mediaId || "ad-" + row.id);
     const sum = grouped.get(id);
     if (!sum) {
-      grouped.set(id, { ...row, id });
+      grouped.set(id, { ...row, id, ads: [row] });
       continue;
     }
+    sum.ads.push(row);
     sum.spend += row.spend;
     sum.impressions += row.impressions;
     sum.purchases += row.purchases;
@@ -532,7 +576,7 @@ function byVideo(rows: AdResult[]) {
 }
 function Ads({ report, home }: Panel & { report: AdReport }) {
   const [group, setGroup] = useState(true);
-  const rows = group ? byVideo(report.rows) : report.rows;
+  const rows: (AdResult & { ads?: AdResult[] })[] = group ? byVideo(report.rows) : report.rows;
   if (!rows.length)
     return (
       <section className="mx-auto max-w-xl space-y-2 rounded-xl border bg-card p-8 text-center dark:bg-zinc-900">
@@ -549,8 +593,13 @@ function Ads({ report, home }: Panel & { report: AdReport }) {
       </section>
     );
   const columns = ["Impressions", "Spend", "Purchases", "Cost / purchase", "Revenue", "ROAS"];
+  const byMedia = new Map<string, CalendarPost>();
+  for (const p of home.posts) if (p.mediaId && !byMedia.has(p.mediaId)) byMedia.set(p.mediaId, p);
+  const formats = new Map<string, Intl.NumberFormat>();
   const totals = new Map<string, { spend: number; impressions: number; purchases: number }>();
   for (const r of report.rows) {
+    if (!formats.has(r.currency))
+      formats.set(r.currency, new Intl.NumberFormat(undefined, { style: "currency", currency: r.currency }));
     const sum = totals.get(r.currency) ?? { spend: 0, impressions: 0, purchases: 0 };
     sum.spend += r.spend;
     sum.impressions += r.impressions;
@@ -598,13 +647,18 @@ function Ads({ report, home }: Panel & { report: AdReport }) {
           </thead>
           <tbody className="block md:table-row-group">
             {rows.map((r) => {
-              const post = home.posts.find((p) => p.mediaId && (p.mediaId === r.mediaId || p.mediaId === r.video));
-              const money = (n: number) => n.toLocaleString(undefined, { style: "currency", currency: r.currency });
+              const post = byMedia.get(r.mediaId ?? "") ?? byMedia.get(r.video ?? "");
+              const money = formats.get(r.currency)!.format;
               return (
                 <tr key={r.id} className="grid grid-cols-2 border-t py-2 md:table-row [&>td]:p-2">
                   <td className="col-span-2 break-words text-left md:min-w-48 md:max-w-xs">
                     {post && (
-                      <img alt="" src={thumb(post.versionId)} className="float-left mr-3 h-14 w-10 rounded object-cover" loading="lazy" />
+                      <img
+                        alt=""
+                        src={thumb(post.versionId)}
+                        className="float-left mr-3 h-14 w-10 rounded object-cover"
+                        loading="lazy"
+                      />
                     )}
                     {post?.url ? (
                       <a className="underline" href={post.url} target="_blank" rel="noreferrer">
@@ -614,6 +668,19 @@ function Ads({ report, home }: Panel & { report: AdReport }) {
                       r.name
                     )}
                     <p className="text-xs text-muted-foreground">{r.account}</p>
+                    {r.ads && r.ads.length > 1 && (
+                      <details className="mt-2 text-sm">
+                        <summary className="cursor-pointer font-medium">{r.ads.length} contributing ads</summary>
+                        {r.ads.map((ad) => (
+                          <div className="border-t py-2" key={ad.id}>
+                            {ad.name}
+                            <div className="text-xs text-muted-foreground">
+                              {ad.account} · {money(ad.spend)} spent · {ad.purchases} purchases
+                            </div>
+                          </div>
+                        ))}
+                      </details>
+                    )}
                   </td>
                   {[
                     number(r.impressions),

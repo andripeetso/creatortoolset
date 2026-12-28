@@ -25,7 +25,19 @@ function Heatmap({ hours }: { hours: PostingHour[] }) {
   const highlight = selected && byTime.get(selected);
   return (
     <div>
-      <div className="overflow-x-auto">
+      <details className="md:hidden">
+        <summary className="cursor-pointer py-3 text-sm font-medium">All posting hours by median views</summary>
+        <ol className="divide-y text-sm tabular-nums">
+          {[...hours]
+            .sort((a, b) => b.medianViews - a.medianViews)
+            .map((h) => (
+              <li key={h.weekday + h.time} className="py-2">
+                {hourLabel(h)}
+              </li>
+            ))}
+        </ol>
+      </details>
+      <div className="hidden md:block">
         <table
           aria-label="Median views by posting hour"
           className="w-full min-w-[42rem] table-fixed border-separate border-spacing-0.5 text-xs text-muted-foreground"
@@ -59,7 +71,8 @@ function Heatmap({ hours }: { hours: PostingHour[] }) {
                             (h.medianViews / max > 0.6 ? "text-white" : "text-foreground")
                           }
                           style={{
-                            backgroundColor: "rgb(var(--action-fill, var(--violet-600)) / " + (0.18 + (0.82 * h.medianViews) / max) + ")",
+                            backgroundColor:
+                              "rgb(var(--action-fill, var(--violet-600)) / " + (0.18 + (0.82 * h.medianViews) / max) + ")",
                           }}
                           title={hourLabel(h)}
                           aria-label={hourLabel(h)}
@@ -78,7 +91,7 @@ function Heatmap({ hours }: { hours: PostingHour[] }) {
           </tbody>
         </table>
       </div>
-      <div className="flex flex-wrap justify-between gap-1 pt-2 text-xs text-muted-foreground">
+      <div className="hidden md:flex flex-wrap justify-between gap-1 pt-2 text-xs text-muted-foreground">
         <span>Stronger color means more views. Numbers count Reels.</span>
         <span className="font-medium text-foreground" aria-live="polite">
           {highlight ? hourLabel(highlight) : "Select an hour to see its median."}
@@ -146,20 +159,6 @@ export function Insights({ account, editable, suggestTimes }: Props) {
                 ))}
               </div>
             </div>
-            {group.samples > 0 ? (
-              <Heatmap key={String(trial) + account} hours={group.hours} />
-            ) : (
-              <div className="rounded-lg bg-muted/60 p-5 text-sm">
-                No {trial ? "trials" : "regular Reels"} with view counts are ready for comparison yet. Results appear after 48 hours.
-              </div>
-            )}
-            <p className={muted}>
-              {group.medianViews !== undefined && (
-                <strong className="text-foreground">{group.medianViews.toLocaleString()} median views · </strong>
-              )}
-              Lifetime views for Reels at least 48 hours old. Older Reels have had more time to collect views. For Reels posted elsewhere,
-              we estimate trial status from whether Instagram shared them to the feed.
-            </p>
             <div className="border-t pt-3 flex flex-wrap items-center justify-between gap-3">
               <div className="space-y-1">
                 <h3 className="text-sm font-semibold">{slots.length ? "Times to try" : "No clear time to recommend yet"}</h3>
@@ -178,6 +177,21 @@ export function Insights({ account, editable, suggestTimes }: Props) {
                 </Button>
               )}
             </div>
+            {group.samples > 0 ? (
+              <Heatmap key={String(trial) + account} hours={group.hours} />
+            ) : (
+              <div className="rounded-lg bg-muted/60 p-5 text-sm">
+                No {trial ? "trials" : "regular Reels"} with view counts are ready for comparison yet. Results appear after 48
+                hours.
+              </div>
+            )}
+            <p className={muted}>
+              {group.medianViews !== undefined && (
+                <strong className="text-foreground">{group.medianViews.toLocaleString()} median views · </strong>
+              )}
+              Lifetime views for Reels at least 48 hours old. Older Reels have had more time to collect views. For Reels posted
+              elsewhere, we estimate trial status from whether Instagram shared them to the feed.
+            </p>
           </section>
           <div className="grid gap-4 lg:grid-cols-2">
             <section className={card}>
@@ -216,7 +230,9 @@ export function Insights({ account, editable, suggestTimes }: Props) {
                 <Recycle
                   key={account + r.id}
                   reel={r}
-                  to={editable ? calendar(r.itemId && r.versionId ? { item: r.itemId, version: r.versionId } : undefined) : undefined}
+                  to={
+                    editable ? calendar(r.itemId && r.versionId ? { item: r.itemId, version: r.versionId } : undefined) : undefined
+                  }
                 />
               ))}
             </section>

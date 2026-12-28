@@ -50,6 +50,7 @@ it("only passes the selected group’s local suggestions to the editor and hides
   await show(<Insights {...props} suggestTimes={suggestTimes} />);
   expect(document.querySelector("table button")?.getAttribute("aria-label")).toContain("Sun 00:00");
   await act(async () => button("Trials · 11")!.click());
+  expect(document.querySelector("details li")?.textContent).toContain("Mon 00:00");
   await act(async () => button("Review weekly times")!.click());
   expect(suggestTimes).toHaveBeenCalledWith([{ weekday: 1, time: "00:00" }]);
   await show(<Insights {...props} editable={false} suggestTimes={suggestTimes} />);
@@ -92,4 +93,24 @@ it("shows a leader only for distinct mature cuts with comparable ages, complete 
   expect(document.body.textContent).toContain("Waiting for complete results");
   await render([posts[0]!, { ...posts[1]!, mediaId: "A" }]);
   expect(document.body.textContent).toContain("tied on views");
+});
+
+it("reveals contributing ads without combining currencies or treating missing revenue as zero", async () => {
+  const ad = { video: "same", account: "tiny", spend: 5, impressions: 90, purchases: 1, currency: "USD" };
+  const rows = [
+    { ...ad, id: "a", name: "Morning", value: 30 },
+    { ...ad, id: "b", name: "Afternoon" },
+    { ...ad, id: "c", name: "Evening", currency: "EUR", value: 0 },
+  ];
+  vi.stubGlobal("fetch", async () => Response.json({ rows, warnings: [] }));
+  root = createRoot(document.body.appendChild(document.createElement("div")));
+  await show(<Reports {...props} page="ads" />);
+  expect(document.querySelectorAll("tbody tr")).toHaveLength(2);
+  const group = document.querySelector("td details")!;
+  expect(group.textContent).toContain("2 contributing ads");
+  expect(group.textContent).toContain("Afternoon");
+  expect(group.textContent).not.toContain("Evening");
+  expect(group.closest("tr")?.lastElementChild?.textContent).toContain("—");
+  await act(async () => button("By ad")!.click());
+  expect(document.querySelectorAll("tbody tr")).toHaveLength(3);
 });

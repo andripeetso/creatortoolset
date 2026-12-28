@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { createContext, useContext, type ReactNode, useEffect, useMemo, useState } from "react";
 import { Plus, X } from "lucide-react";
 import { occupiedMinutes, openings, type PostingTimes, type WeeklySlot } from "@contracts/posting-times";
 import { Button } from "@/components/ui/button";
@@ -12,6 +12,14 @@ const week = [1, 2, 3, 4, 5, 6, 0];
 
 const saveTimes = (s: PostingTimes) => social<{ revision: string }>("/times", s);
 
+// Scoped to the open Publisher workspace, across tab and account changes.
+type Drafts = Map<string, PostingTimes>;
+const DraftContext = createContext<[Drafts, React.Dispatch<React.SetStateAction<Drafts>>] | null>(null);
+export function PostingDrafts({ children }: { children: ReactNode }) {
+  const state = useState<Drafts>(() => new Map());
+  return <DraftContext.Provider value={state}>{children}</DraftContext.Provider>;
+}
+
 export function PostingEditor({
   home,
   account,
@@ -22,16 +30,26 @@ export function PostingEditor({
 }: Panel & { suggestion?: WeeklySlot[]; clear: () => void }) {
   const { zone } = useClock();
   const stored = home.schedules?.find((s) => s.account === account) ?? { account, timezone: zone, slots: [], revision: "" };
-  const [edits, setDraft] = useState<PostingTimes | undefined>(() =>
-    suggestion ? { ...stored, timezone: zone, slots: suggestion } : undefined,
-  );
-  const draft = edits ?? stored;
+  const [drafts, update] = useContext(DraftContext)!;
+  const edits = editable ? drafts.get(account) : undefined;
+  const draft = edits ?? (suggestion && editable ? { ...stored, timezone: zone, slots: suggestion } : stored);
+  function setDraft(value?: PostingTimes) {
+    update((current) => {
+      const next = new Map(current);
+      if (value) next.set(account, value);
+      else next.delete(account);
+      return next;
+    });
+  }
   const [tick, advance] = useState(0);
   const [daysToAdd, choose] = useState(week.slice(0, 5));
   const [time, setTime] = useState("09:00");
   const save = useAction();
   const { slots, timezone } = draft;
-  const next = useMemo(() => openings(draft, Date.now() + 1, 6, occupiedMinutes(home.posts, account)), [draft, account, home.posts, tick]);
+  const next = useMemo(
+    () => openings(draft, Date.now() + 1, 6, occupiedMinutes(home.posts, account)),
+    [draft, account, home.posts, tick],
+  );
   const first = next[0];
   useEffect(() => {
     if (!first) return;
@@ -65,16 +83,29 @@ export function PostingEditor({
           <h2 className="font-semibold">Weekly posting times</h2>
           <div className="flex max-w-full flex-wrap items-center gap-2">
             <span className={muted}>Time zone</span>
-            <ZonePicker disabled={!editable || save.busy} value={timezone} onChange={(timezone) => setDraft({ ...draft, timezone })} />
+            <ZonePicker
+              disabled={!editable || save.busy}
+              value={timezone}
+              onChange={(timezone) => setDraft({ ...draft, timezone })}
+            />
           </div>
         </div>
         <p className={muted}>
-          Optional times for this account. Plan a series or ask the Assistant to fill the next openings. Saving times alone never publishes
-          or moves a post.
+          Optional times for this account. Plan a series or ask the Assistant to fill the next openings. Saving times alone never
+          publishes or moves a post.
         </p>
-        {suggestion && (
+        {suggestion && editable && (
           <p role="status" className="rounded-lg bg-violet-500/10 p-3 text-sm">
-            Review the suggested week from Insights. Saving replaces the weekly schedule for this account.
+            {edits ? (
+              <>
+                You have unsaved edits.{" "}
+                <button className="underline" disabled={save.busy} onClick={() => setDraft(undefined)}>
+                  Replace edits with suggested week
+                </button>
+              </>
+            ) : (
+              "Review the suggested week from Insights. Saving replaces the weekly schedule for this account."
+            )}
           </p>
         )}
         {editable && (
@@ -85,8 +116,8 @@ export function PostingEditor({
                 <Button
                   key={d}
                   size="sm"
-                  variant="outline"
-                  className="aria-pressed:bg-foreground aria-pressed:text-background aria-pressed:border-foreground"
+                  variant={daysToAdd.includes(d) ? "default" : "outline"}
+                  className="min-h-10 min-w-11 px-2 aria-pressed:underline aria-pressed:underline-offset-4"
                   aria-pressed={daysToAdd.includes(d)}
                   aria-label={days[d]}
                   onClick={() => choose(daysToAdd.includes(d) ? daysToAdd.filter((day) => day !== d) : [...daysToAdd, d])}
@@ -147,7 +178,7 @@ export function PostingEditor({
                           <button
                             disabled={save.busy}
                             aria-label={"Remove " + days[d] + " " + s.time}
-                            className="p-1 hover:text-destructive"
+                            className="p-2 hover:text-destructive"
                             onClick={() => setDraft({ ...draft, slots: slots.filter((slot) => slot !== s) })}
                           >
                             <X size={14} />
@@ -162,7 +193,9 @@ export function PostingEditor({
           </div>
         ) : (
           <p className={muted}>
-            {changed ? "Save to clear all weekly times." : "No weekly times set. You can always pick a date and time for each post."}
+            {changed
+              ? "Save to clear all weekly times."
+              : "No weekly times set. You can always pick a date and time for each post."}
           </p>
         )}
         <Alert
