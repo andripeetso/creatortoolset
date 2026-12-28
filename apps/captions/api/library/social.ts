@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { validTimes, type PostingTimes } from "../../contracts/posting-times";
 import { workspaceContext } from "../lib/workshop/context";
-import { addToFinals } from "./finals";
+import type { TrialDecision, TrialRanking } from "../../contracts/social";
+import { addToFinals, belowHd } from "./finals";
 import { probe } from "./media/probe";
 import { trialRanking } from "./trial-ranking";
 import { schedulerInsights } from "./insights";
@@ -15,7 +16,7 @@ import type { BatchPlan, BatchResult, CalendarPost, Plan, ReplyRule, RuleInput, 
 import { matchesComment } from "../../contracts/social";
 import { shortTitle, postCaption, POST_LIMIT, TRIALS } from "../../contracts/publish";
 import { sessionOf, type AuthVars } from "../auth";
-import { adReport, audience, comments, instagramGrid, ownReel, problem, recent, replySender, trialStats } from "../lib/connectors/social";
+import { adReport, audience, comments, instagramGrid, ownReel, reelVisibility, problem, recent, replySender, trialStats } from "../lib/connectors/social";
 import { publishingPermission, readConnectors, type StoredAccount } from "../lib/connectors/store";
 import { readyToPublish } from "../lib/connectors/linked-page";
 import { env } from "../lib/env";
@@ -558,6 +559,63 @@ export async function checkReplies() {
   await Promise.all([...groups.values()].map((g) => workspaceScope.run({ id: g[0]!.workspace }, () => checkGroup(g))));
 }
 
+const trialKeys = (s: Scope, a: StoredAccount) => [s.owner, s.workspace, a.key] as const;
+const profileWhere = "owner=? AND workspace=? AND account=?";
+function storedReport(s: Scope, a: StoredAccount): TrialRanking | undefined {
+  const row = db().prepare("SELECT report FROM social_trial_history WHERE " + profileWhere).get(...trialKeys(s, a));
+  return row && JSON.parse(String(row.report));
+}
+
+function withDecisions(s: Scope, a: StoredAccount, report: TrialRanking) {
+  const records = db().prepare("SELECT media,classification,match FROM social_trial_decisions WHERE " + profileWhere)
+    .all(...trialKeys(s, a)) as unknown as (TrialDecision & { media: string })[];
+  const decisions = new Map(records.map(d => [d.media, d]));
+  return { ...report, rows: report.rows.map(row => {
+    const d = decisions.get(row.id);
+    if (!d) return row;
+    const result = { ...row, classification: d.classification ?? undefined, match: d.match ?? undefined };
+    if (d.match === "shared") return { ...result, facebook: "shared" as const, reason: "Marked as shared", facebookUrl: undefined };
+    if (d.match === "different" && row.reason === "Same caption on Facebook")
+      return { ...result, facebook: "unmatched" as const, reason: "Marked as a different video", facebookUrl: undefined };
+    return result;
+  }) };
+}
+
+const syncing = new Map<string, Promise<TrialRanking>>();
+async function syncTrials(s: Scope, a: StoredAccount, full = false) {
+  const key = JSON.stringify(trialKeys(s, a));
+  const running = syncing.get(key);
+  if (running) return running;
+  const task = (async () => {
+    const previous = storedReport(s, a);
+    const incremental = !full && Date.now() - (previous?.fullAt ?? 0) < 86400000;
+    const { allAccounts, loadCatalog } = await import("../instagram");
+    const profile = (await allAccounts()).find(m => m.owner === s.owner && (!m.projectId || m.projectId === s.workspace) &&
+      (m.igUserId === a.platformId || ((!m.igUserId || m.igUserId === m.username) && m.username.toLowerCase() === a.handle.toLowerCase())));
+    const pages = accounts(s).filter(p => p.platform === "facebook");
+    const report = await trialRanking(a, pages, calendar(s, await videos(s)), undefined, previous,
+      profile ? await loadCatalog(profile.id) : [], incremental);
+    if (!(await permitted(s)) || metaAccount(s, a.key).platformId !== a.platformId) throw new Invalid("Check workspace access.");
+    db().prepare(`INSERT INTO social_trial_history VALUES(?,?,?,?) ON CONFLICT(owner,workspace,account)
+      DO UPDATE SET report=excluded.report WHERE json_extract(report,'$.syncedAt') < json_extract(excluded.report,'$.syncedAt')`)
+      .run(...trialKeys(s, a), JSON.stringify(report));
+    return storedReport(s, a)!;
+  })();
+  syncing.set(key, task);
+  try { return await task; } finally { syncing.delete(key); }
+}
+
+async function sampleTrials() {
+  const profiles = db().prepare("SELECT owner,workspace,account FROM social_trial_history WHERE json_extract(report,'$.syncedAt') < ?")
+    .all(Date.now() - 30 * 60000) as unknown as (Scope & { account: string })[];
+  for (const s of profiles) {
+    await workspaceScope.run({ id: s.workspace }, async () => {
+      const a = accounts(s).find(p => p.key === s.account && p.platform === "instagram");
+      if (a && await permitted(s)) await syncTrials(s, a);
+    }).catch(() => console.warn("Could not refresh trial history."));
+  }
+}
+
 export function startSocial() {
   const repeat = (work: () => Promise<void>, ms: number) => {
     const tick = async () => {
@@ -573,6 +631,7 @@ export function startSocial() {
   };
   repeat(dispatchDue, 15000);
   repeat(checkReplies, 60000);
+  repeat(sampleTrials, 30 * 60000);
 }
 
 export const socialApp = new Hono<{ Variables: AuthVars }>();
@@ -608,6 +667,40 @@ socialApp.post("/review-data", async (c) => {
 socialApp.get("/", async (c) =>
   c.json(await home(await scope(c.get("user")), c.req.query("tab"), Number(c.req.query("from")), Number(c.req.query("until")))),
 );
+socialApp.post("/trial-ranking", async c => {
+  const user = c.get("user");
+  const s = await scope(user);
+  const a = metaAccount(s, c.req.query("account"));
+  if (user.viewOnly || a.platform !== "instagram" || !(await permitted(s))) throw new Invalid("Check workspace access.");
+  const cached = storedReport(s, a);
+  const force = c.req.query("refresh") === "1";
+  if (cached && !force && Date.now() - (cached.syncedAt ?? 0) < 30 * 60000)
+    return c.json(withDecisions(s, a, cached));
+  try {
+    return c.json(withDecisions(s, a, await syncTrials(s, a, force)));
+  } catch (e) {
+    if (force || !cached) return c.json({ error: problem(e) }, 502);
+    cached.warnings.unshift("Refresh failed. Showing saved results.");
+    return c.json(withDecisions(s, a, cached));
+  }
+});
+
+socialApp.post("/trial-decision", async c => {
+  const user = c.get("user");
+  const s = await scope(user);
+  const b = await c.req.json().catch(() => null);
+  const a = metaAccount(s, b?.account);
+  if (user.viewOnly || a.platform !== "instagram" || !(await permitted(s))) throw new Invalid("Check workspace access.");
+  const field = b.field;
+  if (field !== "classification" && field !== "match") throw new Invalid("Choose a correction.");
+  if (!(field === "classification" ? ["trial","regular",null] : ["shared","different",null]).includes(b.value)
+      || !storedReport(s, a)?.rows.some(r => r.id === b.mediaId)) throw new Invalid("Check the selected Reel.");
+  db().prepare(`INSERT INTO social_trial_decisions(owner,workspace,account,media,${field}) VALUES(?,?,?,?,?)
+    ON CONFLICT(owner,workspace,account,media) DO UPDATE SET ${field}=excluded.${field}`)
+    .run(...trialKeys(s, a), b.mediaId, b.value);
+  return c.json({ ok: true });
+});
+
 // Prepare a draft only. The composer still reviews the caption and reserves a normal publication.
 socialApp.post("/repost-source", async (c) => {
   const user = c.get("user");
@@ -627,9 +720,10 @@ socialApp.post("/repost-source", async (c) => {
   const filename = "Instagram-" + mediaId + ".mp4";
   const path = join(dir, filename);
   try {
-    await writeFile(path, Readable.fromWeb(source.body as import("node:stream/web").ReadableStream), { mode: 0o600 });
+    await writeFile(path, Readable.fromWeb(source.body as import("node:stream/web").ReadableStream), { mode: 0o600 })
+      .catch(() => { throw new Invalid("Download interrupted. Retry or choose the original in Finals."); });
     const size = await probe(path).catch(() => null);
-    if (!size || Math.min(size.width, size.height) < 1080)
+    if (!size || belowHd(size.width, size.height))
       throw new Invalid("Instagram did not return a full HD video. Choose the original in Finals.");
     if (!(await permitted(s)) || metaAccount(s, account).platformId !== a.platformId)
       throw new Invalid("The account or workspace changed. Open the Reel again.");
@@ -757,6 +851,8 @@ socialApp.get("/:report", async (c) => {
       case "insights":
         if (a.platform !== "instagram") throw new Invalid("Choose an Instagram account.");
         return c.json(await schedulerInsights(a, calendar(s, await videos(s)), c.req.query("timezone")));
+      case "trial-visibility":
+        return c.json({ shared: await reelVisibility(a, c.req.query("mediaId") ?? "") });
       case "grid":
         return c.json(await instagramGrid(a));
       case "posts":
@@ -767,6 +863,8 @@ socialApp.get("/:report", async (c) => {
         return c.json(await adReport(a));
       case "trial-ranking": {
         if (a.platform !== "instagram") throw new Invalid("Choose an Instagram account.");
+        const cached = storedReport(s, a);
+        if (cached) return c.json(withDecisions(s, a, cached));
         const pages = accounts(s).filter((p) => p.platform === "facebook");
         return c.json(await trialRanking(a, pages, calendar(s, await videos(s)), c.req.raw.signal));
       }

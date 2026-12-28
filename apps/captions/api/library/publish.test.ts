@@ -1,11 +1,11 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { readdirSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Piece } from "../../contracts/library";
 import type { PublishView } from "../../contracts/publish";
 import type { ReviewData, ReviewProgress } from "../../contracts/finals-review";
-import type { BatchPlan, BatchResult, SocialHome } from "../../contracts/social";
+import type { BatchPlan, BatchResult, SocialHome, TrialRanking } from "../../contracts/social";
 
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "publish-"));
 process.env.DATA_DIR = dir;
@@ -917,8 +917,55 @@ it("imports the selected Reel into Finals for review without posting or scheduli
     const result = await call("/api/library/social/repost-source", { account: "instagram:ig1", mediaId: "456" });
     const video = await result.json();
     expect(video).toMatchObject({ caption: "From Instagram", libraryId: LIB, itemId: expect.any(String), versionId: expect.any(String) });
+    const again = await call("/api/library/social/repost-source", { account: "instagram:ig1", mediaId: "456" });
+    expect(await again.json()).toEqual(video);
     expect(await summary()).toBe(before);
   } finally {
     probe.mockRestore();
   }
+});
+
+it("cleans up interrupted and below-HD imports without reserving a publication", async () => {
+  const media = await import("./media/probe");
+  const probe = vi.spyOn(media, "probe").mockResolvedValue(media.parseProbe({
+    streams: [{ codec_type: "video", width: 1079, height: 1920 }], format: { duration: "12" },
+  }));
+  let interrupt = true;
+  vi.stubGlobal("fetch", async (url: string) => {
+    if (url.includes("/789?")) return Response.json({
+      id: "789", owner: { id: "ig1" }, media_product_type: "REELS", media_url: "https://example.com/video",
+    });
+    return new Response(interrupt ? new ReadableStream({ start(c) { c.error(new Error("broken")); } }) : "small");
+  });
+  const count = () => libraryDb().prepare("SELECT count(*) n FROM publications").get()?.n;
+  const before = count();
+  try {
+    for (const reason of ["interrupted", "full HD"]) {
+      const result = await call("/api/library/social/repost-source", { account: "instagram:ig1", mediaId: "789" });
+      expect(result.status).toBe(400);
+      expect(await result.text()).toContain(reason);
+      expect(readdirSync(dir).filter(n => n.startsWith("repost-"))).toEqual([]);
+      interrupt = false;
+    }
+    expect(count()).toBe(before);
+  } finally { probe.mockRestore(); }
+});
+
+it("saves account-scoped trial history and reversible corrections without repeating the import", async () => {
+  const route = "/api/library/social/trial-ranking?account=instagram:ig1";
+  const seen = meta(url => url.includes("/media?") ? { data: [
+    { id: "789", media_product_type: "REELS", is_shared_to_feed: false, caption: "Sample" },
+  ] } : url.includes("/videos?") ? { data: [] } : []);
+  const load = async () => (await (await call(route, {})).json() as TrialRanking).rows.find(r => r.id === "789");
+  expect(await load()).toMatchObject({ inferred: true });
+  const count = seen.length;
+  const update = (field: string, value: string | null, headers = auth) =>
+    call("/api/library/social/trial-decision", { account: "instagram:ig1", mediaId: "789", field, value }, headers);
+  expect((await update("match", "shared", nico)).status).toBe(400);
+  expect((await update("classification", "trial")).status).toBe(200);
+  expect((await update("match", "shared")).status).toBe(200);
+  expect(await load()).toMatchObject({ facebook: "shared", classification: "trial" });
+  await update("match", null);
+  expect(await load()).toMatchObject({ facebook: "review", classification: "trial" });
+  expect(seen.length).toBe(count);
 });

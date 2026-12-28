@@ -1,16 +1,17 @@
 import { ExternalLink } from "lucide-react";
 import { thumb } from "./planning";
-import { useState } from "react";
+import { undoable } from "@/lib/undo";
+import { useEffect, useState } from "react";
 import { Link } from "react-router";
 import type { PendingPost, Publication } from "@contracts/publish";
-import type { CalendarPost, SocialVideo } from "@contracts/social";
+import type { CalendarPost, RankedTrial, TrialDecision, SocialVideo } from "@contracts/social";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Alert, base, muted, social, useAction, type Panel } from "./shared";
 import { useClock } from "./PublisherClock";
 import { PostComposer } from "./PostComposer";
 
-type Props = Panel & { title: string; compact?: boolean; cover?: string; url?: string; mediaId?: string; post?: CalendarPost; caption?: string };
+type Props = Panel & { title: string; row?: RankedTrial; reload?: () => void; onRelease?: () => void; compact?: boolean; cover?: string; url?: string; mediaId?: string; post?: CalendarPost; caption?: string };
 
 export function TrialActions(props: Props) {
   const [open, setOpen] = useState(false);
@@ -35,10 +36,41 @@ export function TrialActions(props: Props) {
   );
 }
 
-function TrialOptions({ home, account, title, cover, url, mediaId, post, caption, close }: Props & { close: (message?: string) => void }) {
+function TrialOptions({ home, account, title, cover, url, mediaId, post, caption, close, row, reload, onRelease }: Props & { close: (message?: string) => void }) {
   const { day, when } = useClock();
   const [draft, setDraft] = useState<SocialVideo | "choose">();
   const source = useAction();
+  const [checking, setChecking] = useState(false);
+  const [visible, setVisible] = useState<boolean>();
+  useEffect(() => {
+    if (!checking || !mediaId) return;
+    const controller = new AbortController();
+    const check = async () => {
+      if (document.hidden) return;
+      window.removeEventListener("focus", check);
+      document.removeEventListener("visibilitychange", check);
+      const result = await social<{ shared?: boolean }>("/trial-visibility?" + new URLSearchParams({ account, mediaId }), undefined, controller.signal).catch(() => null);
+      if (controller.signal.aborted) return;
+      setChecking(false);
+      setVisible(result?.shared === true);
+      if (result?.shared) onRelease?.();
+    };
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      controller.abort();
+      window.removeEventListener("focus", check);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [checking, account, mediaId, onRelease]);
+  function correct(field: keyof TrialDecision, value: string | null) {
+    const save = (next: string | null) => social("/trial-decision", { account, mediaId, field, value: next });
+    void source.run(() => save(value), () => {
+      undoable("Reel updated", async () => { await save(row?.[field] ?? null); reload?.(); });
+      close();
+      reload?.();
+    });
+  }
   const original = post ?? home.posts.find((p) => mediaId && p.account === account && p.mediaId === mediaId && p.trial && p.state === "done");
   const local = original && home.videos.find((v) => v.itemId === original.itemId && v.versionId === original.versionId);
   const profile = home.accounts.find((a) => a.key === account && a.platform === "instagram");
@@ -79,33 +111,49 @@ function TrialOptions({ home, account, title, cover, url, mediaId, post, caption
           </div>
         </div>
         <section className="space-y-2">
+          {visible || row?.released || row?.classification === "regular" ? <p role="status">{visible || row?.released ? "Visible in the Instagram feed" : "Marked as a regular Reel"}</p>
+          : row?.inferred && !row.classification ? <p className={muted}>Check this Reel in Instagram and confirm it’s a trial before releasing it.</p> : <>
           <h3 className="font-semibold">Release original</h3>
           <p className={muted}>Keep the views and comments. For an active trial, open <strong>View insights</strong> in Instagram and tap <strong>Share to everyone</strong>.</p>
+          </>}
+          {visible === false && <p role="status" className="text-sm">Release not confirmed. Check Instagram.</p>}
           {url ? (
             <Button asChild variant="outline" className="min-h-11 w-full">
-              <a href={url} target="_blank" rel="noreferrer">Open in Instagram <ExternalLink aria-hidden /></a>
+              <a href={url} target="_blank" rel="noreferrer" onClick={() => { if (!visible && !row?.released && mediaId) setChecking(true); }}>
+                {row?.released || row?.classification === "regular" || (row?.inferred && !row.classification) || visible ? "View in Instagram" : "Release in Instagram"} <ExternalLink aria-hidden /></a>
             </Button>
           ) : <p className={muted}>Instagram didn’t return a link. Open this trial from your Reels tab.</p>}
         </section>
         <section className="space-y-2 border-t pt-4">
           <h3 className="font-semibold">Repost as a regular Reel</h3>
           <p className={muted}>Start a new post with its own views. Review it before publishing or scheduling. The original stays unchanged.</p>
-          {!local && mediaId && <p className={muted}>Import saves a copy to Finals.</p>}
+          {mediaId && <p className={muted}>Import saves a copy to Finals.</p>}
           <Alert error={source.error} />
           <div className="grid min-w-0 gap-2 [&_button]:min-h-11 [&_button]:whitespace-normal">
-            {local ? (
-              <Button onClick={() => setDraft({ ...local, caption: text ?? local.caption })}>Review repost</Button>
-            ) : (
-              <>
-                {mediaId && <Button disabled={source.busy} onClick={() => void source.run(
+            {local && (
+              <Button disabled={source.busy} onClick={() => setDraft({ ...local, caption: text ?? local.caption })}>Review repost</Button>
+            )}
+            {mediaId && <Button variant={local ? "outline" : "default"} disabled={source.busy} onClick={() => void source.run(
                   () => social<SocialVideo>("/repost-source", { account, mediaId }), setDraft,
                 )}>{source.busy ? "Importing…" : "Import and review"}</Button>}
-                {home.videos.length > 0 && <Button variant="outline" disabled={source.busy} onClick={() => setDraft("choose")}>Choose original from Finals</Button>}
-                {!home.videos.length && <Link to="/finals" className="text-sm underline">Add the original in Finals</Link>}
-              </>
-            )}
+            {home.videos.length > 0 && <Button variant="outline" disabled={source.busy} onClick={() => setDraft("choose")}>Choose original from Finals</Button>}
+            {!home.videos.length && <Link to="/finals" className="text-sm underline">Add the original in Finals</Link>}
+
           </div>
         </section>
+        {row && <fieldset disabled={source.busy} className="space-y-2 border-t pt-3 text-sm">
+          <legend className="font-semibold">Correct this result</legend>
+          <div className="flex flex-wrap gap-2">
+            {row.match ? <Button variant="outline" onClick={() => correct("match", null)}>Reset Facebook match</Button> : <>
+              {row.facebook !== "shared" && <Button variant="outline" onClick={() => correct("match", "shared")}>Mark as shared</Button>}
+              {row.reason === "Same caption on Facebook" && <Button variant="outline" onClick={() => correct("match", "different")}>Not the same video</Button>}
+            </>}
+            {row.inferred && (row.classification ? <Button variant="outline" onClick={() => correct("classification", null)}>Reset classification</Button> : <>
+              <Button variant="outline" onClick={() => correct("classification", "trial")}>Confirm trial</Button>
+              <Button variant="outline" onClick={() => correct("classification", "regular")}>Mark as regular</Button>
+            </>)}
+          </div>
+        </fieldset>}
       </DialogContent>
     </Dialog>
   );

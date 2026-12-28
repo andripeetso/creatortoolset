@@ -1063,4 +1063,12 @@ export const MIGRATIONS: string[] = [
      timezone TEXT NOT NULL, slots TEXT NOT NULL, revision TEXT NOT NULL,
      PRIMARY KEY(owner,workspace,account)
    );`,
+  `CREATE TABLE social_trial_history (
+     owner TEXT NOT NULL, workspace TEXT NOT NULL, account TEXT NOT NULL, report TEXT NOT NULL,
+     PRIMARY KEY(owner,workspace,account)
+   );
+   CREATE TABLE social_trial_decisions (
+     owner TEXT NOT NULL, workspace TEXT NOT NULL, account TEXT NOT NULL, media TEXT NOT NULL,
+     classification TEXT, match TEXT, PRIMARY KEY(owner,workspace,account,media)
+   );`,
 ];

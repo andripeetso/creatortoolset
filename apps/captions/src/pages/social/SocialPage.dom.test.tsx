@@ -452,7 +452,7 @@ it("can cancel a slow video picker before the library arrives", async () => {
 it("opens the Facebook ranking without any local trials and keeps uncertain matches separate", async () => {
   const requests: string[] = [];
   await show((url, body) => {
-    expect(body).toBeUndefined();
+    expect(body).toBe(url.includes("/trial-ranking?") ? "{}" : undefined);
     requests.push(url);
     return url.includes("/trial-ranking?") ? { rows: [
       { id: "old", title: "Older import", views: 92, facebook: "unmatched", inferred: true },
@@ -470,6 +470,9 @@ it("opens the Facebook ranking without any local trials and keeps uncertain matc
   expect(document.querySelector("ol")).toBeNull();
   await press("Clear search");
   await press("Review 1");
+  await input(search, "Older import");
+  expect(document.querySelector("ol")).toBeNull();
+  await input(search, "");
   expect(document.querySelector("ol")?.textContent).toContain("Same caption on Facebook");
   await press("Compare trials");
   expect(button("Compare trials").getAttribute("aria-pressed")).toBe("true");
@@ -485,6 +488,8 @@ it("hands off the original and only schedules a separate regular Reel after revi
   }, "/scheduler/trials?account=ig2");
   await click(document.querySelector<HTMLButtonElement>('button[aria-label="Release or repost"]')!);
   expect(document.querySelector<HTMLAnchorElement>('[role="dialog"] a')?.href).toBe(original.url);
+  expect(button("Import and review")).toBeTruthy();
+  expect(button("Choose original from Finals")).toBeTruthy();
   await press("Review repost");
   expect(document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')?.value).toBe("Live caption");
   expect(document.querySelector('[aria-label="Reel type"]')).toBeNull();
@@ -500,7 +505,7 @@ it("hands off the original and only schedules a separate regular Reel after revi
 it("imports an external trial as a draft without publishing it", async () => {
   const writes: unknown[] = [];
   await show((url, body) => {
-    if (body) writes.push(JSON.parse(body));
+    if (body && !url.includes("/trial-ranking?")) writes.push(JSON.parse(body));
     if (url.endsWith("/repost-source")) return { ...video, caption: "Imported text" };
     if (url.includes("/trial-ranking?")) return { rows: [{ id: "123", title: "Imported", facebook: "unmatched" }], warnings: [] };
     return { ...home, videos: [] };
@@ -510,4 +515,46 @@ it("imports an external trial as a draft without publishing it", async () => {
   expect(writes).toEqual([{ account: "ig2", mediaId: "123" }]);
   expect(document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')?.value).toBe("Imported text");
   expect(button("Publish now")).toBeTruthy();
+});
+
+it("checks visibility on return from Instagram without publishing", async () => {
+  const original = { ...post, state: "done", revision: undefined, mediaId: "123", url: "https://www.instagram.com/reel/example/" };
+  await show((url, body) => {
+    expect(body).toBeUndefined();
+    if (url.includes("/trial-visibility?")) return { shared: true };
+    if (url.includes("/trials?")) return [{ id: "123", views: 91 }];
+    return { ...home, posts: [original] };
+  }, "/scheduler/trials?account=ig2");
+  await press("Release or repost");
+  const link = document.querySelector<HTMLAnchorElement>('[role="dialog"] a')!;
+  expect(link.textContent).toContain("Release in Instagram");
+  link.addEventListener("click", e => e.preventDefault());
+  await click(link);
+  await refresh();
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Visible in the Instagram feed");
+});
+
+it("separates inferred trials from confirmed ones and lets the owner correct a caption match", async () => {
+  let decision;
+  await show((url, body) => {
+    if (url.endsWith("/trial-decision")) {
+      decision = JSON.parse(body!);
+      return { ok: true };
+    }
+    if (url.includes("/trial-ranking?")) return { rows: [
+      { id: "123", title: "Outside", facebook: "review", inferred: true, reason: "Same caption on Facebook" },
+      { id: "456", title: "Known", facebook: "review" },
+    ], warnings: [] };
+    return home;
+  }, "/scheduler/trials?account=ig2&view=facebook");
+  const choice = document.querySelector<HTMLSelectElement>('select[aria-label="Trial classification"]')!;
+  await act(async () => {
+    choice.value = "likely";
+    choice.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(document.querySelector("ol")?.textContent).not.toContain("Known");
+  await press("Release or repost");
+  expect(button("Confirm trial")).toBeTruthy();
+  await press("Not the same video");
+  expect(decision).toEqual({ account: "ig2", mediaId: "123", field: "match", value: "different" });
 });

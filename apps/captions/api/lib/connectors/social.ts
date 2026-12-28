@@ -124,17 +124,26 @@ export async function ownReel(a: StoredAccount, id: string) {
   return { url: reel.media_url, caption: reel.caption ?? "" };
 }
 
-export async function trialMedia(a: StoredAccount, signal?: AbortSignal) {
+export async function reelVisibility(a: StoredAccount, id: string) {
+  if (!isIg(a) || !/^\d+$/.test(id)) throw new Error("Choose an Instagram Reel.");
+  const reel = await graph<{ owner?: { id?: string }; is_shared_to_feed?: boolean }>(
+    a.token, id, { fields: "owner,is_shared_to_feed" },
+  );
+  if (reel.owner?.id !== a.platformId) throw new Error("Check the selected Instagram account.");
+  return reel.is_shared_to_feed;
+}
+
+export async function trialMedia(a: StoredAccount, signal?: AbortSignal, since?: number) {
   return pages<Media & { media_product_type?: string; thumbnail_url?: string; is_shared_to_feed?: boolean }>(
     a.token, mediaPath(a),
-    { fields: "id,caption,permalink,timestamp,media_product_type,thumbnail_url,is_shared_to_feed", limit: "100" },
+    { fields: "id,caption,permalink,timestamp,media_product_type,thumbnail_url,is_shared_to_feed", limit: "100", ...(since && { since: String(Math.floor(since / 1000)) }) },
     { strict: true, signal },
   );
 }
 
-export async function facebookVideos(page: StoredAccount, signal?: AbortSignal) {
+export async function facebookVideos(page: StoredAccount, signal?: AbortSignal, since?: number) {
   return pages<{ description?: string; permalink_url?: string }>(
-    page.token, page.platformId + "/videos", { fields: "description,permalink_url", limit: "100" },
+    page.token, page.platformId + "/videos", { fields: "description,permalink_url", limit: "100", ...(since && { since: String(Math.floor(since / 1000)) }) },
     { strict: true, signal },
   );
 }

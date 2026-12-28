@@ -178,7 +178,18 @@ export function questionIdeas(samples: Sample[]): Topic[] {
   return groups.map((g) => g.topic).sort((a, b) => b.comments + b.messages - a.comments - a.messages);
 }
 
-export interface RankedTrial {
+export interface TrialDecision {
+  classification?: "trial" | "regular";
+  match?: "shared" | "different";
+}
+
+export interface RankedTrial extends TrialDecision {
+  lifetime?: number;
+  observedAt?: number;
+  released?: boolean;
+  facebookViews?: number;
+  captionMatch?: string;
+
   caption?: string;
   id: string;
   at: number;
@@ -193,6 +204,8 @@ export interface RankedTrial {
 }
 
 export interface TrialRanking {
+  syncedAt?: number;
+  fullAt?: number;
   rows: RankedTrial[];
   warnings: string[];
 }

@@ -39,7 +39,7 @@ it("imports the complete account, merges local trials and checks older Page vide
   expect(result.rows[0]?.inferred).toBe(true);
   expect(result.rows[1]?.title).toBe("Cut A");
   expect(result.warnings.join()).toContain("no feed status");
-  expect(result.warnings.join()).toContain("views are unavailable");
+  expect(result.warnings.join()).toContain("without a trial snapshot");
 });
 
 it("keeps confirmed shares separate from failed, pending and unverified Facebook delivery", async () => {
@@ -69,4 +69,52 @@ it("retries unsupported Facebook metrics without losing Instagram views or imply
   });
   const result = await trialRanking(ig, [page], []);
   expect(result.rows).toMatchObject([{ views: 47, facebook: "review", reason: "Facebook views unavailable" }]);
+});
+
+it("keeps external trials after release and ranks the last trial sample ahead of lifetime-only results", async () => {
+  let released = false;
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (url.includes("/media?")) return Response.json({ data: [
+      { ...reel("old"), is_shared_to_feed: released }, reel("new"), reel("grid"),
+      { ...reel("catalog"), is_shared_to_feed: true },
+    ] });
+    const batch = JSON.parse((init.body as URLSearchParams).get("batch")!);
+    return Response.json(batch.map(({relative_url}: {relative_url:string}) => ({ body: { data: [
+      { name: "views", values: [{ value: relative_url.startsWith("new/") ? 500 : released ? 50000 : 50 }] },
+    ] } })));
+  });
+  const catalog = ["grid","catalog"].map(id => ({
+    graphId: id, shortcode: id, counts: {}, url: "", takenAt: 1, kind: "reel" as const,
+    visibility: id === "grid" ? "public" as const : "trial" as const, visibilityBasis: "grid" as const,
+  }));
+  const first = await trialRanking(ig, [], [], undefined, undefined, catalog);
+  released = true;
+  const next = await trialRanking(ig, [], [], undefined, first, catalog);
+  expect(next.rows.map(r => [r.id, r.views, r.lifetime])).toEqual([
+    ["new", 500, 500], ["old", 50, 50000], ["catalog", undefined, 50000],
+  ]);
+  expect(next.rows[1]?.released).toBe(true);
+});
+
+it("checks recent history incrementally and freezes the sample when a recent trial leaves the feed query", async () => {
+  const now = Date.now();
+  const previous = { syncedAt: now, fullAt: now, warnings: [], rows: [
+    { id: "recent", title: "Recent", at: now - 2 * 86400000, views: 42, observedAt: now, facebook: "review" as const },
+    { id: "archive", title: "Archive", at: now - 8 * 86400000, views: 17, observedAt: now, facebook: "review" as const },
+  ] };
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (url.includes("/media?") || url.includes("/videos?")) {
+      requests.push(new URL(url).searchParams.get("since") ?? "missing");
+      return Response.json({ data: [] });
+    }
+    const batch = (init.body as URLSearchParams).get("batch")!;
+    requests.push(batch);
+    return Response.json([{ body: batch.includes("insights") ?
+      { data: [{ name: "views", values: [{ value: 100 }] }] } : { id: "recent", is_shared_to_feed: true } }]);
+  });
+  const result = await trialRanking(ig, [page], [], undefined, previous, [], true);
+  expect(requests.filter(r => r === String(Math.floor((now - 86400000) / 1000)))).toHaveLength(2);
+  expect(requests.join()).not.toContain("archive");
+  expect(result.rows).toMatchObject([{ id: "recent", views: 42, lifetime: 100, released: true }, { id: "archive", views: 17 }]);
 });
