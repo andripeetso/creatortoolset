@@ -448,3 +448,23 @@ it("can cancel a slow video picker before the library arrives", async () => {
   expect(document.querySelector('[role="dialog"]')).toBeNull();
   expect(button("New post").disabled).toBe(false);
 });
+
+it("opens the Facebook ranking without any local trials and keeps uncertain matches separate", async () => {
+  const requests: string[] = [];
+  await show((url, body) => {
+    expect(body).toBeUndefined();
+    requests.push(url);
+    return url.includes("/trial-ranking?") ? { rows: [
+      { id: "old", title: "Older import", views: 92, facebook: "unmatched", inferred: true },
+      { id: "other", title: "Similar video", views: 18, facebook: "review", reason: "Same caption on Facebook" },
+    ], warnings: [] } : home;
+  }, "/scheduler/trials?account=ig2");
+  await press("Not shared to Facebook");
+  expect(requests.at(-1)).toContain("/trial-ranking?account=ig2");
+  expect(document.querySelector("ol")?.textContent).toContain("Older import");
+  expect(document.querySelector("ol")?.textContent).not.toContain("Similar video");
+  await press("Check manually · 1");
+  expect(document.querySelector("ol")?.textContent).toContain("Same caption on Facebook");
+  await press("Compare trials");
+  expect(button("Compare trials").getAttribute("aria-pressed")).toBe("true");
+});

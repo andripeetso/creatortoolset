@@ -177,3 +177,21 @@ export function questionIdeas(samples: Sample[]): Topic[] {
   }
   return groups.map((g) => g.topic).sort((a, b) => b.comments + b.messages - a.comments - a.messages);
 }
+
+export interface RankedTrial {
+  id: string;
+  at: number;
+  title: string;
+  url?: string;
+  cover?: string;
+  views?: number;
+  inferred?: boolean;
+  facebook: "unmatched" | "review" | "shared";
+  reason?: string;
+  facebookUrl?: string;
+}
+
+export interface TrialRanking {
+  rows: RankedTrial[];
+  warnings: string[];
+}

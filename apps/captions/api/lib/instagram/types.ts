@@ -231,6 +231,7 @@ export interface CatalogItem {
     saved?: number;
     shares?: number;
     views?: number;
+    facebookViews?: number;
     interactions?: number;
     avgWatchMs?: number;
     /** Reels only. */

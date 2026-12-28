@@ -56,13 +56,23 @@ async function graph<T>(token: string | undefined, path: string, query: Record<s
 }
 
 // Follow only a cursor, never a response URL with an access token.
-async function pages<T>(token: string | undefined, path: string, query: Record<string, string>, first?: Edge<T>, done?: (rows: T[]) => boolean) {
+async function pages<T>(
+  token: string | undefined,
+  path: string,
+  query: Record<string, string>,
+  { first, done, strict, signal }: { first?: Edge<T>; done?: (rows: T[]) => boolean; strict?: boolean; signal?: AbortSignal } = {},
+) {
+  signal?.throwIfAborted();
   let page = first ?? (await graph<Edge<T>>(token, path, query));
   const items = [...page.data];
   const seen = new Set<string>();
-  while (!done?.(page.data) && page.paging?.next && page.paging.cursors?.after) {
-    const after = page.paging.cursors.after;
-    if (seen.has(after)) break;
+  while (!done?.(page.data) && page.paging?.next) {
+    const after = page.paging.cursors?.after;
+    if (!after || seen.has(after)) {
+      if (strict) throw new Error("Meta stopped returning older posts. Refresh to try again.");
+      break;
+    }
+    signal?.throwIfAborted();
     seen.add(after);
     page = await graph<Edge<T>>(token, path, { ...query, after });
     items.push(...page.data);
@@ -102,6 +112,21 @@ export async function instagramGrid(a: StoredAccount): Promise<GridPost[]> {
   });
 }
 
+export async function trialMedia(a: StoredAccount, signal?: AbortSignal) {
+  return pages<Media & { media_product_type?: string; thumbnail_url?: string; is_shared_to_feed?: boolean }>(
+    a.token, mediaPath(a),
+    { fields: "id,caption,permalink,timestamp,media_product_type,thumbnail_url,is_shared_to_feed", limit: "100" },
+    { strict: true, signal },
+  );
+}
+
+export async function facebookVideos(page: StoredAccount, signal?: AbortSignal) {
+  return pages<{ description?: string; permalink_url?: string }>(
+    page.token, page.platformId + "/videos", { fields: "description,permalink_url", limit: "100" },
+    { strict: true, signal },
+  );
+}
+
 export async function recent(a: StoredAccount): Promise<RecentPost[]> {
   const posts = await graph<Edge<Media>>(a.token, mediaPath(a), {
     fields: isIg(a) ? "id,caption,permalink" : "id,message,permalink_url",
@@ -132,8 +157,10 @@ export async function comments(a: StoredAccount, pinned: string[], since?: numbe
           a.token,
           post.id + "/comments",
           query,
-          post.comments,
-          (batch) => isIg(a) && batch.some((c) => Date.parse(c.timestamp ?? "") < since),
+          {
+            first: post.comments,
+            done: (batch) => isIg(a) && batch.some((c) => Date.parse(c.timestamp ?? "") < since),
+          },
         )
       : (post.comments?.data ?? []);
     for (const c of rows) {

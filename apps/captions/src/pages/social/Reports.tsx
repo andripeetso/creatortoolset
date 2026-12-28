@@ -1,6 +1,7 @@
+import { FacebookTrials } from "./FacebookTrials";
 import { status, thumb, trialRates } from "./planning";
 import { useState } from "react";
-import { Link, useNavigate } from "react-router";
+import { Link, useNavigate, useSearchParams } from "react-router";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { ChevronDown, Play, RefreshCw, Star } from "lucide-react";
 import type { AdReport, AdResult, Audience, CalendarPost, SocialVideo, Topic, TrialStats } from "@contracts/social";
@@ -20,6 +21,31 @@ const explain = {
 };
 
 export function Reports(props: Panel & { page: keyof typeof explain; initialPiece?: string | null }) {
+  const [query, setQuery] = useSearchParams();
+  if (props.page !== "trials") return <ReportBody {...props} />;
+  const ranking = query.get("view") === "facebook";
+  return (
+    <div className="space-y-4">
+      <div className="inline-flex max-w-full flex-wrap rounded-lg bg-muted p-1">
+        {(["Compare trials", "Not shared to Facebook"] as const).map((label, i) => (
+          <Button key={label} variant="ghost" size="sm" aria-pressed={ranking === (i === 1)}
+            className={ranking === (i === 1) ? "bg-background shadow-sm ring-1 ring-border" : "text-muted-foreground"}
+            onClick={() => {
+              const next = new URLSearchParams(query);
+              if (i) next.set("view", "facebook");
+              else next.delete("view");
+              setQuery(next);
+            }}>
+            {label}
+          </Button>
+        ))}
+      </div>
+      {ranking ? <FacebookTrials account={props.account} /> : <ReportBody {...props} />}
+    </div>
+  );
+}
+
+function ReportBody(props: Panel & { page: keyof typeof explain; initialPiece?: string | null }) {
   const { page, account } = props;
   const { when } = useClock();
   const [piece, setPiece] = useState(() => props.home.videos.find((v) => v.pieceId === props.initialPiece)?.pieceId ?? "");

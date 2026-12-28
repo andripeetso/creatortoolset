@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { validTimes, type PostingTimes } from "../../contracts/posting-times";
 import { workspaceContext } from "../lib/workshop/context";
+import { trialRanking } from "./trial-ranking";
 import { schedulerInsights } from "./insights";
 import { aiFor, completeWithFallback } from "../ai-complete";
 import { Hono } from "hono";
@@ -719,6 +720,11 @@ socialApp.get("/:report", async (c) => {
         return c.json(await audience(a));
       case "ads":
         return c.json(await adReport(a));
+      case "trial-ranking": {
+        if (a.platform !== "instagram") throw new Invalid("Choose an Instagram account.");
+        const pages = accounts(s).filter((p) => p.platform === "facebook");
+        return c.json(await trialRanking(a, pages, calendar(s, await videos(s)), c.req.raw.signal));
+      }
       case "trials": {
         const items = await videos(s);
         const pieces = new Set(c.req.queries("piece"));

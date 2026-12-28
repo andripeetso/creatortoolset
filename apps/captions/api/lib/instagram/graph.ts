@@ -143,6 +143,7 @@ export function insightsFromGraph(raw: unknown): CatalogItem["insights"] {
     const value = isRec(values) ? optCount(values.value) : optCount(row.value);
     if (value === undefined) continue;
     if (name === "views" || name === "plays") out.views = value;
+    else if (name === "facebook_views") out.facebookViews = value;
     else if (name === "reach") out.reach = value;
     else if (name === "saved") out.saved = value;
     else if (name === "shares") out.shares = value;
@@ -409,25 +410,26 @@ export async function fetchMineSharedToFeed(
 /** Lifetime insights per media. Ids in `reelIds` get the reel metric set; every other id gets the feed set. */
 export async function fetchMineInsights(
   graphIds: string[],
-  opts: { signal?: AbortSignal; fetchImpl?: typeof fetch; reelIds?: ReadonlySet<string> } = {},
+  opts: { signal?: AbortSignal; fetchImpl?: typeof fetch; reelIds?: ReadonlySet<string>; includeFacebookViews?: boolean } = {},
 ): Promise<Map<string, NonNullable<CatalogItem["insights"]>>> {
   const out = new Map<string, NonNullable<CatalogItem["insights"]>>();
   const ids = [...new Set(graphIds.filter(Boolean))];
   const insightUrl = (id: string, metrics: readonly string[]) => `${id}/insights?metric=${metrics.join(",")}&period=lifetime`;
   const hasData = (row: Rec | undefined) => !!row && Array.isArray(row.data);
   for (let i = 0; i < ids.length; i += 20) {
+    opts.signal?.throwIfAborted();
     const chunk = ids.slice(i, i + 20);
     try {
       const rows = await graphBatch(
         chunk.map((id) => ({
           method: "GET",
-          relative_url: insightUrl(id, opts.reelIds?.has(id) ? REEL_INSIGHT_METRICS : FEED_INSIGHT_METRICS),
+          relative_url: insightUrl(id, opts.includeFacebookViews ? ["views", "facebook_views"] : opts.reelIds?.has(id) ? REEL_INSIGHT_METRICS : FEED_INSIGHT_METRICS),
         })),
         opts,
       );
       // Meta refuses a whole reel item when one reel-only metric (follows, profile_visits) is not valid for it.
       // Retry only those items with the feed set, so their views and reach still come back.
-      const refused = chunk.filter((id, index) => opts.reelIds?.has(id) && !hasData(rows[index]));
+      const refused = chunk.filter((id, index) => (opts.includeFacebookViews || opts.reelIds?.has(id)) && !hasData(rows[index]));
       if (refused.length) {
         try {
           const retry = await graphBatch(
