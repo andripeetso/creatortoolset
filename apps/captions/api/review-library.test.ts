@@ -68,6 +68,9 @@ describe("Review in the Media Library", () => {
     const versionId = meta.versions[0]!.versionId!;
     expect(row(asset.id)).toMatchObject({ title: "Tiny Acrobatics roll", current_version_id: versionId, trashed_at: null });
 
+    const detail = await read(app.request(`/assets/${asset.id}`));
+    const { quickPrint } = await import("./work/files");
+    expect(detail.asset.versions[0].quick).toBe(await quickPrint(src));
     const review = Buffer.from(await (await app.request(`/assets/${asset.id}/v/1/play`)).arrayBuffer());
     const library = Buffer.from(await (await app.request(`/api/library/media/${versionId}/play`)).arrayBuffer());
     expect(library.length).toBeGreaterThan(0);

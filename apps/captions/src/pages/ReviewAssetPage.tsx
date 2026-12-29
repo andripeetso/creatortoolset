@@ -131,6 +131,8 @@ import { keyAction } from "@/lib/nle/keys";
 import { isPhoneHub } from "@/lib/mobile";
 import { webPlugins } from "@/plugins.gen";
 import { canReveal, revealReviewFile } from "./library/clip";
+import { captureReviewFiles, rememberOriginal, reviewOriginal, type ReviewOriginal } from "@/lib/review-original";
+import { macImports } from "@/lib/thisMac";
 import { isLocalSrc, useReviewPlay } from "@/lib/play-here";
 import { localThumb } from "@/lib/local-thumbs";
 import { isLocalOnThisMac } from "@/lib/providers";
@@ -245,7 +247,7 @@ function ReviewScreen({ base, shared }: { base: string; shared: boolean }) {
   if (!version) return null;
   return (
     <Review
-      key={`${version.n}:${params.get("c") ?? ""}`}
+      key={`${view.asset.id}:${version.n}:${version.createdAt}:${params.get("c") ?? ""}`}
       view={view}
       setView={setView}
       api={api}
@@ -292,38 +294,56 @@ function Review({
   const { asset, manage } = view;
   const navigate = useNavigate();
   const mounted = useRef(true);
-  useEffect(() => () => { mounted.current = false; }, []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const [comparing, setComparing] = useState(false);
   // a screen recording from the Mac app: its Zoom & pointer editor (components/ScreenRecordingEditor.tsx)
   const [screenEditor, setScreenEditor] = useState(false);
   const version = asset.versions.find((v) => v.n === n)!;
   const fps = version.fps;
   const video = useRef<HTMLVideoElement>(null);
-  const versionKey = `${asset.id}:${n}`;
+  const versionKey = `${asset.id}:${n}:${version.createdAt}`;
   const upgradeResume = useRef<{ forKey: string; time: number; playing: boolean; rate: number } | null>(null);
   const [buffering, setBuffering] = useState(false);
   useEffect(() => {
     upgradeResume.current = null;
     setBuffering(false);
   }, [versionKey]);
-  // in the Mac app, play from local render if present on this Mac, or cache on demand into .reviews/ for instant scrubbing
-  const localVersion = version as typeof version & { localDeviceId?: string };
+  const localInput = useRef<HTMLInputElement>(null);
+  const [checkingFile, setCheckingFile] = useState(false);
+  const [chosen, setChosen] = useState<ReviewOriginal>();
+  const original = useMemo(() => chosen ?? reviewOriginal(version), [chosen, version]);
+  const savePosition = () => {
+    const el = video.current;
+    if (!el) return;
+    upgradeResume.current = {
+      forKey: versionKey, time: scrubTarget.current ?? pendingSeek.current ?? el.currentTime,
+      playing: !el.paused || scrubWasPlaying.current, rate: el.playbackRate,
+    };
+  };
   const play = useReviewPlay(
     api.media(version, "play"),
-    version.status === "ready" && localVersion.local && isLocalOnThisMac(localVersion)
-      ? { path: localVersion.local, bytes: version.bytes }
-      : undefined,
+    version.status === "ready" ? original : undefined,
     {
       bytes: version.playBytes ?? version.bytes,
       enabled: version.status === "ready" && !version.removed,
       video,
-      onBeforeUpgrade: () => {
-        const el = video.current;
-        if (!el || el.readyState < 1) return;
-        upgradeResume.current = { forKey: versionKey, time: el.currentTime, playing: !el.paused, rate: el.playbackRate };
-      },
+      onBeforeUpgrade: savePosition,
     },
   );
+  const chooseOriginal = async (file: File) => {
+    if (!version.quick || !version.versionId) return;
+    captureReviewFiles([file]);
+    setCheckingFile(true);
+    const match = await rememberOriginal(file, version).catch(() => undefined);
+    if (!mounted.current) return;
+    setCheckingFile(false);
+    if (!match) return toast.error("Choose the original file for this version.");
+    savePosition();
+    setChosen(match);
+  };
   const player = useRef<HTMLDivElement>(null);
   const composerBox = useRef<HTMLTextAreaElement>(null);
   const fillEl = useRef<HTMLDivElement>(null);
@@ -423,14 +443,17 @@ function Review({
   const transientPauseRef = useRef(false);
   // a speed from the 1/3 keys (they pass play) lasts until a pause; the speed menu's choice stays
   const keySpeed = useRef(false);
+  const playWhenReady = useRef(false);
   const pause = () => {
+    playWhenReady.current = false;
+    if (upgradeResume.current) upgradeResume.current.playing = false;
     const resumePending = scrubWasPlaying.current || transientPauseRef.current;
     scrubWasPlaying.current = false;
     scrubbingRef.current = false;
     transientPauseRef.current = false;
     const el = video.current;
     if (el && !el.paused) el.pause();
-    else if (resumePending) setPlaying(false);
+    else if (resumePending || !play.src) setPlaying(false);
     if (keySpeed.current) {
       keySpeed.current = false;
       targetRateRef.current = 1;
@@ -545,6 +568,11 @@ function Review({
       syncVideoRate(el, speed);
       if (shuttle < 0) return;
     }
+    if (!play.src) {
+      playWhenReady.current = !playWhenReady.current;
+      setPlaying(playWhenReady.current);
+      return;
+    }
     if (el.paused && !scrubWasPlaying.current) {
       setDrawMode(false);
       setSelected(null);
@@ -554,6 +582,15 @@ function Review({
       pause();
     }
   };
+
+  useEffect(() => {
+    if (!play.src || !playWhenReady.current || !video.current) return;
+    playWhenReady.current = false;
+    const el = video.current;
+    void el.play().catch(() => {
+      if (el === video.current && el.paused) setPlaying(false);
+    });
+  }, [play.src]);
 
   const pendingSeek = useRef<number | null>(null);
   const seekWatchdog = useRef<number | null>(null);
@@ -654,7 +691,7 @@ function Review({
   }, []);
 
   const seek = useCallback(
-    (t: number, scrub = false) => {
+    (t: number, scrub = false, immediate = false) => {
       if (!Number.isFinite(t)) return;
       endHold();
       const el = video.current;
@@ -688,7 +725,7 @@ function Review({
       if (!scrub) scrubbingRef.current = false;
       scrubTarget.current = scrub ? clamped : null;
       paintClock(clamped);
-      if (el.seeking) {
+      if (el.seeking && (scrub || !immediate)) {
         // Coalesce rapid clicks and drags instead of aborting in-flight AVFoundation seeks/range reads
         pendingSeek.current = clamped;
         if (seekWatchdog.current === null) {
@@ -795,6 +832,7 @@ function Review({
     let lastSync = 0;
     let lastFrameT = el?.currentTime ?? 0;
     const update = (t: number, now: number) => {
+      if (scrubbingRef.current || pendingSeek.current !== null || el?.seeking) return;
       lastVfc.current = performance.now();
       paintClock(t);
       // Trigger immediate React updates only on plan edit boundaries or live range drags; otherwise ~5 Hz
@@ -997,7 +1035,7 @@ function Review({
     setSelected(c.id);
     if (c.t !== undefined) {
       pause();
-      seek(c.t);
+      seek(c.t, false, true); // a comment supersedes a stalled range read immediately
     }
     document.getElementById(`c-${c.id}`)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
   };
@@ -1427,7 +1465,7 @@ function Review({
                   onTimeUpdate={(e) => {
                     const el = e.currentTarget;
                     if (el.readyState >= 3) setBuffering(false);
-                    if (pendingSeek.current !== null) return;
+                    if (pendingSeek.current !== null || scrubbingRef.current || el.seeking) return;
                     // rVFC drives the clock while playing, unless WKWebView stalls rVFC after a speed change or seek
                     if (playing && performance.now() - lastVfc.current < 300) return;
                     const t = el.currentTime;
@@ -1470,7 +1508,7 @@ function Review({
                     }
                     scrubWasPlaying.current = false;
                     setPlaying(false);
-                    const t = e.currentTarget.currentTime;
+                    const t = pendingSeek.current ?? e.currentTarget.currentTime;
                     paintClock(t);
                     setTime(t);
                   }}
@@ -1576,8 +1614,21 @@ function Review({
               <span className="hidden text-zinc-600 sm:inline"> / {timecode(duration, fps)}</span>
             </span>
             {fps > 0 && <span className="ml-2 hidden text-xs text-zinc-600 sm:inline">{fps} fps</span>}
+            {manage && version.quick && version.versionId && macImports() && !isLocalSrc(play.src) && play.src && play.cacheStatus?.state !== "local" && (
+              <>
+                <button className="ml-2 text-xs text-zinc-400 hover:underline" disabled={checkingFile}
+                  onClick={() => localInput.current?.click()}>
+                  {checkingFile ? "Checking…" : "Use local file…"}
+                </button>
+                <input ref={localInput} type="file" hidden accept="video/*,audio/*,.mov,.mxf,.mkv" onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  if (file) void chooseOriginal(file);
+                }} />
+              </>
+            )}
             {play.cacheStatus?.state === "local" && (
-              <span className="ml-2 hidden items-center gap-1 text-xs text-emerald-500/90 sm:inline-flex" title="Playing from local cache on this Mac">
+              <span className="ml-2 hidden items-center gap-1 text-xs text-emerald-500/90 sm:inline-flex" title="Playing from this Mac">
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
                 Local
               </span>
@@ -1591,7 +1642,7 @@ function Review({
             {play.cacheStatus?.state === "caching" && (
               <span className="ml-2 hidden items-center gap-1 text-xs tabular-nums text-zinc-400 sm:inline-flex" title="Downloading to local cache for smooth playback">
                 <Loader2 className="h-3 w-3 animate-spin" />
-                Caching{play.cacheStatus.pct != null ? ` ${play.cacheStatus.pct}%` : "…"}
+                Streaming · Saving{play.cacheStatus.pct != null ? ` ${play.cacheStatus.pct}%` : "…"}
               </span>
             )}
             {(play.cacheStatus?.state === "disk_away" || play.cacheStatus?.state === "no_space") && (
@@ -1957,6 +2008,7 @@ function Header({
   const back = manage ? libraryPath : ptoken ? `/rp/${ptoken}` : null;
 
   const uploadVersion = async (file: File) => {
+    captureReviewFiles([file]);
     setUploadPct(0);
     setError("");
     try {
@@ -2164,7 +2216,7 @@ function Header({
 
       <div data-bar-actions className="ml-auto flex items-center gap-2">
         <ApprovalControl asset={asset} manage={manage} locked={locked} approve={(s) => approve(s).catch((e) => setError((e as Error).message))} />
-        {isLocalOnThisMac(version as typeof version & { localDeviceId?: string }) && canReveal() && version.status !== "error" ? (
+        {isLocalOnThisMac(version) && canReveal() && version.status !== "error" ? (
           // made on a computer: its own file, shown in Finder when it is on this Mac (else Review's copy downloads)
           <button
             type="button"

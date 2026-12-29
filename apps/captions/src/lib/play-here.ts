@@ -7,7 +7,7 @@
 import { type RefObject, useEffect, useRef, useState } from "react";
 import { fastLocalUrl, localMediaFiles, localMediaUrl, loopbackFailedOn, macReviewCache, placesState, requestReviewCache } from "@/lib/local-files";
 import { onDisk, type Exists } from "@/lib/relink";
-import { macPlaces } from "@/lib/thisMac";
+import { importPrint, macPlaces } from "@/lib/thisMac";
 
 /** Whether the server serves `url` to this person: a one-byte read answered (following redirects, rejecting HTML/login bounces and opaque redirects). */
 export async function servedTo(url: string, signal?: AbortSignal): Promise<boolean> {
@@ -24,7 +24,7 @@ export async function servedTo(url: string, signal?: AbortSignal): Promise<boole
 }
 
 /** A local file as a player names it: its path, and with a Review version its size, since a later render can take that path. */
-export type Local = string | { path: string; bytes: number };
+export type Local = string | { path: string; bytes: number; quick?: string };
 
 /** The size of the file at a ctlocal:// URL, from the Mac app's answer to a one-byte read (Content-Range); null when it doesn't play. */
 export async function localBytes(url: string): Promise<number | null> {
@@ -39,7 +39,7 @@ export async function localBytes(url: string): Promise<number | null> {
 }
 
 /** Why playFrom fell back from a local Mac path to the server HTTP copy. */
-export type PlayFallbackReason = "not_granted" | "needs_ok" | "disk_away" | "not_here" | "size_mismatch" | "server_probe_failed";
+export type PlayFallbackReason = "not_granted" | "needs_ok" | "disk_away" | "not_here" | "size_mismatch" | "file_changed" | "server_probe_failed";
 
 export interface PlayFallbackInfo {
   reason: PlayFallbackReason;
@@ -85,6 +85,11 @@ export async function playFrom(
   const localCheck: Promise<CheckOutcome> = checkHere(path, said, exists).then(async (r) => {
     if (!r.ok) return { ok: false, info: { reason: r.reason, path, server, ...(r.disk ? { disk: r.disk } : {}) } };
     if (typeof local === "string") return { ok: true };
+    if (local.quick) {
+      // Includes the byte count and both ends, so even a same-size replacement is checked.
+      const prints = await importPrint([path]).catch(() => null);
+      return prints?.[path] === local.quick ? { ok: true } : { ok: false, info: { reason: "file_changed", path, server } };
+    }
     const n = await size(url).catch(() => null);
     if (n === local.bytes) return { ok: true };
     return { ok: false, info: { reason: "size_mismatch", path, server, expectedBytes: local.bytes, actualBytes: n } };
@@ -134,7 +139,7 @@ async function checkHere(
  */
 export function usePlayFrom(server: string, local: Local | undefined | (() => Promise<Local | undefined>)) {
   const ask = !!local && (localMediaFiles() || macPlaces());
-  const named = typeof local === "function" ? "lookup" : typeof local === "object" ? `${local.path}\n${local.bytes}` : (local ?? "");
+  const named = typeof local === "function" ? "lookup" : typeof local === "object" ? `${local.path}\n${local.bytes}\n${local.quick ?? ""}` : (local ?? "");
   const key = `${server}\n${named}\n${ask}`;
   // the src kept with the inputs it was picked for, so a new file never starts loading the last one's
   const [got, setGot] = useState<{ key: string; src: string }>();
@@ -174,7 +179,7 @@ export function isLocalSrc(src: string | undefined): boolean {
  * Review playback on Mac: uses `usePlayFrom` for a version rendered on this Mac, and otherwise asks the Mac app's
  * on-demand ReviewCache (`ReviewCache.swift`) to cache the video under the account's `.reviews/` folder. A cached video
  * plays off disk at once (checked with the server alongside, as playFrom does, and moved back to `server` if refused).
- * One that finishes caching while it streams switches only when the player pauses or ends (`video`), never mid-play:
+ * One that finishes caching while it streams switches when the player pauses, stalls or ends (`video`), never mid-play:
  * `onBeforeUpgrade` runs right before so the player keeps its place.
  */
 export function useReviewPlay(
@@ -225,7 +230,7 @@ export function useReviewPlay(
           if (live && !allowed) keep({ src: server, status: null });
           return;
         }
-        // streaming now: switching src reloads the player, so that waits for a pause (or the end)
+        // streaming now: keep smooth playback uninterrupted, but do not wait out a stalled stream
         const swap = () => {
           unwait();
           if (!live) return;
@@ -234,10 +239,15 @@ export function useReviewPlay(
         };
         const el = videoRef.current?.current;
         if (!el || el.paused || el.ended) return swap();
+        if (upgradeRef.current) {
+          if (el.readyState < HTMLMediaElement.HAVE_FUTURE_DATA && el.networkState === HTMLMediaElement.NETWORK_LOADING) return swap();
+          el.addEventListener("waiting", swap);
+        }
         keep({ src: server, status: { state: "ready" } });
         el.addEventListener("pause", swap);
         el.addEventListener("ended", swap);
         unwait = () => {
+          el.removeEventListener("waiting", swap);
           el.removeEventListener("pause", swap);
           el.removeEventListener("ended", swap);
         };

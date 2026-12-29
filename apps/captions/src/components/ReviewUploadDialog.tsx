@@ -3,6 +3,7 @@ import { FileText, Film, Plus, TriangleAlert, UploadCloud, X } from "lucide-reac
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { fmtBytes } from "@/lib/exports";
+import { captureReviewFiles } from "@/lib/review-original";
 import { timecode } from "@/lib/review";
 import { cn } from "@/lib/utils";
 import {
@@ -99,7 +100,8 @@ export function ReviewUploadDialog({
     if (!old) void videoSeconds(r.video).then((seconds) => update(r.key, { seconds }));
     if (r.timeline && r.timeline !== old?.timeline) void checkTimeline(r.timeline).then((check) => update(r.key, { check }));
   };
-  const add = (files: File[]) => {
+  const add = (files: File[], dropped = false) => {
+    captureReviewFiles(files, dropped);
     const paired = pairFiles(files, rows);
     const next = paired.items.map((x, i): Row => ({ ...rows[i], ...x, key: rows[i]?.key ?? crypto.randomUUID() }));
     next.forEach((r, i) => measure(r, rows[i]));
@@ -136,7 +138,7 @@ export function ReviewUploadDialog({
           e.preventDefault();
           e.stopPropagation();
           setOver(false);
-          add([...e.dataTransfer.files]);
+          add([...e.dataTransfer.files], true);
         }}
       >
         <DialogTitle>{title}</DialogTitle>

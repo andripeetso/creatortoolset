@@ -5,7 +5,7 @@ import { frameAt, frameTime, timecode, versionLabel, type ReviewVersion } from "
 import { cn } from "@/lib/utils";
 import { useReviewPlay } from "@/lib/play-here";
 import { requestReviewPrefetch } from "@/lib/local-files";
-import { isLocalOnThisMac } from "@/lib/providers";
+import { reviewOriginal } from "@/lib/review-original";
 
 type Mode = "side" | "wipe" | "diff";
 const MODES: [Mode, string][] = [
@@ -72,10 +72,7 @@ export function ReviewCompare({
   const b = useRef<HTMLVideoElement>(null);
   const fps = versions.find((v) => v.n === left)?.fps || 0;
   // each side plays from this computer when it has the version's file (lib/play-here.ts)
-  const fileOf = (n: number) => {
-    const v = versions.find((x) => x.n === n) as (ReviewVersion & { localDeviceId?: string }) | undefined;
-    return isLocalOnThisMac(v) && v?.local ? { path: v.local, bytes: v.bytes } : undefined;
-  };
+  const fileOf = (n: number) => reviewOriginal(versions.find((x) => x.n === n));
   const bytesOf = (n: number) => {
     const v = versions.find((x) => x.n === n);
     return v?.playBytes ?? v?.bytes ?? 0;

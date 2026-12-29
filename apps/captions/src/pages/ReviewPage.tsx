@@ -83,6 +83,7 @@ import {
   assetTitle,
   versionLabel,
 } from "@/lib/review";
+import { captureReviewFiles } from "@/lib/review-original";
 import { ReviewUploadDialog, type UploadItem } from "@/components/ReviewUploadDialog";
 import { cn } from "@/lib/utils";
 
@@ -539,7 +540,10 @@ export default function ReviewPage() {
       }}
       onDragLeave={(e) => leftFor(e) && setDragging(false)}
       // a dropped card may be gone before its own dragend fires
-      onDropCapture={() => setDragId(null)}
+      onDropCapture={(e) => {
+        setDragId(null);
+        if (editable && e.currentTarget.contains(e.target as Node) && e.dataTransfer.files.length) captureReviewFiles([...e.dataTransfer.files], true);
+      }}
       onDrop={(e) => {
         e.preventDefault();
         setDragging(false);

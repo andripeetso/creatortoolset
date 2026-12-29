@@ -741,6 +741,62 @@ describe("Review playback speed keys (1/2/3) and stability", () => {
     expect(video.playbackRate).toBe(3);
   });
 
+  it("keeps a Play click during the Mac cache lookup and resumes a stalled stream from disk", async () => {
+    vi.useFakeTimers();
+    const data = document.documentElement.dataset;
+    data.macLocalFiles = "3";
+    data.macReviewCache = "1";
+    try {
+      let answer!: (reply: unknown) => void;
+      const lookup = new Promise((resolve) => { answer = resolve; });
+      const postMessage = vi.fn().mockReturnValueOnce(lookup).mockResolvedValue({ state: "ready", path: "/r/.reviews/cut.mp4" });
+      vi.stubGlobal("webkit", { messageHandlers: { mediaAccess: { postMessage } } });
+      const { video, playSpy } = await mountPlayer();
+      await act(async () => host!.querySelector<HTMLButtonElement>('button[title="Play (space)"]')!.click());
+      expect(playSpy).not.toHaveBeenCalled();
+      await act(async () => answer({ state: "downloading", received: 1, total: 4 }));
+      expect(playSpy).toHaveBeenCalledOnce();
+      expect(host!.textContent).toContain("Saving 25%");
+      let cur = 5;
+      Object.defineProperties(video, {
+        currentTime: { configurable: true, get: () => cur, set: (t) => { cur = t; } },
+        readyState: { configurable: true, get: () => 4 },
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1050); });
+      expect(video.src).toContain("/play");
+      await act(async () => { video.dispatchEvent(new Event("waiting")); });
+      expect(video.src).toContain("ctlocal://media/");
+      cur = 0;
+      await act(async () => { video.dispatchEvent(new Event("loadedmetadata")); });
+      expect(cur).toBe(5);
+      expect(playSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      delete data.macLocalFiles;
+      delete data.macReviewCache;
+      vi.useRealTimers();
+    }
+  });
+
+  it("a second comment immediately replaces a stalled seek and Play starts there", async () => {
+    const comments = [4, 6].map((t) => ({ id: String(t), version: 1, t, text: String(t), author: "owner", createdAt: t, mine: true }));
+    const { video, playSpy } = await mountPlayer({ ...view, comments });
+    Element.prototype.scrollIntoView ??= () => {};
+    let cur = 0;
+    Object.defineProperties(video, {
+      currentTime: { configurable: true, get: () => cur, set: (t) => { cur = t; } },
+      seeking: { configurable: true, get: () => cur !== 0 },
+      readyState: { configurable: true, get: () => 1 },
+    });
+    for (const t of [4, 6]) {
+      const button = [...host!.querySelectorAll("button")].find((b) => b.textContent === `00:00:0${t}:00`);
+      await act(async () => button!.click());
+      expect(cur).toBe(t);
+    }
+    await act(async () => host!.querySelector<HTMLButtonElement>('button[title="Play (space)"]')!.click());
+    expect(playSpy).toHaveBeenCalledOnce();
+    expect(cur).toBe(6);
+  });
+
   it("jumps to the start and end, nudges by 1 and 5 frames, and goes comment to comment with ⇧↑ / ⇧↓", async () => {
     const at = (id: string, t: number) => ({ id, version: 1, t, text: id, author: "owner", createdAt: t, resolved: false });
     const { video } = await mountPlayer({ ...view, comments: [at("late", 5), at("early", 2)] } as ReviewView);

@@ -1830,7 +1830,7 @@ function applySharePatch(cur: Share | undefined, patch: PreparedSharePatch): { s
 const isAuthor = (v: Viewer, cm: Comment) =>
   (!!v.user && cm.user === v.user) || (!!v.guestKey && cm.guestKey === v.guestKey);
 
-function publicAsset(m: Meta, manage: boolean, download = manage || !!m.share?.download) {
+function publicAsset(m: Meta, manage: boolean, download = manage || !!m.share?.download, prints?: Map<string, string>) {
   return {
     id: m.id,
     name: m.name,
@@ -1840,7 +1840,7 @@ function publicAsset(m: Meta, manage: boolean, download = manage || !!m.share?.d
     lockedAt: m.lockedAt ?? null,
     versions: m.versions.map((v) => ({
       n: v.n,
-      ...(manage && v.versionId ? { versionId: v.versionId } : {}),
+      ...(manage && v.versionId ? { versionId: v.versionId, quick: prints?.get(v.versionId) } : {}),
       name: v.name,
       duration: v.duration,
       fps: v.fps,
@@ -4078,8 +4078,12 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
         announce(m.owner, "review", null, undefined, await workspaceOfVideo(m));
       }
     }
+    // Only the manager's player needs the existing library fingerprints to match a local copy.
+    const prints = v.manage && base === "/assets/:id"
+      ? libraryDb().prepare("SELECT id, quick FROM output_versions WHERE asset_id = ? AND quick IS NOT NULL").all(v.meta.id) as { id: string; quick: string }[]
+      : [];
     const view = {
-      asset: publicAsset(v.meta, v.manage, v.download),
+      asset: publicAsset(v.meta, v.manage, v.download, new Map(prints.map((p) => [p.id, p.quick]))),
       comments: comments.map((cm) => publicComment(v, cm)),
       manage: v.manage,
       user: v.user ?? null,
