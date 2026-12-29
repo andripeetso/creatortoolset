@@ -213,7 +213,7 @@ struct RouteView: View {
             if plugins.studio || demo { EditThreadView(id: id) } else { PageView(path: "/editor/\(id)") }
         case .review(let id, let version): ReviewRouteView(id: id, version: version)
         case .session(let id): SessionRouteView(id: id)
-        case .finals: EmptyView()   // a tab, never pushed (AppNavigator.open)
+        case .reviews, .finals: EmptyView()   // a tab, never pushed (AppNavigator.open)
         case .page(let path): PageView(path: path)
         }
     }

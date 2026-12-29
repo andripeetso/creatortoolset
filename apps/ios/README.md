@@ -21,7 +21,9 @@ The app follows your phone’s light or dark appearance. The five tabs show what
   an older server, and in a workspace whose Media Library is a plug-in's, a video goes up as the chat's own file.
   Which of the two is asked of the server as the upload begins, never guessed: with no connection the message waits,
   Queued, and nothing of it goes up. A file taken off in Upload's Activity before it was in marks its message Not sent.
-- **Projects** groups your work by stage. Open a project to see its edits, review a video or read the **Script**
+- **Projects** groups your work by stage. Tap **Review** at the top or open **Tools → Review** to see every
+  video in the workspace’s Review list. Search by name or filter by status. Tap a video to watch earlier versions,
+  leave timed comments, approve it or request changes. Open a project to see its edits or read the **Script**
   beside the camera lens as you film. To start an edit, choose **New edit**, pick clips from Photos in order and
   tap **Start**. Uploads continue in the background. The server starts editing when it has all the clips.
 - **Media** opens the Media Library. Tap **Upload** to pick clips from Photos. Transfers continue with the phone

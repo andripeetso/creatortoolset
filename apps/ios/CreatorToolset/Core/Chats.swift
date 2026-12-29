@@ -173,6 +173,7 @@ enum ChatList {
         case .edit(let id): "/editor/\(id)"
         case .review(let id, _): "/review/\(id)"
         case .session(let id): "/workshop/sessions/\(id)"
+        case .reviews: "/review"
         case .finals: "/library"
         case .page(let path): path
         }
@@ -226,15 +227,35 @@ enum ChatList {
     }
 
     /// A Review video's row: Review while it waits for the person, under Done once approved.
-    static func row(_ video: ReviewListItem) -> ChatRow {
+    static func row(_ video: ReviewListItem, showStatus: Bool = false) -> ChatRow {
         let waits = video.status == "needs_review"
-        var words = [video.status == "changes" ? "Changes requested" : video.status == "rejected" ? "Rejected" : waits ? video.ready : "v\(max(video.versions, 1))"]
+        let status = ReviewStatus(rawValue: video.status)
+        var words: [String]
+        if waits {
+            words = [video.ready]
+        } else if showStatus {
+            words = [status?.label ?? video.status, "v\(video.newest ?? max(video.versions, 1))"]
+        } else if let status, status == .changes || status == .rejected {
+            words = [status.label]
+        } else {
+            words = ["v\(max(video.versions, 1))"]
+        }
         if video.newComments > 0 { words.append("\(video.newComments) new comment\(video.newComments == 1 ? "" : "s")") }
         let when = date(ms: video.at)
         return ChatRow(id: path(.review(video.id, version: nil)), route: .review(video.id, version: nil), title: video.name,
                        detail: words.joined(separator: " · "), status: waits ? .review : .time(when), at: when,
                        shelf: video.status == "approved" || video.status == "rejected" || (video.status == "none" && video.newComments == 0) ? .done : .active,
                        keys: waits ? ["\(video.id):v\(video.versions)"] : [], picture: video.picture)
+    }
+
+    /// Review shows every matching video directly, even when several came from the same edit.
+    static func reviewRows(_ videos: [ReviewListItem], status: ReviewStatus?, query: String) -> [ChatRow] {
+        let words = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return videos.compactMap { video in
+            guard status == nil || video.status == status?.rawValue,
+                  words.isEmpty || video.name.localizedCaseInsensitiveContains(words) else { return nil }
+            return row(video, showStatus: true)
+        }
     }
 
     /// The rows that are not the assistant's. A Review video made by something that has its own
@@ -336,6 +357,14 @@ final class ChatsModel: ObservableObject {
     private var savedChats: [ChatRow] = []
     private var chatAccount: String?
     private var videos: [ReviewListItem] = []
+
+    /// A workspace switch can redraw the list before its first request starts.
+    /// Keep every video in server order, before grouping cuts with edits or folding dismissed rows.
+    func reviewVideos(for api: API?) -> [ReviewListItem]? {
+        guard let api, key == api.cacheKey, loaded else { return nil }
+        return videos
+    }
+
     private var others: [ChatRow] = []
     /// Each chat's workspace (`GET /api/assistant/chats`), by chat id: each chat's row says its own.
     private var chatSpaces: [String: String] = [:]
@@ -1295,7 +1324,7 @@ extension View {
 
 /// An edit or a Review video as a card: the picture of its newest cut (a quiet film tile until it has one),
 /// its name, where it is, and the badge.
-private struct WorkCard: View {
+struct WorkCard: View {
     let row: ChatRow
     @Environment(\.dynamicTypeSize) private var size
 

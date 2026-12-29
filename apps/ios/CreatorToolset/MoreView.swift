@@ -44,6 +44,13 @@ struct ToolsView: View {
                 }
             }
             Section("Video tools") {
+                if access.allows("review") {
+                    Button { AppNavigator.shared.open(.reviews) } label: {
+                        toolLabel("Review", "eye", "Browse all videos and leave feedback")
+                    }
+                    .buttonStyle(.plain)
+                    .listRowBackground(ToolsetStyle.surface)
+                }
                 if access.allows("stories") {
                     tool("Story Splitter", "scissors", "Split a video into short clips") { StorySplitterView() }
                 }
@@ -83,17 +90,21 @@ struct ToolsView: View {
 
     private func tool<Destination: View>(_ title: String, _ symbol: String, _ detail: String,
                                          @ViewBuilder destination: @escaping () -> Destination) -> some View {
-        NavigationLink(destination: destination) {
-            HStack(spacing: 12) {
-                ToolIcon(symbol: symbol)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title).font(.headline)
-                    Text(detail).font(.footnote).foregroundStyle(ToolsetStyle.subtle)
-                }
+        NavigationLink(destination: destination) { toolLabel(title, symbol, detail) }
+            .listRowBackground(ToolsetStyle.surface)
+    }
+
+    private func toolLabel(_ title: String, _ symbol: String, _ detail: String) -> some View {
+        HStack(spacing: 12) {
+            ToolIcon(symbol: symbol)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.headline)
+                Text(detail).font(.footnote).foregroundStyle(ToolsetStyle.subtle)
             }
-            .padding(.vertical, 6)
         }
-        .listRowBackground(ToolsetStyle.surface)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
     }
 
     private func row<Destination: View>(_ title: String, _ systemImage: String, value: String? = nil,

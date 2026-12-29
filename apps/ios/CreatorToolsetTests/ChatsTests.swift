@@ -77,6 +77,10 @@ final class ChatsTests: XCTestCase {
         // The older server has no chat list. Its Review projects still load.
         await model.load(from: api, session: StubServer.session)
         XCTAssertTrue(model.rows.contains { $0.title == "V1A-1" })
+        XCTAssertEqual(model.reviewVideos(for: api)?.count, 3)
+        var other = api
+        other.workspace = "other"
+        XCTAssertNil(model.reviewVideos(for: other))
         StubServer.answers["/api/review"] = (530, "")
         await model.load(from: api, session: StubServer.session)
         XCTAssertTrue(model.offline)
@@ -97,6 +101,34 @@ final class ChatsTests: XCTestCase {
         await reopened.load(from: api, session: StubServer.session)
         XCTAssertFalse(reopened.offline)
         XCTAssertFalse(reopened.rows.contains { $0.title == "V1A-1" })
+    }
+
+    func testReviewListsEveryVideoEvenWithNothingWaiting() throws {
+        let videos: [ReviewListItem] = try decode(Data(#"""
+        [{"id":"a","name":"Teaser","approval":{"status":"approved"},"versions":[{"n":3,"source":{"href":"/editor/e1"}}]},
+         {"id":"b","name":"Teaser alternate","approval":{"status":"changes"},"versions":[{"n":1,"source":{"href":"/editor/e1"}}]},
+         {"id":"c","name":"Intro","approval":{"status":"rejected"}},
+         {"id":"d","name":"Outro"}]
+        """#.utf8))
+        let all = ChatList.reviewRows(videos, status: nil, query: "")
+        XCTAssertEqual(all.map(\.route), ["a", "b", "c", "d"].map { .review($0, version: nil) })
+        XCTAssertEqual(all.first?.detail, "Approved · v3")
+        XCTAssertEqual(ChatList.reviewRows(videos, status: nil, query: " TEASER ").count, 2)
+        XCTAssertEqual(ChatList.reviewRows(videos, status: .changes, query: "teaser").map(\.title), ["Teaser alternate"])
+        XCTAssertTrue(ChatList.reviewRows(videos, status: .needs_review, query: "").isEmpty)
+        XCTAssertEqual(ChatList.reviewRows(videos, status: ReviewStatus.none, query: "").map(\.title), ["Outro"])
+    }
+
+    func testReviewShortcutOpensTheListFromTools() throws {
+        let nav = AppNavigator()
+        nav.tab = .tools
+        nav.projects = [.edit("e1")]
+        nav.open(try XCTUnwrap(AppRoute.from(path: "/review?ws=tiny")))
+        XCTAssertEqual(nav.tab, .projects)
+        XCTAssertTrue(nav.showingReviews)
+        XCTAssertTrue(nav.projects.isEmpty)
+        nav.open(.review("a", version: nil))
+        XCTAssertEqual(nav.projects, [.review("a", version: nil)])
     }
 
     func testReviewRowsWithoutTheEditor() throws {

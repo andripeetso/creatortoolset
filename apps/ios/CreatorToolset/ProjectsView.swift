@@ -4,6 +4,7 @@ import SwiftUI
 /// writing, Ready & in production, Published, then Shelved folded), with a type filter and search. A project opens its
 /// page; the edits and Review videos of no project are last, under Other edits.
 struct ProjectsView: View {
+    @ObservedObject private var nav = AppNavigator.shared
     @ObservedObject private var model = WorkshopModel.shared
     @ObservedObject private var chats = ChatsModel.shared
     @ObservedObject private var access = ToolsetAccess.shared
@@ -23,7 +24,26 @@ struct ProjectsView: View {
         if access.me != nil, !access.uses(.projects) {
             TabNote(text: "Projects are off for this account", systemImage: "folder").navigationTitle("Projects")
         } else {
-            list
+            Group {
+                if nav.showingReviews && access.allows("review") {
+                    ReviewListView()
+                } else {
+                    list
+                }
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if access.allows("review") {
+                    Picker("Projects and Review", selection: $nav.showingReviews) {
+                        Text("Projects").tag(false)
+                        Text("Review").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(.bar)
+                }
+            }
         }
     }
 
@@ -84,7 +104,6 @@ struct ProjectsView: View {
                 ToolIntro(symbol: "folder", title: words.isEmpty && kind.isEmpty ? "No projects yet" : "No matching projects")
             }
         }
-        .navigationTitle("Projects")
         .searchable(text: $query, prompt: "Search")
         .toolbar {
             if access.allows("editor") {
@@ -258,5 +277,70 @@ struct TabNote: View {
         ToolIntro(symbol: systemImage, title: text)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .toolsetPage()
+    }
+}
+
+/// The workspace's complete Review list, including older cuts and videos with no approval status.
+private struct ReviewListView: View {
+    @ObservedObject private var chats = ChatsModel.shared
+    @State private var query = ""
+    @State private var status: ReviewStatus?
+
+    var body: some View {
+        let videos = chats.reviewVideos(for: API.current)
+        let rows = ChatList.reviewRows(videos ?? [], status: status, query: query)
+        List {
+            if chats.link != .ok {
+                SignInAgainButton { await chats.load() }
+            } else if chats.offline || chats.couldNotRead > 0 {
+                HStack {
+                    Problem(text: chats.offline ? "Couldn’t refresh Review" : "Some items couldn’t be read")
+                    Button("Retry") { Task { await chats.load() } }
+                }
+            }
+            if !rows.isEmpty {
+                Section {
+                    ForEach(rows) { row in
+                        Button { AppNavigator.shared.open(row.route) } label: { WorkCard(row: row) }
+                            .buttonStyle(.plain)
+                            .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                    }
+                } header: {
+                    ToolHeading(title: status?.label ?? "All videos", count: rows.count)
+                }
+            } else if chats.link == .ok && !chats.offline && chats.couldNotRead == 0 {
+                if videos == nil {
+                    ProgressView().frame(maxWidth: .infinity)
+                } else if videos?.isEmpty == true {
+                    ToolIntro(symbol: "eye", title: "No videos in Review", detail: "Videos sent to Review in this workspace will appear here.")
+                } else {
+                    VStack {
+                        ToolIntro(symbol: "magnifyingglass", title: "No matching videos")
+                        Button("Show all videos") { status = nil; query = "" }
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+        }
+        .listStyle(.plain)
+        .toolsetPage()
+        .searchable(text: $query, prompt: "Search videos")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Picker("Status", selection: $status) {
+                        Text("All videos").tag(nil as ReviewStatus?)
+                        ForEach(ReviewStatus.allCases) { item in
+                            Text(item.label).tag(Optional(item))
+                        }
+                    }
+                } label: {
+                    Label("Filter by status", systemImage: status == nil ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                }
+            }
+        }
+        .refreshable { await chats.load() }
     }
 }

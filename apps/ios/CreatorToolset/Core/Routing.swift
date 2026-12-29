@@ -11,6 +11,7 @@ enum AppRoute: Hashable {
     case chat(String)
     /// An AI Editor edit: its thread.
     case edit(String)
+    case reviews
     /// A Review video, on a version when one is named.
     case review(String, version: Int?)
     /// A Workshop session: its script.
@@ -29,6 +30,8 @@ enum AppRoute: Hashable {
         switch pieces.first {
         case "editor" where pieces.count >= 2:
             return .edit(pieces[1])
+        case "review" where pieces.count == 1 && (parts.queryItems ?? []).allSatisfy({ $0.name == "ws" }):
+            return .reviews
         case "review" where pieces.count >= 2:
             return .review(pieces[1], version: query("v").flatMap(Int.init))
         case "workshop" where pieces.count >= 3 && pieces[1] == "sessions":
@@ -62,6 +65,7 @@ final class AppNavigator: ObservableObject {
     @Published var tab: AppTab = AppNavigator.startTab
     /// The screens pushed on Chats, first to last.
     @Published var chats: [AppRoute] = []
+    @Published var showingReviews = false
     /// The screens pushed on Projects, first to last.
     @Published var projects: [AppRoute] = []
     /// The assistant was opened to write: its box takes the keyboard once, then this is cleared.
@@ -77,6 +81,7 @@ final class AppNavigator: ObservableObject {
     nonisolated static func tab(for route: AppRoute, from current: AppTab) -> AppTab {
         let stacked = [AppTab.chats, .projects].contains(current)
         switch route {
+        case .reviews: return .projects
         case .finals: return .publish
         case .assistant, .chat: return .chats
         case .edit, .review, .session: return stacked ? current : .projects
@@ -86,6 +91,11 @@ final class AppNavigator: ObservableObject {
 
     func open(_ route: AppRoute) {
         tab = Self.tab(for: route, from: tab)
+        if route == .reviews {
+            projects.removeAll()
+            showingReviews = true
+            return
+        }
         switch tab {
         case .chats: if chats.last != route { chats.append(route) }
         case .projects: if projects.last != route { projects.append(route) }
