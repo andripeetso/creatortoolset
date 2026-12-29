@@ -56,7 +56,7 @@ import { animatorApp, animatorWritesAtRisk } from "./animator";
 import { reconcileAnimatorRelay } from "./animator-relay";
 import { storiesApp } from "./stories";
 import { accountProfileApp } from "./account-profile";
-import { reportCrash, startTelemetry, telemetryApp } from "./lib/telemetry";
+import { keepFatal, reportCrash, startTelemetry, telemetryApp, telemetryBuild } from "./lib/telemetry";
 import { bugReportApp, noteFailures } from "./bug-report";
 import { transcribeApp } from "./transcribe";
 import { transcribeLiveApp } from "./transcribe-live";
@@ -117,6 +117,12 @@ import { TOOL_NAMES } from "../contracts/tools";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { hostname, networkInterfaces } from "node:os";
 import path from "node:path";
+
+// CT_WORKER runs a computer for another server, without a server or library of its own.
+const workerFor = process.env.CT_WORKER;
+// A failed startup (e.g. opening the library) never reaches startTelemetry. Save the error
+// for the next start without changing how Node prints it and exits.
+if (!workerFor && process.env.NODE_ENV !== "test" && telemetryBuild()) process.on("uncaughtExceptionMonitor", keepFatal);
 
 // surface font resolution at boot — a missing dir means every render
 // would silently use the wrong fonts (exports now refuse to run instead)
@@ -722,9 +728,6 @@ app.route("/api/editor/nle", nleBridgeApp);
 mountReplacedRoutes(app, serverPlugins);
 app.route("/api/editor", editorApp);
 app.route("/api/edit-steps", editStepsApp);
-// CT_WORKER=<server address>: this process is a computer working for that server (api/work/computer.ts), with the
-// plug-ins' editor steps loaded above and nothing else: no HTTP server, no library or editor loop of its own
-const workerFor = process.env.CT_WORKER;
 // the library's worker: probes, thumbs and proxies queued uploads; and the trash purge (not under tests, which call them)
 if (process.env.NODE_ENV !== "test" && !workerFor) {
   startStallWatch(); // a blocked process in the log (lib/stalls.ts)

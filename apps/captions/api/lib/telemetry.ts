@@ -381,7 +381,7 @@ export async function sendPendingCrashes() {
   await Promise.all(crashes().slice(0, CRASHES_PER_HOUR).map(deliverCrash));
 }
 
-function keepFatal(error: unknown): void {
+export function keepFatal(error: unknown): void {
   if (!telemetryOn()) return;
   try {
     const e = error instanceof Error ? error : new Error(String(error));
@@ -413,8 +413,6 @@ export function startTelemetry(): void {
     setInterval(readMacIncidents, 15_000).unref();
   }
   if (!telemetryBuild()) return;
-  // the monitor only watches: Node still prints the error and stops, as it does without it
-  process.on("uncaughtExceptionMonitor", keepFatal);
   void sendPendingCrashes();
   setInterval(() => void sendPendingCrashes(), EVENTS_MS).unref();
   if (!loadedPending) {
