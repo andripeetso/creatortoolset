@@ -198,6 +198,7 @@ function documentReturnTo(state: unknown): string | null {
 
 function ClipView({
   session,
+  local,
   owns,
   canClean,
   onChange,
@@ -208,6 +209,7 @@ function ClipView({
   end,
 }: {
   session: ClipSession;
+  local?: string;
   owns: boolean;
   canClean?: boolean;
   onChange: (s: ClipSession) => void;
@@ -460,6 +462,7 @@ function ClipView({
         >
           <ClipPlayer
             src={playClipUrl(session.id)}
+            local={local}
             poster={session.hasThumb ? thumbClipUrl(session.id) : undefined}
             duration={session.duration}
             playerRef={playerRef}
@@ -600,6 +603,21 @@ export default function ClipsPage() {
   const closeLabel = backTo ? "Back to document" : "All recordings";
   const range = parseClipRangeParams(location.search);
   const [drag, setDrag] = useState(false);
+  // Keep the file the viewer just recorded or picked while opening the saved note.
+  const [saved, setSaved] = useState<{ id: string; url: string }>();
+  const [previous, setPrevious] = useState(clipId);
+  if (previous !== clipId) {
+    setPrevious(clipId);
+    if (saved && saved.id !== clipId) setSaved(undefined);
+  }
+  useEffect(() => () => {
+    if (saved) URL.revokeObjectURL(saved.url);
+  }, [saved]);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   // the saved list shows at once and refreshes underneath (lib/local-cache)
@@ -651,8 +669,10 @@ export default function ClipsPage() {
     try {
       const s = await uploadClip(blob, name, mime, setUploadPct);
       if (into) await folders.move([s.id], into, false).catch(() => {});
+      if (!mounted.current) return;
       rec.discard();
       putCached(me?.username, `/api/clips/${s.id}`, s);
+      setSaved({ id: s.id, url: URL.createObjectURL(blob) });
       navigate(`/clips/${s.id}`);
       refreshList();
     } catch (e) {
@@ -703,6 +723,7 @@ export default function ClipsPage() {
       return (
         <MobileClipView
           session={current}
+          local={saved?.id === current.id ? saved.url : undefined}
           owns={ownsCurrent}
           canClean={!!avail?.ai}
           onChange={applyClip}
@@ -784,6 +805,7 @@ export default function ClipsPage() {
           <>
             <ClipView
               session={current}
+              local={saved?.id === current.id ? saved.url : undefined}
               owns={
                 !!me &&
                 (me.role === "admin" || me.username === current.owner)

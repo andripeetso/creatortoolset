@@ -5,7 +5,7 @@ import type { SocialVideo } from "@contracts/social";
 import { Button } from "@/components/ui/button";
 import { releaseVideo } from "@/lib/clip-playback";
 import { pickSource, proxySource, useHere } from "@/lib/here";
-import { fastLocalUrl, loopbackFailedOn } from "@/lib/local-files";
+import { playbackUrls } from "@/lib/media-playback";
 import { macPlaces } from "@/lib/thisMac";
 import { clock } from "@/lib/time-axis";
 
@@ -131,8 +131,8 @@ function ReviewClip({
     pickSource(check, versionId, false),
     proxySource(check, versionId, false),
     { src: server, badge: card?.proxy?.server ? "Proxy" : "" },
-  ].find((s) => s.src && !failed.includes(fastLocalUrl(s.src)));
-  const src = !waiting && source ? fastLocalUrl(source.src) : undefined;
+  ].flatMap((s) => playbackUrls(s.src).map((url) => ({ ...s, src: url }))).find((s) => !failed.includes(s.src));
+  const src = !waiting ? source?.src : undefined;
   const el = useRef<HTMLVideoElement>(null);
   const [time, setTime] = useState(0);
   const [metadata, setMetadata] = useState<{ src: string; duration: number }>();
@@ -141,6 +141,7 @@ function ReviewClip({
   const [playing, setPlaying] = useState(false);
   const [loading, setLoading] = useState(true);
   const opening = useRef(false);
+  const pending = useRef<{ time?: number; playing?: boolean; opening?: boolean }>({});
   const frame = useRef(0);
   const live = selected && active;
   const playable = live && !!src && duration > 0;
@@ -155,8 +156,10 @@ function ReviewClip({
   }
   const start = useEffectEvent((v: HTMLVideoElement, url: string) => {
     const carry = position.current?.piece === pieceId ? position.current : null;
-    const seconds = Math.min(carry?.seconds ?? (resumeAt && resumeAt > 0 && resumeAt < v.duration ? resumeAt : 0), Math.max(0, v.duration - 0.001));
-    opening.current = carry?.opening ?? false;
+    const queued = pending.current;
+    pending.current = {};
+    const seconds = Math.min(queued.time ?? carry?.seconds ?? (resumeAt && resumeAt > 0 && resumeAt < v.duration ? resumeAt : 0), Math.max(0, v.duration - 0.001));
+    opening.current = queued.opening ?? carry?.opening ?? false;
     setMetadata({ src: url, duration: v.duration });
     setPlaying(false);
     reported.current = -1;
@@ -165,7 +168,7 @@ function ReviewClip({
     v.muted = muted;
     if (v.currentTime !== seconds) v.currentTime = seconds;
     syncRate(v, rate);
-    if (carry?.playing ?? true) play(v);
+    if (queued.playing ?? carry?.playing ?? true) play(v);
   });
 
   useLayoutEffect(() => {
@@ -215,15 +218,26 @@ function ReviewClip({
     if (opening.current) frame.current = requestAnimationFrame(() => watchOpening(v));
   }
   function toggle() {
+    if (!live) return;
     const v = el.current;
-    if (!v || !playable) return;
+    if (!v || !playable) {
+      pending.current.playing = !(pending.current.playing ?? playing);
+      setPlaying(pending.current.playing);
+      return;
+    }
     opening.current = false;
     if (v.paused) play(v);
     else v.pause();
   }
   function replay() {
+    if (!live) return;
     const v = el.current;
-    if (!v || !playable) return;
+    if (!v || !playable) {
+      pending.current = { time: 0, playing: true, opening: true };
+      setTime(0);
+      setPlaying(true);
+      return;
+    }
     opening.current = true;
     v.currentTime = 0;
     play(v);
@@ -300,7 +314,6 @@ function ReviewClip({
             style={{ width: side ? "100cqh" : "100%", height: side ? "100cqw" : "100%", transform: `translate(-50%, -50%) rotate(${turn}deg)` }}
             onClick={toggle}
             onError={() => {
-              loopbackFailedOn(src);
               setFailed((old) => [...old, src]);
             }}
             onPlaying={(e) => {
@@ -359,19 +372,20 @@ function ReviewClip({
       {selected && (
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-xs tabular-nums text-muted-foreground">
-            <span>{clock(playable ? time : 0)}</span>
+            <span>{clock(time)}</span>
             <input
               type="range"
               aria-label="Video position"
               min={0}
-              max={duration || 0}
+              max={duration || card?.durationS || 0}
               step={0.01}
-              value={playable ? time : 0}
-              disabled={!playable}
+              value={time}
+              disabled={!live || !(duration || card?.durationS)}
               className="min-w-0 flex-1 accent-violet-600"
               onChange={(e) => {
                 opening.current = false;
-                if (el.current) el.current.currentTime = Number(e.target.value);
+                if (playable && el.current) el.current.currentTime = Number(e.target.value);
+                else pending.current = { ...pending.current, time: Number(e.target.value), opening: false };
                 setTime(Number(e.target.value));
               }}
             />
@@ -389,12 +403,12 @@ function ReviewClip({
               variant="ghost"
               aria-label={playing ? "Pause" : "Play"}
               title="Play or pause (Space)"
-              disabled={!playable}
+              disabled={!live}
               onClick={toggle}
             >
               {playing ? <Pause /> : <Play />}
             </Button>
-            <Button type="button" size="sm" variant="ghost" title="Replay first 3 seconds (H)" disabled={!playable} onClick={replay}>
+            <Button type="button" size="sm" variant="ghost" title="Replay first 3 seconds (H)" disabled={!live} onClick={replay}>
               <RotateCcw /> First 3s
             </Button>
             <select

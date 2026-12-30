@@ -31,23 +31,14 @@ export function requestReviewPrefetch(items: { target: string; bytes: number }[]
   if (macReviewPrefetch() && items.length) void askMac({ reviewPrefetch: items });
 }
 
-let loopbackFailed = false;
 /**
  * A ctlocal://media URL as this window's loopback media server serves it (LocalMediaServer.swift): the player reads it
- * without a trip through the app's main thread. Unchanged outside the Mac app, in older apps, or after it failed once.
+ * without a trip through the app's main thread. Unchanged outside the Mac app or in older apps.
  */
 export function fastLocalUrl(url: string): string {
   const base = typeof document === "undefined" ? undefined : document.documentElement.dataset.macLocalHttp;
-  if (!base || loopbackFailed || !url.startsWith("ctlocal://media/")) return url;
+  if (!base || !url.startsWith("ctlocal://media/")) return url;
   return `${base}/media/${url.slice("ctlocal://media/".length)}`;
-}
-
-/** A loopback URL failed to play: this page keeps to ctlocal:// from now on. True when `url` was one. */
-export function loopbackFailedOn(url: string | undefined): boolean {
-  const base = typeof document === "undefined" ? undefined : document.documentElement.dataset.macLocalHttp;
-  if (!base || !url?.startsWith(`${base}/`)) return false;
-  loopbackFailed = true;
-  return true;
 }
 
 /** The ctlocal:// URL of an original media file at an absolute path on this Mac. */

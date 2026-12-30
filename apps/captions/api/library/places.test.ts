@@ -94,6 +94,19 @@ describe("placesFor", () => {
 });
 
 describe("the places routes", () => {
+  it("matches the accessible Review version, using only the compatible download after conversion", async () => {
+    d.prepare("INSERT INTO outputs(id,library_id,kind,title,created_by,created_at,has_review) VALUES ('cut','lib','video','Cut','ana',9,1)").run();
+    d.prepare("INSERT INTO output_versions(id,asset_id,n,bytes,sha256,state,created_at) VALUES ('take','cut',2,120,?,'ready',42)").run(q("a"));
+    const read = async () => (await call<PlacesAnswer>("ana", `/api/library/lib/places?device=${anaMac}&versions=take`)).json.versions.take;
+    const target = "/api/review/assets/cut/v/2/play?c=42";
+    expect((await read())?.review).toEqual({ target, bytes: 120, sha256: q("a") });
+    d.prepare("INSERT INTO output_files(version_id,kind,storage_key,bytes) VALUES ('take','proxy','copy',80)").run();
+    expect((await read())?.review).toEqual({ target, bytes: 80 });
+    d.prepare("UPDATE outputs SET trashed_at=100 WHERE id='cut'").run();
+    expect(await read()).toBeUndefined();
+    d.prepare("DELETE FROM outputs WHERE id='cut'").run();
+  });
+
   it("gives each computer its own way to the same file, and a root its owner's disks know is filled in later", async () => {
     // june came before roots: the backfill reads ana's Mac's disks
     while (backfillRoots());

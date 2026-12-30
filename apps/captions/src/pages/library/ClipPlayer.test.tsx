@@ -40,6 +40,7 @@ afterEach(async () => {
   host.remove();
   delete (window as unknown as { webkit?: object }).webkit;
   delete document.documentElement.dataset.macPlaces;
+  delete document.documentElement.dataset.macLocalHttp;
   delete document.documentElement.dataset.macLocalThumbs;
   delete document.documentElement.dataset.macLocalFiles;
   clearPhotoCache();
@@ -85,6 +86,23 @@ describe("with it", () => {
     r = createRoot(host);
     await act(async () => r.render(<ClipPlayer asset={{ ...card, versionId: "v0" }} detail={{ ...card, versions: [{ id: "v1", n: 2, blurred: true }, { id: "v0", n: 1 }] } as unknown as AssetDetail} media={createRef()} startAt={0} actions={slot} />));
     expect(post.mock.calls.at(-1)?.[0]).toBe('places:check:{"library":"lib","versions":["v0"]}');
+  });
+
+  it("tries both local readers for the original and cached copy, keeping the same position", async () => {
+    const base = "http://127.0.0.1:3000/test";
+    document.documentElement.dataset.macLocalHttp = base;
+    answer = { ...original, cached: "ctlocal://media/c" };
+    await open();
+    expect(video().getAttribute("src")).toBe(base + "/media/a");
+    video().currentTime = 7;
+    for (const src of ["ctlocal://media/a", base + "/media/c", "ctlocal://media/c", "/api/library/media/v1/play"]) {
+      await fire("error");
+      expect(video().getAttribute("src")).toBe(src + "#t=7");
+    }
+    // No more sources. The skin closes instead of retrying the failed cache forever.
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ libraries: [] })));
+    await fire("error");
+    expect(video()).toBeNull();
   });
 
   it("the original stalled for 3 seconds takes the proxy; a stall on the proxy waits", async () => {

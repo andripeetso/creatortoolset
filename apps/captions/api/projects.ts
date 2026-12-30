@@ -1,3 +1,4 @@
+import { sendFile } from "./lib/send-file";
 import { HTTPException } from "hono/http-exception";
 import { Hono, type MiddlewareHandler } from "hono";
 import { createHash, randomUUID } from "node:crypto";
@@ -1254,6 +1255,11 @@ projectsApp.get("/:id", async (c) => {
   const meta = await ownedMeta(id, c.get("user"));
   if (!meta) return c.json({ error: "Not found" }, 404);
   const projData = await readProjectData(id);
+  const linked = meta.clips.flatMap((clip) => clip.libraryVersionId ? [clip.libraryVersionId] : []);
+  const libraries = new Map((linked.length ? libraryDb().prepare(
+    `SELECT v.id, a.library_id FROM delivery_versions v JOIN delivery_items a ON a.id = v.asset_id
+     WHERE v.id IN (SELECT value FROM json_each(?)) AND a.trashed_at IS NULL`,
+  ).all(JSON.stringify(linked)) as { id: string; library_id: string }[] : []).map((row) => [row.id, row.library_id]));
   const clips = await Promise.all(
     meta.clips.map(async (cm) => {
       let clipData: Record<string, unknown> = {};
@@ -1268,7 +1274,9 @@ projectsApp.get("/:id", async (c) => {
       if ((!cm.srcWidth || !cm.srcFps) && existsSync(clipProxyPath(home, cm.id)) && !taskFor("caption-ingest", `${id}/${cm.id}/look`)) {
         void lookAgain(id, home, cm.id, meta.owner, meta.projectId).catch(() => {});
       }
-      return { ...cm, ...clipData, ...clipOriginalInfo(id, cm.id, cm) };
+      const libraryId = cm.libraryVersionId && libraries.get(cm.libraryVersionId);
+      return { ...cm, ...clipData, ...clipOriginalInfo(id, cm.id, cm),
+        ...(libraryId ? { media: { libraryId, versionId: cm.libraryVersionId } } : {}) };
     }),
   );
   return c.json({
@@ -2079,11 +2087,7 @@ projectsApp.get("/:id/clips/:clipId/peaks", async (c) => {
   });
 });
 
-/* stream a clip's proxy video (range-aware so seeking works). Ranges are
-   served as buffered slices, not piped streams — Chrome's media stack
-   stalls at HAVE_METADATA on web-stream responses bridged through the
-   dev server (bytes buffer but the first frame never decodes). Proxies
-   are small 480p files, so slice reads are cheap. */
+// Serve open-ended seeks in the same bounded ranges as Review and the Media Library.
 projectsApp.get("/:id/clips/:clipId/video", async (c) => {
   const id = c.req.param("id");
   const clipId = c.req.param("clipId");
@@ -2094,60 +2098,7 @@ projectsApp.get("/:id/clips/:clipId/video", async (c) => {
   if (!meta || !clip || !existsSync(p)) {
     return c.json({ error: "Not found" }, 404);
   }
-  const st = statSync(p);
-  const size = st.size;
-  const range = c.req.header("range");
-  // strong validators matter: Chrome's media cache stitches range
-  // responses together only when it can validate them — without an
-  // ETag/Last-Modified the demuxer can stall and never decode a frame
-  const base = {
-    "Content-Type": "video/mp4",
-    "Accept-Ranges": "bytes",
-    "Cache-Control": "private, max-age=3600",
-    "Last-Modified": new Date(st.mtimeMs).toUTCString(),
-    ETag: `"${size}-${Math.floor(st.mtimeMs)}"`,
-  };
-  const slice = (start: number, end: number): Promise<Buffer> =>
-    new Promise((resolve, reject) => {
-      const chunks: Buffer[] = [];
-      createReadStream(p, { start, end })
-        .on("data", (d) => chunks.push(d as Buffer))
-        .on("end", () => resolve(Buffer.concat(chunks)))
-        .on("error", reject);
-    });
-  const m = /^bytes=(\d*)-(\d*)$/.exec(range ?? "");
-  if (m && (m[1] || m[2])) {
-    let start = 0;
-    let end = size - 1;
-    if (m[1]) {
-      start = parseInt(m[1], 10);
-      if (m[2]) end = Math.min(parseInt(m[2], 10), size - 1);
-    } else {
-      start = Math.max(0, size - parseInt(m[2]!, 10));
-    }
-    if (start >= size || start > end) {
-      return new Response(null, {
-        status: 416,
-        headers: { "Content-Range": `bytes */${size}` },
-      });
-    }
-    const body = await slice(start, end);
-    return new Response(new Uint8Array(body), {
-      status: 206,
-      headers: {
-        ...base,
-        "Content-Range": `bytes ${start}-${end}/${size}`,
-        "Content-Length": String(end - start + 1),
-      },
-    });
-  }
-  if (!size) {
-    return new Response("", { headers: { ...base, "Content-Length": "0" } });
-  }
-  const body = await slice(0, size - 1);
-  return new Response(new Uint8Array(body), {
-    headers: { ...base, "Content-Length": String(size) },
-  });
+  return sendFile(c, p, "video/mp4");
 });
 
 /* Move a project to recoverable trash; the sweep hard-deletes it after 5d. */

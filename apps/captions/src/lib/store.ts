@@ -111,6 +111,7 @@ export function isEditorBusy(state: {
  * editor state of inactive clips lives in `clipSlots` below.
  */
 export interface ClipInfo {
+  media?: { libraryId: string; versionId: string };
   id: string;
   name: string;
   videoUrl: string;

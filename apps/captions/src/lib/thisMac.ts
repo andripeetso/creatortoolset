@@ -643,7 +643,7 @@ export const macMediaUrl = (path: string, ws?: string) =>
 export const macPlaces = () => typeof document !== "undefined" && Number(document.documentElement.dataset.macPlaces) >= 1;
 /** What this computer has of each version's original; versions it has nothing to say about are left out. */
 export const placesCheck = (ask: PlacesCheckAsk) =>
-  importAsk<Partial<PlacesCheckAnswer>>(`places:check:${JSON.stringify(ask)}`, macPlaces()).then((r) => r.versions ?? {});
+  importAsk<Partial<PlacesCheckAnswer>>(`places:check:${JSON.stringify(ask)}`, macPlaces());
 /** Shows this computer's kept proxy of a version in Finder (apps/mac Reveal.swift finds the file itself; only a Mac app
  *  whose check answers `proxyPath` knows the ask): null when it did, else what went wrong. */
 export async function revealProxy(versionId: string): Promise<string | null> {

@@ -34,6 +34,7 @@ import {
   clipPlayWindow,
   useClipPlaybackRate,
 } from "@/lib/clip-playback";
+import { useMediaPlayback } from "@/lib/media-playback";
 import {
   CLIP_BLOCK_CATALOG,
   clipChapters,
@@ -99,6 +100,7 @@ function useLocalChecks(clipId: string, stamp: string) {
 
 function MobilePlayer({
   src,
+  local,
   poster,
   duration: known,
   onTime,
@@ -108,6 +110,7 @@ function MobilePlayer({
   end,
 }: {
   src: string;
+  local?: string;
   poster?: string;
   duration?: number;
   onTime: (t: number) => void;
@@ -118,6 +121,7 @@ function MobilePlayer({
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const play = useMediaPlayback(local, src);
   const barRef = useRef<HTMLDivElement>(null);
   const dragging = useRef(false);
   const [playing, setPlaying] = useState(false);
@@ -159,7 +163,7 @@ function MobilePlayer({
     if (v.paused) {
       const { lo, hi } = clipPlayWindow(v.duration || duration, start, end);
       if (atWindowEnd(v.currentTime, lo, hi)) v.currentTime = lo;
-      void v.play();
+      void v.play().catch(() => {});
     } else v.pause();
   };
 
@@ -177,16 +181,11 @@ function MobilePlayer({
 
   useEffect(() => {
     const v = videoRef.current;
-    if (!v || start == null || !Number.isFinite(start)) return;
-    const apply = () => {
-      const { lo } = clipPlayWindow(v.duration || duration, start, end);
-      v.currentTime = lo;
-      report(lo);
-    };
-    if (v.readyState >= 1) apply();
-    else v.addEventListener("loadedmetadata", apply, { once: true });
-    return () => v.removeEventListener("loadedmetadata", apply);
-  }, [duration, end, report, start]);
+    if (!v || !v.readyState || start == null || !Number.isFinite(start)) return;
+    const { lo } = clipPlayWindow(v.duration, start, end);
+    v.currentTime = lo;
+    report(lo);
+  }, [end, report, start]);
 
   const goFs = () => {
     const video = videoRef.current as HTMLVideoElement & {
@@ -212,7 +211,8 @@ function MobilePlayer({
       <div className="relative">
         <video
           ref={videoRef}
-          src={src}
+          src={play.src}
+          onError={play.onError}
           poster={poster}
           playsInline
           preload="metadata"
@@ -227,10 +227,11 @@ function MobilePlayer({
           onPause={() => setPlaying(false)}
           onEnded={() => setPlaying(false)}
           onLoadedMetadata={(e) => {
+            const resumed = play.onLoadedMetadata(e);
             const d = e.currentTarget.duration;
             if (Number.isFinite(d) && d > 0) setDuration(d);
             const { lo } = clipPlayWindow(d, start, end);
-            if (start != null && Number.isFinite(start)) {
+            if (!resumed && start != null && Number.isFinite(start)) {
               e.currentTarget.currentTime = lo;
               report(lo);
             }
@@ -504,6 +505,7 @@ function MobileBlock({
 
 export function MobileClipView({
   session,
+  local,
   owns,
   canClean,
   onChange,
@@ -514,6 +516,7 @@ export function MobileClipView({
   end,
 }: {
   session: ClipSession;
+  local?: string;
   owns: boolean;
   canClean?: boolean;
   onChange: (s: ClipSession) => void;
@@ -742,6 +745,7 @@ export function MobileClipView({
         <>
           <MobilePlayer
             src={playClipUrl(session.id)}
+            local={local}
             poster={session.hasThumb ? thumbClipUrl(session.id) : undefined}
             duration={session.duration}
             onTime={setPlayhead}

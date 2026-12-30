@@ -71,6 +71,7 @@ export interface DeletedSessionMeta {
 }
 
 interface ServerClip {
+  media?: ClipInfo["media"];
   id: string;
   name?: string;
   duration?: number;
@@ -419,6 +420,7 @@ function applyServerProject(id: string, p: ProjectData, keep?: StudioSnapshot): 
         ? { captionIssue: local.captionIssue, noSound: local.noSound } : {}),
       id: cm.id,
       name: cm.name ?? p.name,
+      media: cm.media,
       // the address the player already has, so the video is not loaded again under the person
       videoUrl: local?.videoUrl ?? `/api/projects/${id}/clips/${cm.id}/video`,
       duration: cm.duration ?? 0,

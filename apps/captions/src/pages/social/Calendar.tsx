@@ -1,3 +1,4 @@
+import { LibraryVideo } from "@/components/LibraryVideo";
 import { CalendarArt } from "./CalendarArt";
 import { useClock, zoneName } from "./PublisherClock";
 import { PlatformMark } from "./PlatformMark";
@@ -184,7 +185,7 @@ export function Calendar(
               <span className="block py-3">Open in Instagram ↗</span>
             </a>
           ) : <>
-          <video
+          <LibraryVideo
             controls
             playsInline
             preload="metadata"
@@ -194,7 +195,7 @@ export function Calendar(
             }}
             poster={thumb(p.versionId)}
             className="mx-auto max-h-[36dvh] w-full object-contain sm:aspect-[9/16] sm:max-h-[64dvh]"
-            src={"/api/library/media/" + encodeURIComponent(p.versionId) + "/play"}
+            libraryId={v?.libraryId} versionId={p.versionId}
           />
           <p hidden className="px-3 py-2 text-sm text-white">
             Preview unavailable. Check the video in Finals.

@@ -23,14 +23,6 @@ vi.mock("@/lib/library", async (real) => ({
   postHints: vi.fn(async () => []), // the Posts card's suggestions have their own test (FinalsPosts.dom.test.tsx)
 }));
 
-vi.mock("@/lib/play-here", () => ({
-  usePlayFrom: (src: string) => ({ src, onError: undefined }),
-}));
-
-vi.mock("@/lib/here", () => ({
-  localOf: vi.fn(),
-}));
-
 const card = (versionId: string, title: string): AssetCard => ({
   id: `ast_${versionId}`,
   libraryId: "lib_tiny",

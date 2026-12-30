@@ -66,6 +66,19 @@ afterEach(async () => {
 });
 
 describe("Finals review player", () => {
+  it("honors play, pause and a seek before metadata arrives", async () => {
+    await show({ next: undefined, card: { durationS: 20 } as NonNullable<ComponentProps<typeof FinalsReviewPlayer>["card"]> });
+    key(" ");
+    key(" ");
+    const slider = host.querySelector<HTMLInputElement>('input[aria-label="Video position"]')!;
+    expect(slider.disabled).toBe(false);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(slider, "9");
+    act(() => void slider.dispatchEvent(new Event("input", { bubbles: true })));
+    load(current());
+    expect(current().currentTime).toBe(9);
+    expect(current().paused).toBe(true);
+  });
+
   it("keeps the current time, speed and paused state across cuts, then promotes the next preloaded element", async () => {
     await show({ resumeAt: 4 });
     expect(host.querySelectorAll("video")).toHaveLength(2);

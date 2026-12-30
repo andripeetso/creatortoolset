@@ -96,8 +96,7 @@ import { createSession, listSessions, sessionPath, type SessionRow } from "@/lib
 import { finalsTiles, KIND_BADGE, KIND_LABEL, TYPE_CHOICES, typeOf, wideVideo } from "./FinalsPage";
 import { confirmDialog } from "@/lib/dialogs";
 import { undoable } from "@/lib/undo";
-import { localOf } from "@/lib/here";
-import { usePlayFrom } from "@/lib/play-here";
+import { useLibraryPlayback } from "@/lib/here";
 import { releaseVideo } from "@/lib/clip-playback";
 
 /**
@@ -278,7 +277,7 @@ export function PieceEditor({
   const pickIsVideo = !!pickVersion && pickCard?.kind !== "image";
   const wide = pickIsVideo && wideVideo(pickCard, kind);
   // a video this computer has plays from it (lib/play-here.ts): its original or cached proxy, as the library's player
-  const play = usePlayFrom(`/api/library/media/${pickVersion}/play`, pickVersion ? () => localOf(libraryId, pickVersion) : undefined);
+  const play = useLibraryPlayback(libraryId, pickVersion);
 
   // Abort any in-flight drop/pick upload if the piece window closes or switches pieces.
   useEffect(() => () => uploadAbort.current?.abort(), []);
@@ -711,6 +710,7 @@ export function PieceEditor({
                   src={play.src}
                   poster={localThumb(thumbOf(pickVersion, byVersion))}
                   onError={play.onError}
+                  onLoadedMetadata={play.onLoadedMetadata}
                   controls
                   playsInline
                   preload="metadata"
@@ -1165,7 +1165,7 @@ export function PieceEditor({
 /** One slide of a carousel, from this computer when the Mac app has its file here, else from the server. */
 function Slide({ libraryId, item, label, video, active }: { libraryId: string; item: PieceItem; label: string; video: boolean; active: boolean }) {
   const v = item.versionId;
-  const play = usePlayFrom(`/api/library/media/${v}/play`, v && (!video || active) ? () => localOf(libraryId, v) : undefined);
+  const play = useLibraryPlayback(libraryId, !video || active ? v : undefined);
   const vid = useRef<HTMLVideoElement>(null);
   useEffect(() => {
     const el = vid.current;
@@ -1177,7 +1177,7 @@ function Slide({ libraryId, item, label, video, active }: { libraryId: string; i
     <div aria-label={label} className="flex h-full w-full shrink-0 snap-center items-center justify-center">
       {v && video ? (
         active && play.src ? (
-          <video ref={vid} src={play.src} poster={localThumb(`/api/library/media/${v}/thumb`)} onError={play.onError} controls playsInline preload="metadata" className="h-full w-full object-contain" />
+          <video ref={vid} src={play.src} poster={localThumb(`/api/library/media/${v}/thumb`)} onError={play.onError} onLoadedMetadata={play.onLoadedMetadata} controls playsInline preload="metadata" className="h-full w-full object-contain" />
         ) : (
           <span className="relative block h-full w-full">
             <ThumbImg src={`/api/library/media/${v}/thumb`} lazy className="h-full w-full object-contain" />

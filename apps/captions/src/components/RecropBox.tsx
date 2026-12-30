@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
+import { useMediaPlayback } from "@/lib/media-playback";
 import type { WindowCrop } from "@contracts/editor";
 import { cameraIn, clampCrop, pathAt, type CropBox, type Framing, type TimelineItem } from "@contracts/edit-timeline";
 
@@ -100,14 +101,15 @@ export function RecropBox({ box, framing: f, w, h, onChange, onApply, onCancel }
 
 /** The cut's full camera view (the camera take at zoom 1) under the video while
  *  reframing, held on the page's frame: the picture past the AI's framing, from any moment. */
-export function CameraView({ src, time, style }: { src: string; time: number; style: React.CSSProperties }) {
+export function CameraView({ src, local, time, style }: { src: string; local?: (string | undefined)[]; time: number; style: React.CSSProperties }) {
+  const play = useMediaPlayback(...(local ?? []), src);
   const ref = useRef<HTMLVideoElement>(null);
   useEffect(() => {
     const el = ref.current;
     if (el && el.readyState >= 1 && Math.abs(el.currentTime - time) > 0.02) el.currentTime = time;
   }, [time]);
   return (
-    <video ref={ref} src={src} muted playsInline preload="auto" onLoadedMetadata={(e) => (e.currentTarget.currentTime = time)}
+    <video ref={ref} src={play.src} onError={play.onError} muted playsInline preload="auto" onLoadedMetadata={(e) => (e.currentTarget.currentTime = time)}
       className="pointer-events-none absolute max-w-none" style={style} />
   );
 }
@@ -118,12 +120,13 @@ export function CameraView({ src, time, style }: { src: string; time: number; st
  * follow it (a computer with a graphics card follows it when the next version is made: api/editor/subject.ts), or pick
  * who it follows; each choice is one edit (⌘Z takes it back). Arrows nudge the frame (Shift: further), Esc closes.
  */
-export function WindowBox({ item, aspect, src, mediaAt, crop, onCrop, onClose }: {
+export function WindowBox({ item, aspect, src, local, mediaAt, crop, onCrop, onClose }: {
   item: TimelineItem & { window: NonNullable<TimelineItem["window"]> };
   /** the frame's width over its height (the timeline's) */
   aspect: number;
   /** the shot's picture, played from its media second `mediaAt` */
   src: string;
+  local?: (string | undefined)[];
   mediaAt: number;
   /** the pending edit's choice, else the shot's own */
   crop?: WindowCrop;
@@ -188,7 +191,7 @@ export function WindowBox({ item, aspect, src, mediaAt, crop, onCrop, onClose }:
           setDrag(null);
         }}
         onPointerCancel={() => setDrag(null)}>
-        <CameraView src={src} time={mediaAt} style={{ inset: 0, width: "100%", height: "100%" }} />
+        <CameraView src={src} local={local} time={mediaAt} style={{ inset: 0, width: "100%", height: "100%" }} />
         {/* the frame: what's cut off stays faint around it */}
         <div className="pointer-events-none absolute inset-y-0 shadow-[0_0_0_200vmax_rgba(0,0,0,0.6)] outline outline-2 outline-white"
           style={{ left: pct(x * (1 - win.w)), width: pct(win.w) }} />

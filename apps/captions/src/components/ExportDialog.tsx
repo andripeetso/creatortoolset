@@ -1,3 +1,4 @@
+import { useCaptionPlayback } from "@/lib/caption-playback";
 import { useNavigate } from "react-router";
 import { trackFirstExport } from "@/lib/first-task";
 import { askSavePlace, canSaveExportChunked, canAskSavePlace, openMacExport, tellRecorder } from "@/lib/mac-record";
@@ -269,7 +270,7 @@ export function ExportDialog({ onClose, first = false }: { onClose: () => void; 
   // the first-frame cover (burn-in on the server only): starts on the frame the player is on
   const [cover, setCover] = useState(false);
   const [coverAt, setCoverAt] = useState(() => useStudio.getState().currentTime);
-  const videoUrl = useStudio((s) => s.videoUrl);
+  const coverVideo = useCaptionPlayback(cover);
   const coverPreview = useRef<HTMLVideoElement>(null);
   useEffect(() => {
     if (cover && coverPreview.current) coverPreview.current.currentTime = coverAt;
@@ -1001,10 +1002,11 @@ export function ExportDialog({ onClose, first = false }: { onClose: () => void; 
               </label>
               {cover && (
                 <div className="mt-2 flex items-center gap-3">
-                  {videoUrl && (
+                  {coverVideo.src && (
                     <video
                       ref={coverPreview}
-                      src={videoUrl}
+                      src={coverVideo.src}
+                      onError={coverVideo.onError}
                       muted
                       playsInline
                       preload="auto"

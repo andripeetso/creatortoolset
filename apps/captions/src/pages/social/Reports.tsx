@@ -1,3 +1,4 @@
+import { LibraryVideo } from "@/components/LibraryVideo";
 import { TrialActions } from "./TrialActions";
 import { FacebookTrials } from "./FacebookTrials";
 import { status, thumb, trialRates } from "./planning";
@@ -566,14 +567,14 @@ function Trials({
           <DialogContent>
             <DialogTitle className="break-words pr-6">{preview.label}</DialogTitle>
             <DialogDescription>First 5 seconds</DialogDescription>
-            <video
+            <LibraryVideo
               controls
               playsInline
               autoPlay
               poster={thumb(preview.versionId)}
               aria-label={"Opening of " + preview.label}
               className="max-h-[65dvh] w-full rounded-lg bg-black"
-              src={"/api/library/media/" + encodeURIComponent(preview.versionId) + "/play#t=0,5"}
+              libraryId={preview.libraryId} versionId={preview.versionId} fragment="#t=0,5"
             />
           </DialogContent>
         </Dialog>

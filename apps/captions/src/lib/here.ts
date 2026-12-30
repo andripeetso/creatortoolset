@@ -6,7 +6,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { AssetCard } from "@contracts/library";
 import { PLACES_MAX, type PlaceCheck, type RootLabel } from "@contracts/places";
 import { allowOwnFolders, localMediaUrl, placesState } from "@/lib/local-files";
-import { macPlaces, placesCheck } from "@/lib/thisMac";
+import { useMediaPlayback } from "./media-playback";
+import { uploadedPath } from "./review-original";
+import { importHash, macPlaces, placesCheck } from "@/lib/thisMac";
 
 /** Each version's answer from this computer; a version it said nothing about is left out. */
 export type Here = Record<string, PlaceCheck>;
@@ -45,7 +47,6 @@ export function editorProxy(card: Pick<AssetCard, "versionId" | "proxy">, check:
  * proxy, else its own original where no proxy plays in its place (`proxied` false), else the server's. Disk is as fast
  * as the Mac app's own server for a small file and about twice as fast to seek in a file of gigabytes; from another
  * server it saves the network.
- * shortcut: a file here that then fails to read shows its line and does not fall back to the server's, as in Review
  */
 export function editorSource(check: PlaceCheck | undefined, proxied: boolean, play: string): string {
   const cached = check?.state === "cached" ? check.url : check?.cached;
@@ -65,13 +66,35 @@ export function awayLine(check: PlaceCheck | undefined): string | null {
 /** The longest the page waits for the Mac's answer before it plays the server's proxy. */
 const WAIT_MS = 5000;
 
+/** Review and Finals share version IDs. Reuse the upload only after this library's
+ * access check and a full match, retaining any downloaded copy as a fallback. */
+async function filesHere(library: string, versions: string[]): Promise<Here> {
+  const answer = await placesCheck({ library, versions });
+  const out = answer.versions ?? {};
+  const paths = Object.entries(answer.originals ?? {}).flatMap(([id, hash]) => {
+    const path = uploadedPath(id);
+    return path && hash ? [{ id, path, hash }] : [];
+  });
+  for (let i = 0; i < paths.length; i += 100) {
+    const group = paths.slice(i, i + 100);
+    const hashes = await importHash(group.map((v) => v.path), true);
+    for (const { id, path, hash } of group) {
+      if (hashes[path] !== hash) continue;
+      const copy = out[id];
+      out[id] = { state: "here", path, url: localMediaUrl(path),
+        cached: copy?.state === "cached" ? copy.url : copy?.cached, proxyPath: copy?.proxyPath };
+    }
+  }
+  return out;
+}
+
 /** Every version's answer, from each library in turn (the first that knows it), PLACES_MAX at a time. */
 async function check(libraries: string[], ids: string[], waitForMac = false): Promise<Here> {
   const askAll = async (libs: string[], versions: string[]): Promise<Here> => {
     const asks: Promise<Here>[] = [];
     for (const library of libs)
       for (let i = 0; i < versions.length; i += PLACES_MAX) {
-        const ask = placesCheck({ library, versions: versions.slice(i, i + PLACES_MAX) }).catch(() => ({}));
+        const ask = filesHere(library, versions.slice(i, i + PLACES_MAX)).catch(() => ({}));
         asks.push(waitForMac ? ask : Promise.race([ask, new Promise<Here>((r) => setTimeout(() => r({}), WAIT_MS))]));
       }
     const out: Here = {};
@@ -155,4 +178,20 @@ export function useHere(library: string | string[] | null, ids: string[], keepLa
     };
   }, [key, again]);
   return [got?.key === key && key ? got.here : null, again];
+}
+
+/** Files in playback order for one version. The server URL can be a project's own editing copy. */
+export function libraryCopies(check: PlaceCheck | undefined, server?: string) {
+  return [check?.state === "here" ? check.url : undefined, check?.state === "cached" ? check.url : check?.cached, server];
+}
+
+export function useLibraryPlayback(library: string | undefined, version: string | null | undefined,
+  server = version ? `/api/library/media/${encodeURIComponent(version)}/play` : undefined) {
+  const [here] = useHere(library ?? null, version ? [version] : []);
+  const waiting = library && version && macPlaces() && !here;
+  return useMediaPlayback(...(waiting ? [] : libraryCopies(version ? here?.[version] : undefined, server)));
+}
+
+export async function localCopies(library: string, version: string) {
+  return libraryCopies((await check([library], [version]))[version]);
 }

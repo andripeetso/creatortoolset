@@ -177,6 +177,23 @@ final class PlacesTests: XCTestCase {
         XCTAssertNil(outside.answer["v1"]?["url"])
     }
 
+    func testReviewOutputUsesOnlyACompleteDownloadOfThatVersionInThisAccount() async throws {
+        let target = "/api/review/assets/cut/v/2/play?c=123"
+        let json = #"{"tries":[],"bytes":3,"review":{"target":"\#(target)","bytes":3,"sha256":"abc"}}"#
+        let review = try XCTUnwrap(JSONDecoder().decode(VersionPlaces.self, from: Data(json.utf8)).review)
+        let file = ReviewCache.file(in: root, target: target)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([1]).write(to: file)
+        XCTAssertNil(review.cached(in: root))
+        try Data([1, 2, 3]).write(to: file)
+        XCTAssertEqual(review.cached(in: root), file.path)
+        XCTAssertNil(review.cached(in: root.appendingPathComponent("other")))
+        let site = FakeSite()
+        site.answer = { _ in (200, #"{"versions":{"v1":\#(json)}}"#) }
+        let got = await Places().answerCheck(library: "lib1", versions: ["v1"], site: Site(base: site.url, cookies: []), device: "dev1")
+        XCTAssertEqual(got["originals"] as? [String: String], ["v1": "abc"])
+    }
+
     func testTheTriesComeFromTheServerAndWhatWasFoundGoesBack() async throws {
         let file = root.appendingPathComponent("a.mov")
         try Data(repeating: 2, count: 3000).write(to: file)

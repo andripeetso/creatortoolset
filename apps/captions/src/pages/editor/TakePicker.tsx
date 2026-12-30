@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type MouseEvent } from "react";
+import { useEffect, useState, type MouseEvent } from "react";
 import { toast } from "sonner";
 import { MessageSquareText } from "lucide-react";
 import type { Edit, LineTakes } from "@contracts/editor";
@@ -6,7 +6,8 @@ import type { NleSide } from "@/components/nle/NleEditor";
 import { askAbout } from "@/lib/assistant";
 import { getLineTakes } from "@/lib/editor";
 import { clipFor, lineOf, lineSpan, swapTake, takeRows, type TakeRow } from "@/lib/editor-takes";
-import { pickSource, useHere, type Here } from "@/lib/here";
+import { useMediaPlayback } from "@/lib/media-playback";
+import { libraryCopies, useHere, type Here } from "@/lib/here";
 import { trim, withLinked } from "@/lib/nle/model";
 import { macPlaces } from "@/lib/thisMac";
 import { cn } from "@/lib/utils";
@@ -46,7 +47,7 @@ export function TakePicker({ s, e, name, title, here, libraries }: { s: NleSide;
   }, [e.id, line, takes]);
   const got = lt && !(lt instanceof Error) ? lt : null;
   const rows = got && clip ? takeRows(e, name, s.tl, clip.item, got) : [];
-  const missingTakeVersions = useMemo(() => {
+  const missingTakeVersions = (() => {
     if (!got || !libraries?.length) return [];
     const seen = new Set<string>();
     for (const row of rows) {
@@ -55,7 +56,7 @@ export function TakePicker({ s, e, name, title, here, libraries }: { s: NleSide;
       if (ver && !here?.[ver]) seen.add(ver);
     }
     return [...seen];
-  }, [got, rows, here, libraries]);
+  })();
   const [extraHere] = useHere(libraries ?? null, missingTakeVersions);
 
   // always from the timeline as kept, so trying 3, then 2, then 5 never stacks them
@@ -104,7 +105,6 @@ export function TakePicker({ s, e, name, title, here, libraries }: { s: NleSide;
                 const ver = String(src?.versionId || row.take.src);
                 const place = here?.[ver] ?? extraHere?.[ver];
                 const waitingHere = macPlaces() && missingTakeVersions.length > 0 && extraHere === null && !here?.[ver];
-                const baseSrc = place ? pickSource(place, encodeURIComponent(ver)).src : `/api/library/media/${encodeURIComponent(ver)}/play`;
                 return (
                   <li key={`${row.take.first}-${row.take.last}`} className="flex w-[92px] flex-col items-center gap-1.5">
                     <button type="button" onMouseDown={noFocus} onClick={() => tryTake(row)} title={`Try take ${row.n} on the timeline`}
@@ -112,9 +112,7 @@ export function TakePicker({ s, e, name, title, here, libraries }: { s: NleSide;
                       <span className="absolute inset-0 flex items-center justify-center font-mono text-[18px] text-zinc-500">{row.n}</span>
                       {/* its first frame over the number (the browser shows the frame at #t); none, or it fails: the number shows */}
                       {src?.w && !waitingHere ? (
-                        <video src={`${baseSrc}#t=${(row.take.cut[0]![0] / (src.fps || fps) + 0.1).toFixed(2)}`}
-                          preload="metadata" muted playsInline aria-hidden onError={(x) => void (x.currentTarget.style.display = "none")}
-                          className="pointer-events-none absolute inset-0 size-full object-cover" />
+                        <TakeFrame place={place} version={ver} time={row.take.cut[0]![0] / (src.fps || fps) + 0.1} />
                       ) : null}
                     </button>
                     <span className="text-[11px] text-zinc-400">Take {row.n}</span>
@@ -159,4 +157,11 @@ export function TakePicker({ s, e, name, title, here, libraries }: { s: NleSide;
       )}
     </section>
   );
+}
+
+function TakeFrame({ place, version, time }: { place?: Here[string]; version: string; time: number }) {
+  const play = useMediaPlayback(...libraryCopies(place, `/api/library/media/${encodeURIComponent(version)}/play`));
+  return <video src={play.src && `${play.src}#t=${time.toFixed(2)}`} preload="metadata" muted playsInline aria-hidden
+    onError={(e) => { if (!play.onError()) e.currentTarget.style.display = "none"; }}
+    className="pointer-events-none absolute inset-0 size-full object-cover" />;
 }

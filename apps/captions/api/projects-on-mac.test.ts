@@ -67,6 +67,9 @@ describe("a clip kept on the Mac", () => {
 
     const linked = await send<{ linked: boolean; hasOriginal: boolean }>(tiny, `/api/projects/${id}/clips/${clip}/library`, { versionId });
     expect(linked).toMatchObject({ status: 200, body: { linked: true, hasOriginal: true } });
+    expect((await send(tiny, `/api/projects/${id}`)).body).toMatchObject({
+      clips: [{ media: { libraryId: expect.any(String), versionId } }],
+    });
     // the page uploads nothing for it, on this load or the next
     expect((await status()).body).toMatchObject({ linked: true, complete: true, hasOriginal: true });
     await vi.waitFor(() => expect(taskFor("caption-ingest", `${id}/${clip}`)).toMatchObject({ state: "queued", input: { device: mac, paths: { original: at } } }));

@@ -1,3 +1,4 @@
+import { useCaptionPlayback } from "@/lib/caption-playback";
 import { useEffect, useRef, useState } from "react";
 import {
   Captions,
@@ -523,7 +524,8 @@ function TextOverlays({ rect }: { rect: { w: number; h: number } }) {
 export function Player({ first = false, original = false }: { first?: boolean; original?: boolean } = {}) {
   const me = useMe();
   const allowedByView = canUseCloud(me);
-  const videoUrl = useStudio((s) => s.videoUrl);
+  const play = useCaptionPlayback();
+  const videoUrl = play.src;
   const videoWidth = useStudio((s) => s.videoWidth);
   const videoHeight = useStudio((s) => s.videoHeight);
   const duration = useStudio((s) => s.duration);
@@ -685,6 +687,9 @@ export function Player({ first = false, original = false }: { first?: boolean; o
 
   useEffect(() => {
     playerRef.video = videoEl.current;
+    // A seek can arrive while the Mac is still finding the file.
+    const time = useStudio.getState().currentTime;
+    if (videoEl.current && time > 0 && !videoEl.current.currentTime) videoEl.current.currentTime = time;
     return () => {
       playerRef.video = null;
     };
@@ -804,9 +809,11 @@ export function Player({ first = false, original = false }: { first?: boolean; o
         <video
           ref={videoEl}
           src={videoUrl}
+          onError={play.onError}
           className={`max-h-full max-w-full ${editorBusy ? "cursor-wait" : ""}`}
           style={{ width: rect.w || undefined, height: rect.h || undefined }}
           onLoadedMetadata={(e) => {
+            play.onLoadedMetadata(e);
             const v = e.currentTarget;
             setVideoMeta(v.videoWidth, v.videoHeight, v.duration);
           }}

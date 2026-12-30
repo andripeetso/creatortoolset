@@ -5,7 +5,8 @@
 // same file (one byte is asked for), so nothing plays locally that the server keeps from them (Blur faces, say).
 
 import { type RefObject, useEffect, useMemo, useRef, useState } from "react";
-import { fastLocalUrl, localMediaFiles, localMediaUrl, loopbackFailedOn, macReviewCache, placesState, releaseReviewCache, requestReviewCache } from "@/lib/local-files";
+import { localMediaFiles, localMediaUrl, macReviewCache, placesState, releaseReviewCache, requestReviewCache } from "@/lib/local-files";
+import { useMediaPlayback } from "./media-playback";
 import { onDisk, type Exists } from "@/lib/relink";
 import { importHash, macPlaces } from "@/lib/thisMac";
 
@@ -136,7 +137,7 @@ async function checkHere(
  * A <video>'s src (undefined while the Mac app is asked) and its onError: a local file that fails to load falls back to
  * the server copy. `local` may be looked up first (a chat card asks Review for it). Outside the Mac app: `server` at once.
  */
-export function usePlayFrom(
+function useOriginal(
   server: string,
   local: Local | undefined | (() => Promise<Local | undefined>),
   beforeLocal?: () => void,
@@ -166,6 +167,11 @@ export function usePlayFrom(
   }, [key]);
   const src = !ask ? server : got?.key === key ? got.src : undefined;
   return { src, onError: () => src && src !== server && setGot({ key, src: server }) };
+}
+
+export function usePlayFrom(server: string, local: Parameters<typeof useOriginal>[1]) {
+  const original = useOriginal(server, local);
+  return useMediaPlayback(original.src, original.src ? server : undefined);
 }
 
 export type ReviewCacheStatus =
@@ -228,9 +234,8 @@ export function useReviewPlay(
   // Keep that stream attached during the check and save its position at the actual switch.
   const active = cached?.key === cacheKey ? cached : undefined;
   const picked = typeof local === "object" && local.selection;
-  const base = usePlayFrom(server, local, active || picked ? opts.onBeforeUpgrade : undefined);
+  const base = useOriginal(server, local, active || picked ? opts.onBeforeUpgrade : undefined);
   const needCache = canCache && base.src === server;
-  const [, setLoopbackOff] = useState(false);
   const upgradeRef = useRef(opts.onBeforeUpgrade);
   upgradeRef.current = opts.onBeforeUpgrade;
   const servesRef = useRef(opts.serves ?? servedTo);
@@ -251,7 +256,9 @@ export function useReviewPlay(
 
   // Keep downloading until the decoder accepts the selected file. An unreadable file
   // must still be able to fall back to the stream.
-  const original = base.src?.startsWith("ctlocal:") ? fastLocalUrl(base.src) : undefined;
+  const file = base.src?.startsWith("ctlocal:") ? base.src : undefined;
+  const reader = useMediaPlayback(file ?? (canCache ? active?.src : undefined));
+  const original = file ? reader.src : undefined;
   useEffect(() => {
     const el = videoRef.current?.current;
     if (!original || !player || !el) return;
@@ -354,31 +361,16 @@ export function useReviewPlay(
     };
   }, [needCache, cacheKey, server, opts.bytes, opts.checkOnly, player]);
 
-  // a loopback src that fails once (an older WebKit, say) plays from ctlocal:// for the rest of the page's life
-  const offLoopback = (src: string | undefined) => {
+  const onError = () => {
     const code = videoRef.current?.current?.error?.code;
-    // A decode or format failure belongs to this clip, not the Mac media server.
-    if (code === 3 || code === 4 || !loopbackFailedOn(src)) return false;
-    setLoopbackOff(true);
-    return true;
+    if (code !== 3 && code !== 4 && reader.onError()) return;
+    if (!original && active && active.src !== server) {
+      setCached({ key: cacheKey, src: server, status: null, failed: true });
+    } else {
+      base.onError();
+    }
   };
-  if (original) {
-    return { src: original, onError: () => {
-      if (!offLoopback(original)) base.onError();
-    }, cacheStatus: { state: "local" } };
-  }
+  if (original) return { src: original, onError, cacheStatus: { state: "local" } };
   if (!canCache) return { src: picked ? server : base.src, onError: base.onError, cacheStatus: null };
-  const src = active?.src && fastLocalUrl(active.src);
-  return {
-    src,
-    onError: () => {
-      if (offLoopback(src)) return;
-      if (active && active.src !== server) {
-        setCached({ key: cacheKey, src: server, status: null, failed: true });
-      } else {
-        base.onError();
-      }
-    },
-    cacheStatus: active?.status ?? null,
-  };
+  return { src: reader.src, onError, cacheStatus: active?.status ?? null };
 }

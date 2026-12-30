@@ -102,6 +102,8 @@ export interface VersionPlaces {
   root?: RootLabel;
   /** the server's proxy, when one is stored */
   proxy: { bytes: number } | null;
+  /** An existing Review download for this exact output. Only an unconverted original can also match by hash. */
+  review?: { target: string; bytes: number; sha256?: string };
   /** the proxy is in that computer's proxy cache */
   cached?: true;
 }
@@ -196,6 +198,8 @@ export type PlaceCheck = (
   | { state: "cached"; url: string; proxyPath?: string; cached?: never };
 export interface PlacesCheckAnswer {
   versions: Record<string, PlaceCheck>;
+  /** Full hashes of readable Review outputs whose originals play as-is. */
+  originals?: Record<string, string>;
 }
 
 /** `places:connect:<PlacesConnectAsk>`: connect that share, the login panel allowed (pressed Connect only). */

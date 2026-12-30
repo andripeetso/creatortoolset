@@ -7,6 +7,7 @@ import { readSound } from "@/lib/synced-sound";
 import { fadePoints, isSoundFile, nleAudio, nleOut, runningAudio, type NleClock } from "@/lib/nle/audio";
 import { lengthOf, type NleItem, type NleTimeline } from "@/lib/nle/model";
 import { chains, drawScale, envPoints, keyed, keyOf, pickSlot, picturesAt, picturesSoon, placement, plainVideo, QUICK_FRAMES, REST_MS, scrubSeek, SLOW_SEEK_MS, soundPieces, sourceTime, spanOf, steer, type SoundPiece } from "@/lib/nle/picture";
+import { playbackUrls } from "@/lib/media-playback";
 import { localFileState, pathLine } from "@/lib/local-files";
 import { drawnAsShot, lookFilter, shotPlan, shotSource, shotTime, type Pic, type ShotOp } from "@/lib/nle/shot";
 import { MAX_VIDEOS, VIDEO_MEMORY_BUDGET, estimateDecoderBytes, pickVideoEvictions } from "@/lib/nle/video-pool";
@@ -67,7 +68,7 @@ type Media = {
  *  the file is in its camera's log. Not said = the file as filmed (an original, today's proxies and blurred masters,
  *  which keep the log), so the source's camera conversion applies; a file already converted (a 709 proxy or render) must
  *  say false, or it is converted twice. */
-export type NleFile = { url: string; lead?: number; frame?: (n: number) => string; still?: boolean; why?: string; preparing?: boolean; log?: boolean;
+export type NleFile = { url: string; fallback?: string; lead?: number; frame?: (n: number) => string; still?: boolean; why?: string; preparing?: boolean; log?: boolean;
   /** fast pre-generated JPEG thumbnail URL (e.g. /api/library/media/:ver/thumb) for Media Pool cards & V1 fallback */
   thumb?: string;
   /** fast pre-generated waveform JSON URL (e.g. /api/library/media/:ver/wave) for A1 waveforms without whole-file decode */
@@ -214,7 +215,15 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
     const videos = () => [...pool.current.values()].filter((m) => m.el instanceof HTMLVideoElement);
     const make = (u: string, file: NleFile, el: Media["el"], owner: string): Media => {
       const m: Media = { el, url: u, lead: file.lead ?? 0, bad: false, used: tick, owner, frames: 0, vfc: false, aim: null, soughtAt: 0, rough: false, slow: false, preparing: !!file.preparing, ...(file.frame ? { seq: { frame: file.frame, got: new Map() } } : {}) };
+      const readers = playbackUrls(file.frame ? file.frame(0) : u, file.fallback);
       el.addEventListener("error", () => {
+        if (m.gone) return;
+        const next = readers.shift();
+        if (next) {
+          m.aim = null;
+          el.src = next;
+          return;
+        }
         m.bad = true;
         void whyNot(u).then((why) => void (m.why = why));
       });
@@ -233,7 +242,7 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
       // read by the graphics stage and back from the viewer for Design on This Frame: a file from another origin only with
       // CORS (the Mac app's files and the server's answer it, as for the sound)
       el.crossOrigin = "anonymous";
-      el.src = file.frame ? file.frame(0) : u;
+      el.src = readers.shift()!;
       return m;
     };
     const drop = (k: string) => {
@@ -724,7 +733,7 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
 }
 
 const buffers = new Map<string, Promise<{ buf: AudioBuffer; from: number }>>();
-export type Piece = SoundPiece & { url: string; owner: string };
+export type Piece = SoundPiece & { url: string; fallback?: string; owner: string };
 type Voice = { el: HTMLAudioElement; url: string; owner: string; used: number; gain: GainNode; piece: string; laid: number };
 
 /** The sound clips that play here, each with its file (a blend of two files of one recording: both, each at its share). */
@@ -734,7 +743,7 @@ export function playedPieces(tl: NleTimeline, urlOf: (src: string, clip?: string
   return soundPieces(tl).flatMap((p): Piece[] => {
     const f = urlOf(p.src, p.key);
     if (!f?.url) return [];
-    const one = { ...p, url: f.url, offset: p.offset + (f.lead ?? 0), owner: chain.get(p.key) ?? p.key };
+    const one = { ...p, url: f.url, ...(f.fallback && !f.mix ? { fallback: f.fallback } : {}), offset: p.offset + (f.lead ?? 0), owner: chain.get(p.key) ?? p.key };
     return f.mix ? [at(one, 1 - f.mix.share), { ...at(one, f.mix.share), key: `${p.key}+mix`, url: f.mix.url, owner: `${one.owner}+mix` }] : [one];
   });
 }
@@ -866,6 +875,7 @@ function useNleSound(tl: NleTimeline, clock: NleClock, urlOf: (src: string, clip
       }
     };
     const dropVoice = (v: Voice) => {
+      v.el.onerror = null;
       v.el.pause();
       v.el.removeAttribute("src");
       v.el.load();
@@ -882,7 +892,12 @@ function useNleSound(tl: NleTimeline, clock: NleClock, urlOf: (src: string, clip
         if (!ctx) return null;
         // routed through the engine: a file from another origin is heard only with CORS (the Mac app's files answer it)
         const el = Object.assign(new Audio(), { crossOrigin: "anonymous", preload: "auto", preservesPitch: true });
-        el.src = p.url;
+        const readers = playbackUrls(p.url, p.fallback);
+        el.onerror = () => {
+          const next = readers.shift();
+          if (next) el.src = next;
+        };
+        el.src = readers.shift()!;
         const gain = ctx.createGain();
         ctx.createMediaElementSource(el).connect(gain).connect(nleOut(ctx));
         voices.push((v = { el, url: p.url, owner: p.owner, used: tick, gain, piece: "", laid: -1 }));

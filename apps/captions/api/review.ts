@@ -2919,6 +2919,7 @@ reviewApp.post("/assets/:id/v/:n/captions", async (c) => {
         name: assetName(version.name),
         clipName: version.name,
         file: sourcePath(id, n),
+        libraryVersionId: version.versionId,
         duration: version.duration,
         // the video's workspace (a filed one is in its folder's), not the window's
         workspace: (await folderWorkspace(v.meta.projectId)) ?? v.meta.workspace,

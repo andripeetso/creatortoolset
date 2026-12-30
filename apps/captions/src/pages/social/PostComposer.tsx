@@ -1,3 +1,4 @@
+import { LibraryVideo } from "@/components/LibraryVideo";
 import { DescriptionDraft } from "./DescriptionDraft";
 import { occupiedMinutes, openings, type PostingTimes } from "@contracts/posting-times";
 import { useMemo, useRef, useState } from "react";
@@ -354,11 +355,11 @@ export function PostComposer({
             <fieldset className="grid min-w-0 items-start gap-5 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]" disabled={save.busy || !!confirmation}>
               {video && (
                 <div className="min-w-0 space-y-3 md:sticky md:top-0">
-                  <video
+                  <LibraryVideo
                     key={video.versionId}
                     poster={thumb(video.versionId)}
                     aria-label={video.label}
-                    src={"/api/library/media/" + encodeURIComponent(video.versionId) + "/play"}
+                    libraryId={video.libraryId} versionId={video.versionId}
                     controls
                     playsInline
                     preload="metadata"

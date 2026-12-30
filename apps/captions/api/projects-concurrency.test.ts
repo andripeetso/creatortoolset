@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
@@ -136,6 +136,19 @@ describe("projects concurrency and range streaming", () => {
     const firstRes = await first;
     expect(firstRes.status).toBe(200);
     expect(readFileSync(path.join(dir, "clips", clipId, "original.upload"), "utf8")).toBe("hello");
+  });
+
+  it("starts an open-ended seek without reading the entire remaining video", async () => {
+    const { id, clipId, dir } = seedProject();
+    const proxy = path.join(dir, "clips", clipId, "proxy.mp4");
+    writeFileSync(proxy, "");
+    truncateSync(proxy, 16 * 1024 * 1024);
+    const res = await app.request(`/api/projects/${id}/clips/${clipId}/video`, {
+      headers: { Range: "bytes=1024-" },
+    });
+    expect(res.status).toBe(206);
+    expect(res.headers.get("content-range")).toBe("bytes 1024-8389631/16777216");
+    await res.body?.cancel();
   });
 
   it("serves RFC 9110 suffix ranges (bytes=-500) and 0-byte proxy videos safely", async () => {

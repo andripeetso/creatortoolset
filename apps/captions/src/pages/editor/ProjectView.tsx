@@ -406,6 +406,7 @@ function PreviewVideo({ pv, onDuration }: { pv: ReviewPreview; onDuration?: (sec
       src={play.src ? `${play.src}#t=1` : undefined}
       onError={play.onError}
       onLoadedMetadata={(ev) => {
+        play.onLoadedMetadata(ev);
         const dur = ev.currentTarget.duration;
         if (Number.isFinite(dur) && dur > 0) onDuration?.(dur);
       }}

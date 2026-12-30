@@ -9,6 +9,7 @@ import { useAuth } from "@/lib/auth";
 import { awayLine, pickSource, proxySource, useHere, type Source } from "@/lib/here";
 import { listLibraries } from "@/lib/library";
 import { askMediaFolder, commonFolder, fastLocalUrl } from "@/lib/local-files";
+import { useMediaPlayback } from "@/lib/media-playback";
 import { localThumb } from "@/lib/local-thumbs";
 import { useDropPreview } from "@/lib/drop-thumbs";
 import { forgetPhoto, photoKey, PhotoSizeMismatch, readPhoto } from "@/lib/photo-cache";
@@ -95,7 +96,8 @@ export function ClipPlayer({
   const local = pin && !onServer ? (tries ? `${pin.src}${pin.src.includes("?") ? "&" : "?"}try=${tries}` : pin.src) : "";
   const base = !places ? server : !pin ? "" : onServer ? server : local;
   const start = pin?.at ?? startAt;
-  const src = base && `${base}${start ? `#t=${start}` : ""}`;
+  const reader = useMediaPlayback(base);
+  const src = reader.src ? reader.src + (start ? `#t=${start}` : "") : "";
   // what the element at `src` last said; a new address starts as loading
   const [seen, setSeen] = useState<{ src: string; phase: Phase }>({ src: "", phase: "loading" });
   const phase = seen.src === src ? seen.phase : "loading";
@@ -123,10 +125,11 @@ export function ClipPlayer({
   }, [expanded]);
 
   // another source takes over at the second playing now
-  const take = (s: Source) => void (s.src !== pin?.src && setPin({ ...s, at: media.current?.currentTime }));
+  const take = (s: Source) => void (s.src !== pin?.src && setPin({ ...s, at: media.current?.currentTime || pin?.at || startAt }));
   // what plays stopped answering (the share or the internet went): the proxy, the cached one first, at the same second,
   // and this computer asked again. False when that is what plays already
-  const fallback = proxySource(check, a.versionId, serverPlays);
+  const proxy = proxySource(check, a.versionId, serverPlays);
+  const fallback = onServer || pin?.src === proxy.src ? proxySource(undefined, a.versionId, serverPlays) : proxy;
   // no proxy anywhere (none cached here, and the server plays nothing of this library): the original is all there is, so
   // it is never left for nothing. A network share that was asleep answers late: this computer is asked again and the
   // original tried again, a little later each time; after the last try it says so, with Retry
@@ -244,7 +247,7 @@ export function ClipPlayer({
 
   const failure = note && <Note note={note} file={clipDownload(a, detail, "Download original")} error={playbackError} />;
   const placed = actions && createPortal(
-    <FileAccess check={check} refresh={async () => take(pick((await again())[a.versionId], a.versionId))} />,
+    <FileAccess check={check} refresh={async () => take(pick((await again())[a.versionId], a.versionId, serverPlays))} />,
     actions,
   );
   const badge = places && pin && src && phase !== "failed" && !awayNote && (
@@ -268,7 +271,7 @@ export function ClipPlayer({
     onPlay: () => {
       if (pausedOn.current !== src) return;
       pausedOn.current = "";
-      if (places && pin) take(pick(check, a.versionId));
+      if (places && pin) take(pick(check, a.versionId, serverPlays));
     },
     onPause: () => {
       clearTimeout(stall.current);
@@ -283,6 +286,11 @@ export function ClipPlayer({
     },
     onCanPlay: () => clearTimeout(stall.current),
     onError: () => {
+      clearTimeout(stall.current);
+      if (reader.onError()) {
+        if (pin && media.current?.currentTime) setPin({ ...pin, at: media.current.currentTime });
+        return;
+      }
       if (leave()) return;
       if (!retry) setPlainFailed(true);
       setPlaybackError(media.current?.error?.message ?? "");

@@ -35,17 +35,21 @@ export async function reconnectOriginal(file: File, version: ReviewVersion) {
   return { path, bytes: file.size, selection: crypto.randomUUID() };
 }
 
+export function uploadedPath(versionId: string) {
+  if (!localMediaFiles() || !macImports()) return;
+  try {
+    const path = localStorage.getItem(key(versionId));
+    if (path?.startsWith("/")) return path;
+  } catch {
+    // Storage disabled. A render on this Mac may still be available.
+  }
+}
+
 export function originalPath(v?: ReviewVersion) {
   // A playback copy means the original format needed conversion for this player.
   if (!v || v.removed || v.playBytes) return;
-  if (v.versionId && localMediaFiles() && macImports()) {
-    try {
-      const path = localStorage.getItem(key(v.versionId));
-      if (path?.startsWith("/")) return path;
-    } catch {
-      // Storage disabled. A render on this Mac may still be available.
-    }
-  }
+  const uploaded = v.versionId && uploadedPath(v.versionId);
+  if (uploaded) return uploaded;
   return isLocalOnThisMac(v) ? v.local : undefined;
 }
 

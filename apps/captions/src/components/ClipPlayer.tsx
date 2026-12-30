@@ -27,6 +27,7 @@ import {
   nudgeClipSpeed,
   useClipPlaybackRate,
 } from "@/lib/clip-playback";
+import { useMediaPlayback } from "@/lib/media-playback";
 import type { ClipWord } from "@/lib/clips";
 import { cn } from "@/lib/utils";
 
@@ -53,6 +54,7 @@ export type ClipPlayerHandle = {
  */
 export function ClipPlayer({
   src,
+  local,
   poster,
   duration: knownDuration,
   playerRef,
@@ -66,6 +68,7 @@ export function ClipPlayer({
   autoPlay = false,
 }: {
   src?: string;
+  local?: string;
   poster?: string;
   duration?: number;
   playerRef?: Ref<ClipPlayerHandle>;
@@ -81,6 +84,7 @@ export function ClipPlayer({
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const play = useMediaPlayback(local, src);
   const barRef = useRef<HTMLDivElement>(null);
   const dragging = useRef(false);
   const [playing, setPlaying] = useState(false);
@@ -123,7 +127,7 @@ export function ClipPlayer({
       const d = v.duration || duration;
       const { lo, hi } = clipPlayWindow(d, start, end);
       if (atWindowEnd(v.currentTime, lo, hi)) v.currentTime = lo;
-      void v.play();
+      void v.play().catch(() => {});
     } else v.pause();
   }, [duration, end, start]);
 
@@ -171,16 +175,11 @@ export function ClipPlayer({
 
   useEffect(() => {
     const v = videoRef.current;
-    if (!v || start == null || !Number.isFinite(start)) return;
-    const apply = () => {
-      const { lo } = clipPlayWindow(v.duration || duration, start, end);
-      v.currentTime = lo;
-      report(lo);
-    };
-    if (v.readyState >= 1) apply();
-    else v.addEventListener("loadedmetadata", apply, { once: true });
-    return () => v.removeEventListener("loadedmetadata", apply);
-  }, [duration, end, report, start]);
+    if (!v || !v.readyState || start == null || !Number.isFinite(start)) return;
+    const { lo } = clipPlayWindow(v.duration, start, end);
+    v.currentTime = lo;
+    report(lo);
+  }, [end, report, start]);
 
   useEffect(() => {
     const sync = () => setFs(fsElement() === rootRef.current);
@@ -266,7 +265,8 @@ export function ClipPlayer({
     >
       <video
         ref={videoRef}
-        {...(src ? { src } : {})}
+        src={play.src}
+        onError={play.onError}
         poster={poster}
         playsInline
         preload="metadata"
@@ -286,14 +286,15 @@ export function ClipPlayer({
         onPause={() => setPlaying(false)}
         onEnded={() => setPlaying(false)}
         onLoadedMetadata={(e) => {
+          const resumed = play.onLoadedMetadata(e);
           const d = e.currentTarget.duration;
           if (Number.isFinite(d) && d > 0) setDuration(d);
           const { lo } = clipPlayWindow(d, start, end);
-          if (start != null && Number.isFinite(start)) {
+          if (!resumed && start != null && Number.isFinite(start)) {
             e.currentTarget.currentTime = lo;
             report(lo);
           }
-          if (autoPlay) void e.currentTarget.play();
+          if (!resumed && autoPlay) void e.currentTarget.play().catch(() => {});
         }}
         onTimeUpdate={(e) => {
           if (dragging.current) return;

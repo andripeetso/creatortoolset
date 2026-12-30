@@ -174,6 +174,18 @@ struct VersionPlaces: Decodable {
     /// nil when omitted by an older server, false when the server explicitly returned `"proxy": null` (local-only),
     /// true when `/play` has a server-hosted copy.
     let hasServerPlay: Bool?
+    struct Review: Decodable {
+        let target: String
+        let bytes: Int64
+        let sha256: String?
+
+        func cached(in folder: URL) -> String? {
+            guard ReviewCache.accepts(target), bytes > 0 else { return nil }
+            let file = ReviewCache.file(in: folder, target: target)
+            return Places.size(file.path) == bytes ? file.path : nil
+        }
+    }
+    let review: Review?
 
     struct Root: Decodable {
         let key: String
@@ -182,7 +194,7 @@ struct VersionPlaces: Decodable {
         var label: [String: Any] { server.map { ["key": key, "name": name, "server": $0] } ?? ["key": key, "name": name] }
     }
 
-    private enum CodingKeys: String, CodingKey { case tries, bytes, quick, root, cached, proxy }
+    private enum CodingKeys: String, CodingKey { case tries, bytes, quick, root, cached, proxy, review }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -191,10 +203,12 @@ struct VersionPlaces: Decodable {
         quick = try c.decodeIfPresent(String.self, forKey: .quick)
         root = try c.decodeIfPresent(Root.self, forKey: .root)
         cached = try c.decodeIfPresent(Bool.self, forKey: .cached)
+        review = try c.decodeIfPresent(Review.self, forKey: .review)
         hasServerPlay = c.contains(.proxy) ? !(try c.decodeNil(forKey: .proxy)) : nil
     }
 
     init(tries: [String], bytes: Int64, quick: String? = nil, root: Root? = nil, cached: Bool? = nil, hasServerPlay: Bool? = nil) {
+        review = nil
         (self.tries, self.bytes, self.quick, self.root, self.cached, self.hasServerPlay) = (tries, bytes, quick, root, cached, hasServerPlay)
     }
 }
@@ -607,7 +621,11 @@ final class Places: @unchecked Sendable {
         }
         let tries = list?.versions ?? [:]
         let checked = await withCheckedContinuation { c in
-            calls.async { c.resume(returning: self.check(tries, granted: granted, roots: roots, firstRead: firstRead, cached: cached)) }
+            calls.async {
+                c.resume(returning: self.check(tries, granted: granted, roots: roots, firstRead: firstRead) { id in
+                    cached(id) ?? folder.flatMap { tries[id]?.review?.cached(in: $0) }
+                })
+            }
         }
         lock.withLock {
             for v in ask {
@@ -617,13 +635,14 @@ final class Places: @unchecked Sendable {
                 localOnlyKnown["\(site.base.absoluteString)|\(library)|\(v)"] = (vp.hasServerPlay == false)
             }
             for (v, check) in checked.answer {
-                kept["\(server)|\(library)|\(v)"] = (Date(), check)
+                // A Review cache lookup is account-specific and can change as a download finishes.
+                if tries[v]?.review == nil { kept["\(server)|\(library)|\(v)"] = (Date(), check) }
                 out[v] = check
                 confirmedHere["\(site.base.absoluteString)|\(library)|\(v)"] = checked.confirmed[v]
             }
         }
         calls.async { self.tell(checked, tries: tries, library: library, device: device, site: site) }
-        return ["versions": out]
+        return ["versions": out, "originals": tries.compactMapValues { $0.review?.sha256 }]
     }
 
     /// The path this Mac's places check last confirmed here for a version on `server` (nil: none, or no longer here).

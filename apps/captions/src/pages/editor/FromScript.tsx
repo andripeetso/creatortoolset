@@ -4,7 +4,7 @@ import type { VoicesView } from "@contracts/editor";
 import type { Collection } from "@contracts/library";
 import { spokenCopy, voiceWarnings } from "@contracts/voice-direction";
 import { Button } from "@/components/ui/button";
-import { editorSource, useHere } from "@/lib/here";
+import { useLibraryPlayback } from "@/lib/here";
 import { delivery, type useNarration } from "./useNarration";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
@@ -63,7 +63,7 @@ export function FromScript({
   const { parts, first, direction, setDirection, documentary, needsReview, overrides, recorded } = narration;
   const copy = documentary && !narration.limit ? spokenCopy(script) : null;
   const sample = first && "versionId" in first ? first : null;
-  const [here] = useHere(sample?.libraryId ?? null, sample ? [sample.versionId] : []);
+  const firstPlay = useLibraryPlayback(sample?.libraryId, sample?.versionId);
   const selected = view?.voices.find((v) => v.id === voice);
   const preview = selected?.preview;
   const favorites = view?.favorites ?? [];
@@ -204,7 +204,7 @@ export function FromScript({
             <>
               <p className="text-xs text-zinc-500">Recording uses ElevenLabs credits. Start reuses the opening and records the rest. {!documentary && "Keep this window open to reuse takes."}</p>
               {sample ? (
-                <audio controls preload="none" key={sample.versionId} aria-label="Listen to the first take" src={editorSource(here?.[sample.versionId], false, `/api/library/media/${sample.versionId}/play`)} />
+                <audio controls preload="none" key={sample.versionId} aria-label="Listen to the first take" {...firstPlay} />
               ) : (
                 <Button className="w-fit" type="button" variant="outline" size="sm" disabled={!voice || busy || narration.queued || needsReview} onClick={() => onRecord()}>
                   {narration.queued ? "Edit queued" : first ? "Check recording" : `Record ${narration.sample.text.length < script.trim().length ? "opening" : "and listen"} · ${narration.sample.text.length.toLocaleString()} characters`}
@@ -230,6 +230,6 @@ export function FromScript({
 }
 
 function TakePlayer({ versionId, libraryId, part }: { versionId: string; libraryId: string; part: number }) {
-  const [here] = useHere(libraryId, [versionId]);
-  return <audio controls preload="none" aria-label={`Listen to part ${part}`} src={editorSource(here?.[versionId], false, `/api/library/media/${versionId}/play`)} />;
+  const play = useLibraryPlayback(libraryId, versionId);
+  return <audio controls preload="none" aria-label={`Listen to part ${part}`} {...play} />;
 }

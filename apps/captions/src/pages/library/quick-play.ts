@@ -2,7 +2,8 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 import type { AssetCard } from "@contracts/library";
-import { localOf } from "@/lib/here";
+import { localCopies } from "@/lib/here";
+import { playbackUrls } from "@/lib/media-playback";
 
 let audio: HTMLAudioElement | null = null;
 let playing: string | null = null;
@@ -27,18 +28,28 @@ export async function toggleQuickPlay(a: Pick<AssetCard, "id" | "libraryId" | "v
   const n = turn;
   playing = a.id;
   tell();
-  const local = await localOf(a.libraryId, a.versionId).catch(() => undefined);
+  const local = await localCopies(a.libraryId, a.versionId).catch(() => []);
   if (n !== turn) return; // another click came first
-  const src = local ?? (serverPlays ? `/api/library/media/${a.versionId}/play` : "");
-  if (!src) return stopQuickPlay();
+  const urls = playbackUrls(...local, serverPlays ? `/api/library/media/${a.versionId}/play` : undefined);
   audio ??= new Audio();
   audio.ontimeupdate = () => {
     share = audio?.duration ? audio.currentTime / audio.duration : 0;
     tell();
   };
-  audio.onended = audio.onerror = () => n === turn && stopQuickPlay();
-  audio.src = src;
-  audio.play().catch(() => n === turn && stopQuickPlay());
+  const el = audio;
+  el.onended = () => n === turn && stopQuickPlay();
+  const next = (at = 0) => {
+    const src = urls.shift();
+    if (!src) return stopQuickPlay();
+    const failed = () => {
+      if (n === turn && el.onerror === failed) next(el.currentTime || at);
+    };
+    el.onerror = failed;
+    el.src = src;
+    if (at) el.currentTime = at;
+    void el.play().catch(failed);
+  };
+  next();
 }
 
 const NOOP_SUBSCRIBE = () => () => {};

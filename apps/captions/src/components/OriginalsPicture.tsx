@@ -1,3 +1,4 @@
+import { fastLocalUrl } from "@/lib/local-files";
 import { useEffect, useRef, useState, type RefObject } from "react";
 import type { ReviewPlayPlan } from "@/lib/plugin";
 import { editedClock } from "@/lib/synced-sound";
@@ -37,7 +38,13 @@ export function OriginalsPicture({ video, plan, holding, filter }: {
     // a file that won't play (missing, not allowed, a decode error) is left to the render from then on; a player whose
     // picture stops moving while the clock runs (a stall) shows the render until it moves again
     const bad = new Set<string>();
-    const failed = (k: 0 | 1) => () => loaded[k] && bad.add(loaded[k]!.src);
+    const failed = (k: 0 | 1) => () => {
+      const src = loaded[k]?.src;
+      const v = players[k]!;
+      if (!src) return;
+      if (fastLocalUrl(src) !== src && v.src === fastLocalUrl(src)) v.src = src;
+      else bad.add(src);
+    };
     const flushSeek = (k: 0 | 1) => {
       const v = players[k]!;
       const next = queued[k];
@@ -68,7 +75,7 @@ export function OriginalsPicture({ video, plan, holding, filter }: {
         queued[k] = null;
         if (p.src.startsWith("ctlocal:")) v.crossOrigin = "anonymous";
         else v.removeAttribute("crossorigin");
-        v.src = p.src;
+        v.src = fastLocalUrl(p.src);
       }
       loaded[k] = p;
       seekTo(k, at);

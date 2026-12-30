@@ -5,11 +5,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const localOf = vi.fn(async (_library: string, _version: string): Promise<string | undefined> => undefined);
-vi.mock("@/lib/here", () => ({ localOf: (library: string, version: string) => localOf(library, version) }));
+const localCopies = vi.fn(async (_library: string, _version: string): Promise<string[]> => []);
+vi.mock("@/lib/here", () => ({ localCopies: (library: string, version: string) => localCopies(library, version) }));
 
 const played: string[] = [];
+const players: FakeAudio[] = [];
 class FakeAudio {
+  constructor() { players.push(this); }
   src = "";
   duration = 0;
   currentTime = 0;
@@ -36,7 +38,7 @@ const sound = (id: string) => ({ id, libraryId: "lib", versionId: `v-${id}` });
 
 describe("quick play", () => {
   afterEach(() => {
-    stopQuickPlay();
+    act(() => stopQuickPlay());
     played.length = 0;
   });
 
@@ -53,6 +55,14 @@ describe("quick play", () => {
     expect(b.result.current).toBeNull();
   });
 
+  it("tries a cached sound after a failed original, without going online for a local-only library", async () => {
+    localCopies.mockResolvedValueOnce(["ctlocal://media/a", "ctlocal://media/c"]);
+    await act(() => toggleQuickPlay(sound("a"), false));
+    act(() => players.at(-1)?.onerror?.());
+    act(() => players.at(-1)?.onerror?.());
+    expect(played).toEqual(["ctlocal://media/a", "ctlocal://media/c"]);
+  });
+
   it("plays nothing when only the server could play it and it plays nothing", async () => {
     const a = renderHook("a");
     await act(() => toggleQuickPlay(sound("a"), false));
@@ -61,13 +71,13 @@ describe("quick play", () => {
   });
 
   it("a sound still being found on this computer never plays once another was clicked", async () => {
-    let found!: (url: string) => void;
-    localOf.mockImplementationOnce(() => new Promise((r) => (found = r)));
+    let found!: (urls: string[]) => void;
+    localCopies.mockImplementationOnce(() => new Promise((r) => (found = r)));
     const a = renderHook("a");
     const b = renderHook("b");
     const slow = toggleQuickPlay(sound("a"));
     await act(() => toggleQuickPlay(sound("b")));
-    found("ctlocal://a");
+    found(["ctlocal://a"]);
     await act(() => slow);
     expect(played).toEqual(["/api/library/media/v-b/play"]);
     expect(a.result.current).toBeNull();

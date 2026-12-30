@@ -439,6 +439,24 @@ placesApp.get("/:id/places", async (c) => {
     };
     out.versions[v.id] = answer;
   }
+  // Review outputs live outside asset_versions. Look up the same version and cache
+  // address as the Review player, including the creation time after stack moves.
+  const outputs = libraryDb().prepare(
+    `SELECT v.id, v.asset_id, v.n, v.created_at, v.bytes, v.sha256, f.bytes AS proxy
+     FROM output_versions v JOIN outputs o ON o.id = v.asset_id
+     LEFT JOIN output_files f ON f.version_id = v.id AND f.kind = 'proxy' AND f.storage_key IS NOT NULL
+     WHERE v.id IN (SELECT value FROM json_each(?)) AND o.library_id = ? AND o.trashed_at IS NULL
+       AND o.has_review = 1 AND v.state = 'ready'`,
+  ).all(JSON.stringify(ids), a.libraryId) as { id: string; asset_id: string; n: number; created_at: number; bytes: number; sha256: string; proxy: number | null }[];
+  for (const v of outputs) {
+    if (!(await canSee(a.viewer, assetRef(a.libraryId, v.asset_id, v.id)))) continue;
+    const bytes = v.proxy ?? v.bytes;
+    const target = `/api/review/assets/${v.asset_id}/v/${v.n}/play?c=${v.created_at}`;
+    out.versions[v.id] = {
+      tries: [], bytes: v.bytes, quick: null, proxy: { bytes },
+      review: { target, bytes, ...(!v.proxy && v.sha256 ? { sha256: v.sha256 } : {}) },
+    };
+  }
   Object.assign(out.versions, await sourcePlaces(a.libraryId, a.viewer, c.req.raw, ids));
   return c.json(out);
 });

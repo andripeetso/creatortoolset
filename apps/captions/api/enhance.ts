@@ -1,3 +1,4 @@
+import { sendFile as streamFile } from "./lib/send-file";
 import { Hono, type Context } from "hono";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -592,51 +593,6 @@ export function cancel(id: string): void {
   children.delete(id);
   apiCalls.get(id)?.abort();
   apiCalls.delete(id);
-}
-
-/* ---- streaming helper (same buffered-slice pattern as the project
-   video route — Chrome's media stack stalls on piped web streams) ---- */
-
-async function streamFile(
-  c: { req: { header: (h: string) => string | undefined } },
-  p: string,
-  type: string
-): Promise<Response> {
-  const st = await stat(p);
-  const size = st.size;
-  const range = c.req.header("range");
-  const base = {
-    "Content-Type": type,
-    "Accept-Ranges": "bytes",
-    "Cache-Control": "private, max-age=3600",
-    "Last-Modified": new Date(st.mtimeMs).toUTCString(),
-    ETag: `"${size}-${Math.floor(st.mtimeMs)}"`,
-  };
-  // Streamed from disk: buffering a whole range per viewer ran the server out of memory (2026-11-12).
-  const body = (start: number, end: number) =>
-    Readable.toWeb(createReadStream(p, { start, end })) as unknown as ReadableStream;
-  if (range) {
-    const m = /bytes=(\d*)-(\d*)/.exec(range);
-    const start = m?.[1] ? parseInt(m[1], 10) : 0;
-    const end = Math.min(m?.[2] ? parseInt(m[2], 10) : size - 1, size - 1);
-    if (start >= size || start > end) {
-      return new Response(null, {
-        status: 416,
-        headers: { "Content-Range": `bytes */${size}` },
-      });
-    }
-    return new Response(body(start, end), {
-      status: 206,
-      headers: {
-        ...base,
-        "Content-Range": `bytes ${start}-${end}/${size}`,
-        "Content-Length": String(end - start + 1),
-      },
-    });
-  }
-  return new Response(body(0, size - 1), {
-    headers: { ...base, "Content-Length": String(size) },
-  });
 }
 
 /** A new session's meta: its length, whether it has a picture and the levelled original for the A/B come with the run (work/tasks/enhance.ts). */

@@ -741,10 +741,12 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     // flash of Media Offline
     const st = proxies[ver];
     const wait = st === undefined || st === "making";
-    const url = editorSource(here?.[ver], wait || st === "proxied" || st === "failed", `/api/library/media/${enc}/play${rev ? `?r=${rev}` : ""}`);
+    const server = `/api/library/media/${enc}/play${rev ? `?r=${rev}` : ""}`;
+    const url = editorSource(here?.[ver], wait || st === "proxied" || st === "failed", server);
+    const fallback = url !== server && st === "proxied" ? server : undefined;
     const thumb = `/api/library/media/${enc}/thumb`;
     const wave = `/api/library/media/${enc}/wave`;
-    return wait ? { url, thumb, wave, preparing: true } : { url, thumb, wave };
+    return { url, thumb, wave, fallback, preparing: wait };
   }, [id, proxies, retryRev, here, files.urlForLocal]);
 
   const save = async (tl: NleTimeline) => {

@@ -1,3 +1,4 @@
+import { useCaptionPlayback } from "@/lib/caption-playback";
 import { useEffect, useRef, useState } from "react";
 import { Loader2, Play } from "lucide-react";
 import {
@@ -17,7 +18,8 @@ import { CadenceProcessingStatus } from "../Player";
  * letterbox measurement mirror the desktop Player.
  */
 export function MobilePlayer() {
-  const videoUrl = useStudio((s) => s.videoUrl);
+  const play = useCaptionPlayback();
+  const videoUrl = play.src;
   const videoWidth = useStudio((s) => s.videoWidth);
   const videoHeight = useStudio((s) => s.videoHeight);
   const setVideoMeta = useStudio((s) => s.setVideoMeta);
@@ -63,6 +65,9 @@ export function MobilePlayer() {
 
   useEffect(() => {
     playerRef.video = videoEl.current;
+    // A seek can arrive while the Mac is still finding the file.
+    const time = useStudio.getState().currentTime;
+    if (videoEl.current && time > 0 && !videoEl.current.currentTime) videoEl.current.currentTime = time;
     return () => {
       playerRef.video = null;
     };
@@ -153,10 +158,12 @@ export function MobilePlayer() {
           <video
             ref={videoEl}
             src={videoUrl}
+            onError={play.onError}
             playsInline
             className={`max-h-full max-w-full ${editorBusy ? "cursor-wait" : ""}`}
             style={{ width: rect.w || undefined, height: rect.h || undefined }}
             onLoadedMetadata={(e) => {
+              play.onLoadedMetadata(e);
               const v = e.currentTarget;
               setVideoMeta(v.videoWidth, v.videoHeight, v.duration);
             }}

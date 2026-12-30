@@ -14,7 +14,7 @@ import { askMediaFolder, localMediaFiles, localMediaUrl } from "@/lib/local-file
 import { allowFolders, awayLine as originalsAway, findOriginals, foldersToAllow, openOriginals, type Originals } from "@/lib/relink";
 import { WORDS } from "@/lib/wording";
 import type { StorageFolder } from "@contracts/storage";
-import { rootName, useHere } from "@/lib/here";
+import { libraryCopies, rootName, useHere } from "@/lib/here";
 import { listLibraries } from "@/lib/library";
 import { openAssistant } from "@/lib/assistant";
 import { usePageNote } from "@/lib/page-context";
@@ -835,6 +835,7 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
         <WindowBox
           item={winItem as TimelineItem & { window: NonNullable<TimelineItem["window"]> }}
           aspect={w / h}
+          local={libraryCopies(here?.[winItem.src])}
           src={`/api/library/media/${encodeURIComponent(winItem.src)}/play`}
           mediaAt={(winItem.ins ?? 0) + Math.min(winItem.len - 1, Math.max(0, time * fps - winItem.rec)) / fps}
           crop={planEdits.find((e) => e.key === winItem.key)?.crop}
