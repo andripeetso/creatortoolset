@@ -112,6 +112,8 @@ export function isEditorBusy(state: {
  */
 export interface ClipInfo {
   media?: { libraryId: string; versionId: string };
+  /** The editing copy is ready if the imported file fails to play. */
+  playbackProxy?: string;
   id: string;
   name: string;
   videoUrl: string;
@@ -2046,8 +2048,8 @@ export const useStudio = create<StudioState>((rawSet, get) => {
   },
 
   ensureAudio: async () => {
-    const url = get().videoUrl;
     const clipId = get().activeClipId;
+    const url = get().clips.find((clip) => clip.id === clipId)?.playbackProxy ?? get().videoUrl;
     // A video still only on this computer is decoded when its transcription starts, not before. And a read already
     // under way for this clip is the one: a second call would stop it and download the whole video again.
     if (get().pcm || get().peaks || !url || url.startsWith("blob:")) return;

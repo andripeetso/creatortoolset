@@ -1,3 +1,4 @@
+import { toggleCaptionPlayback } from "@/lib/caption-playback";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Layers,
@@ -723,14 +724,6 @@ export function Timeline() {
     seek(t);
   };
 
-  const togglePlay = () => {
-    if (editorBusy) return;
-    const v = playerRef.video;
-    if (!v) return;
-    if (v.paused) v.play();
-    else v.pause();
-  };
-
   return (
     <div
       className="flex flex-col border-t border-zinc-800 bg-zinc-925"
@@ -754,7 +747,7 @@ export function Timeline() {
           <SkipBack className="h-4 w-4" />
         </button>
         <button
-          onClick={togglePlay}
+          onClick={toggleCaptionPlayback}
           disabled={editorBusy}
           title={editorBusy ? "Locked while captions are processing" : "Play / pause"}
           className="rounded-full bg-violet-600 p-2 text-white hover:bg-violet-500 disabled:cursor-not-allowed disabled:bg-zinc-700 disabled:text-zinc-500"

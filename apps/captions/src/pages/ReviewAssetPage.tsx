@@ -312,7 +312,8 @@ function Review({
   const original = useMemo(() => chosen ?? reviewOriginal(version), [chosen, version]);
   const savePosition = () => {
     const el = video.current;
-    if (!el) return;
+    // A second reader may fail before its metadata arrives. Keep the last real position.
+    if (!el || (upgradeResume.current && !el.readyState)) return;
     upgradeResume.current = {
       time: scrubTarget.current ?? pendingSeek.current ?? el.currentTime,
       playing: !el.paused || scrubWasPlaying.current,

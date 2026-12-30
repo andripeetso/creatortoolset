@@ -31,11 +31,25 @@ import { MAX_VIDEOS, VIDEO_MEMORY_BUDGET, estimateDecoderBytes, pickVideoEvictio
 // 8–31 ms), with each source's camera conversion and each clip's grade, and the scopes read from there; where WebGL 2
 // is missing or its context is lost, the same calls draw on a 2D canvas, without the colour changes or the scopes.
 
-type Media = {
+// A local reader may open before the server answers. Give already-open
+// elements the latest backup without reloading them or retrying a failed URL.
+type Backup = { el: HTMLMediaElement | HTMLImageElement; fallback?: string; bad: boolean };
+function tryBackup(reader: Backup) {
+  if (!reader.fallback || reader.el.getAttribute("src") === reader.fallback) return false;
+  reader.bad = false;
+  reader.el.src = reader.fallback;
+  return true;
+}
+function refreshBackup(reader: Backup, fallback?: string) {
+  if (reader.fallback === fallback) return;
+  reader.fallback = fallback;
+  if (reader.bad) tryBackup(reader);
+}
+
+type Media = Backup & {
   el: HTMLVideoElement | HTMLImageElement;
   url: string;
   lead: number;
-  bad: boolean;
   used: number;
   /** the run of clips (picture.ts chains) this element plays now */
   owner: string;
@@ -215,15 +229,16 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
     const videos = () => [...pool.current.values()].filter((m) => m.el instanceof HTMLVideoElement);
     const make = (u: string, file: NleFile, el: Media["el"], owner: string): Media => {
       const m: Media = { el, url: u, lead: file.lead ?? 0, bad: false, used: tick, owner, frames: 0, vfc: false, aim: null, soughtAt: 0, rough: false, slow: false, preparing: !!file.preparing, ...(file.frame ? { seq: { frame: file.frame, got: new Map() } } : {}) };
-      const readers = playbackUrls(file.frame ? file.frame(0) : u, file.fallback);
+      const readers = playbackUrls(file.frame ? file.frame(0) : u);
       el.addEventListener("error", () => {
         if (m.gone) return;
+        m.aim = null;
         const next = readers.shift();
         if (next) {
-          m.aim = null;
           el.src = next;
           return;
         }
+        if (tryBackup(m)) return;
         m.bad = true;
         void whyNot(u).then((why) => void (m.why = why));
       });
@@ -315,6 +330,7 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
         if (m.owner !== owner) Object.assign(m, { owner, aim: null, rough: false });
         m.lead = file.lead ?? 0;
       }
+      refreshBackup(m, file.fallback);
       m.preparing = !!file.preparing;
       m.used = tick;
       claimed.add(m);
@@ -734,7 +750,7 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
 
 const buffers = new Map<string, Promise<{ buf: AudioBuffer; from: number }>>();
 export type Piece = SoundPiece & { url: string; fallback?: string; owner: string };
-type Voice = { el: HTMLAudioElement; url: string; owner: string; used: number; gain: GainNode; piece: string; laid: number };
+type Voice = Backup & { el: HTMLAudioElement; url: string; owner: string; used: number; gain: GainNode; piece: string; laid: number };
 
 /** The sound clips that play here, each with its file (a blend of two files of one recording: both, each at its share). */
 export function playedPieces(tl: NleTimeline, urlOf: (src: string, clip?: string) => NleFile | null): Piece[] {
@@ -892,16 +908,18 @@ function useNleSound(tl: NleTimeline, clock: NleClock, urlOf: (src: string, clip
         if (!ctx) return null;
         // routed through the engine: a file from another origin is heard only with CORS (the Mac app's files answer it)
         const el = Object.assign(new Audio(), { crossOrigin: "anonymous", preload: "auto", preservesPitch: true });
-        const readers = playbackUrls(p.url, p.fallback);
+        const readers = playbackUrls(p.url);
         el.onerror = () => {
           const next = readers.shift();
           if (next) el.src = next;
+          else if (v && !tryBackup(v)) v.bad = true;
         };
         el.src = readers.shift()!;
         const gain = ctx.createGain();
         ctx.createMediaElementSource(el).connect(gain).connect(nleOut(ctx));
-        voices.push((v = { el, url: p.url, owner: p.owner, used: tick, gain, piece: "", laid: -1 }));
+        voices.push((v = { el, bad: false, url: p.url, owner: p.owner, used: tick, gain, piece: "", laid: -1 }));
       } else return null;
+      refreshBackup(v, p.fallback);
       if (v.owner !== p.owner) Object.assign(v, { owner: p.owner, piece: "" });
       v.used = tick;
       busy.add(v);

@@ -741,6 +741,32 @@ describe("Review playback speed keys (1/2/3) and stability", () => {
     expect(video.playbackRate).toBe(3);
   });
 
+  it("resumes at the same second after two readers fail before the next frame", async () => {
+    const data = document.documentElement.dataset;
+    Object.assign(data, { macLocalFiles: "3", macReviewCache: "1", macLocalHttp: "http://127.0.0.1:8000/window" });
+    try {
+      const postMessage = async () => ({ state: "ready", path: "/r/.reviews/cut.mp4" });
+      vi.stubGlobal("webkit", { messageHandlers: { mediaAccess: { postMessage } } });
+      vi.stubGlobal("fetch", async () => new Response("x", { status: 206, headers: { "content-type": "video/mp4" } }));
+      const { video, playSpy } = await mountPlayer();
+      expect(video.src).toContain(data.macLocalHttp);
+      await act(async () => video.play());
+      video.currentTime = 5;
+      act(() => void video.dispatchEvent(new Event("error")));
+      expect(video.src).toContain("ctlocal://media/");
+      video.currentTime = 0;
+      act(() => void video.dispatchEvent(new Event("error")));
+      expect(video.src).toContain("/play");
+      act(() => void video.dispatchEvent(new Event("loadedmetadata")));
+      expect(video.currentTime).toBe(5);
+      expect(playSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      delete data.macLocalFiles;
+      delete data.macReviewCache;
+      delete data.macLocalHttp;
+    }
+  });
+
   it.each(["/review/a1", "/review/a1?c=note"])("keeps Play during the cache lookup and resumes a stalled stream from disk on %s", async (url) => {
     vi.useFakeTimers();
     const data = document.documentElement.dataset;

@@ -142,6 +142,8 @@ function useOriginal(
   local: Local | undefined | (() => Promise<Local | undefined>),
   beforeLocal?: () => void,
 ) {
+  const before = useRef(beforeLocal);
+  before.current = beforeLocal;
   const ask = !!local && (localMediaFiles() || macPlaces());
   const named = typeof local === "function" ? "lookup" : typeof local === "object" ? `${local.path}\n${local.bytes}\n${local.sha256 ?? local.selection ?? ""}` : (local ?? "");
   const key = `${server}\n${named}\n${ask}`;
@@ -156,7 +158,7 @@ function useOriginal(
       .catch(() => server)
       .then((src) => {
         if (!live) return;
-        if (src !== server) beforeLocal?.();
+        if (src !== server) before.current?.();
         setGot({ key, src });
       });
     return () => {
@@ -234,8 +236,12 @@ export function useReviewPlay(
   // Keep that stream attached during the check and save its position at the actual switch.
   const active = cached?.key === cacheKey ? cached : undefined;
   const picked = typeof local === "object" && local.selection;
-  const base = useOriginal(server, local, active || picked ? opts.onBeforeUpgrade : undefined);
+  const usingCache = !picked && active?.src.startsWith("ctlocal:");
+  const base = useOriginal(server, local, (active && !usingCache) || picked ? opts.onBeforeUpgrade : undefined);
   const needCache = canCache && base.src === server;
+  // A multi-GB upload can take seconds to verify. Look for a completed copy
+  // in parallel, without starting another download.
+  const checkingUpload = canCache && !base.src && typeof local === "object" && !!local.sha256;
   const upgradeRef = useRef(opts.onBeforeUpgrade);
   upgradeRef.current = opts.onBeforeUpgrade;
   const servesRef = useRef(opts.serves ?? servedTo);
@@ -256,7 +262,7 @@ export function useReviewPlay(
 
   // Keep downloading until the decoder accepts the selected file. An unreadable file
   // must still be able to fall back to the stream.
-  const file = base.src?.startsWith("ctlocal:") ? base.src : undefined;
+  const file = !usingCache && base.src?.startsWith("ctlocal:") ? base.src : undefined;
   const reader = useMediaPlayback(file ?? (canCache ? active?.src : undefined));
   const original = file ? reader.src : undefined;
   useEffect(() => {
@@ -271,7 +277,7 @@ export function useReviewPlay(
   }, [original, player]);
 
   useEffect(() => {
-    if (!needCache || !player) return;
+    if ((!needCache && !checkingUpload) || !player) return;
     let live = true;
     let timer = 0;
     let wasStreaming = false;
@@ -281,8 +287,8 @@ export function useReviewPlay(
     const keep = (next: { src: string; status: ReviewCacheStatus }) =>
       setCached((prev) => (prev?.key === cacheKey && prev.failed ? prev : { key: cacheKey, ...next }));
     const poll = async () => {
-      const ans = await player.request(opts.bytes, opts.checkOnly === true);
-      if (!live) return;
+      const ans = await player.request(opts.bytes, checkingUpload || opts.checkOnly === true);
+      if (!live || (checkingUpload && ans?.state !== "ready")) return;
       if (ans?.state === "ready") {
         errorRetries = 0;
         const here = localMediaUrl(ans.path);
@@ -290,7 +296,10 @@ export function useReviewPlay(
           // it was cached for this account: it plays at once, and goes back to the server's copy if the server now refuses it
           keep({ src: here, status: { state: "local" } });
           const allowed = await Promise.resolve(servesRef.current(server, ctl.signal)).catch(() => false);
-          if (live && !allowed) keep({ src: server, status: null });
+          if (live && !allowed) {
+            upgradeRef.current?.();
+            keep({ src: server, status: null });
+          }
           return;
         }
         // streaming now: keep smooth playback uninterrupted, but do not wait out a stalled stream
@@ -359,9 +368,10 @@ export function useReviewPlay(
       ctl.abort();
       window.clearTimeout(timer);
     };
-  }, [needCache, cacheKey, server, opts.bytes, opts.checkOnly, player]);
+  }, [needCache, checkingUpload, cacheKey, server, opts.bytes, opts.checkOnly, player]);
 
   const onError = () => {
+    if (original || (active && active.src !== server)) upgradeRef.current?.();
     const code = videoRef.current?.current?.error?.code;
     if (code !== 3 && code !== 4 && reader.onError()) return;
     if (!original && active && active.src !== server) {

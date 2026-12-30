@@ -10,6 +10,7 @@ import type { Disk, StorageFolder } from "../../contracts/storage";
 import { deviceOf, isOnline, listDevices } from "../lib/devices";
 import { serverKind } from "../lib/env";
 import { hostPath, inside, rootAt } from "../lib/storage";
+import { SERVER_PROXY_SQL, STORED_ORIGINAL_SQL } from "./availability";
 import { libraryChanged } from "./access";
 import { blobs, libraryDb, proxiesInCloud } from "./db";
 import { enqueueJob, prepareFirst } from "./jobs";
@@ -624,7 +625,7 @@ export async function ensureLibraryProxies(
   libraryId: string,
   ids: string[],
   opts: { check?: boolean; retry?: boolean; prioritize?: boolean; edit?: boolean } = {},
-): Promise<{ queued: string[]; pending: string[]; light: string[]; failed: string[]; proxied: string[] } | null> {
+): Promise<{ queued: string[]; pending: string[]; light: string[]; failed: string[]; proxied: string[]; playable: string[] } | null> {
   const viewer = await readerOf(username, libraryId);
   if (!viewer) return null;
   const d = libraryDb();
@@ -632,13 +633,15 @@ export async function ensureLibraryProxies(
   const hasLocalProxy = d.prepare("SELECT 1 FROM version_places WHERE version_id = ? AND kind = 'proxy' AND state IN ('verified','found') LIMIT 1");
   const jobOf = d.prepare("SELECT state FROM jobs WHERE version_id = ? AND kind = 'proxy'");
   const info = d.prepare(
-    "SELECT v.probe, v.source_key, v.mac_path FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.kind IN ('video', 'audio') AND a.left_hidden_at IS NULL",
+    `SELECT v.probe, v.source_key, v.mac_path, ${STORED_ORIGINAL_SQL} AS stored, ${SERVER_PROXY_SQL} AS proxy
+     FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.kind IN ('video', 'audio') AND a.left_hidden_at IS NULL`,
   );
   const queued: string[] = [];
   const pending: string[] = [];
   const light: string[] = [];
   const failed: string[] = [];
   const proxied: string[] = [];
+  const playable: string[] = [];
   const maybe: { id: string; key: string; p: Keyed; isFailed: boolean }[] = [];
   const queue = (id: string) => {
     enqueueJob(d, libraryId, id, "proxy", username, true);
@@ -649,10 +652,14 @@ export async function ensureLibraryProxies(
   const local = (d.prepare("SELECT storage_kind FROM libraries WHERE id = ?").get(libraryId) as { storage_kind: string } | undefined)?.storage_kind === "local";
   const measures = !!opts.edit && serverKind() === "mac" && local && !proxiesInCloud(libraryId);
   for (const v of await versionsOf(libraryId, viewer, "", ids)) {
-    const r = info.get(v.id) as { probe: string | null; source_key: string; mac_path: string | null } | undefined;
+    const r = info.get(v.id) as { stored: number; proxy: number; probe: string | null; source_key: string; mac_path: string | null } | undefined;
     const p = r?.probe ? (JSON.parse(r.probe) as Keyed) : null;
     const proxyKey = (onServer.get(v.id) as { storage_key: string } | undefined)?.storage_key;
     const servableProxy = !!proxyKey && (await mayServe({ id: libraryId, versionId: v.id }, "proxy")).ok;
+    // Even when a light original should play locally, a permitted server copy
+    // can take over if the drive disconnects. A local-only file has no fallback.
+    if (opts.edit && r && ((r.proxy && servableProxy) ||
+      (r.stored && !r.mac_path && mayServe({ id: libraryId, versionId: v.id }, "original").ok))) playable.push(v.id);
     const localProxy = !!hasLocalProxy.get(v.id);
     if (servableProxy || localProxy) {
       // as the play route picks (routes.ts mediaFile): only tell the editor to prefer the server's proxy over a
@@ -726,7 +733,7 @@ export async function ensureLibraryProxies(
     }),
   );
   if (queued.length) libraryChanged(libraryId);
-  return { queued, pending, light, failed, proxied };
+  return { queued, pending, light, failed, proxied, playable };
 }
 
 /**

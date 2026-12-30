@@ -6,7 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { AssetCard } from "@contracts/library";
 import { PLACES_MAX, type PlaceCheck, type RootLabel } from "@contracts/places";
 import { allowOwnFolders, localMediaUrl, placesState } from "@/lib/local-files";
-import { useMediaPlayback } from "./media-playback";
+import { usePlaybackFor } from "./media-playback";
 import { uploadedPath } from "./review-original";
 import { importHash, macPlaces, placesCheck } from "@/lib/thisMac";
 
@@ -66,15 +66,46 @@ export function awayLine(check: PlaceCheck | undefined): string | null {
 /** The longest the page waits for the Mac's answer before it plays the server's proxy. */
 const WAIT_MS = 5000;
 
-/** Review and Finals share version IDs. Reuse the upload only after this library's
- * access check and a full match, retaining any downloaded copy as a fallback. */
-async function filesHere(library: string, versions: string[]): Promise<Here> {
-  const answer = await placesCheck({ library, versions });
-  const out = answer.versions ?? {};
-  const paths = Object.entries(answer.originals ?? {}).flatMap(([id, hash]) => {
+/** Find copies in batches. A verified download can play while the Mac checks
+ * whether the original upload still matches this exact version. */
+async function check(libraries: string[], ids: string[], show?: (here: Here) => void, originalOnly = false): Promise<Here> {
+  const originals: Record<string, string> = {};
+  const askAll = async (versions: string[]): Promise<Here> => {
+    const asks: ReturnType<typeof placesCheck>[] = [];
+    for (const library of libraries)
+      for (let i = 0; i < versions.length; i += PLACES_MAX)
+        asks.push(placesCheck({ library, versions: versions.slice(i, i + PLACES_MAX) }).catch(() => ({})));
+    const out: Here = {};
+    for (const answer of await Promise.all(asks)) {
+      for (const [id, c] of Object.entries(answer.versions ?? {})) out[id] ??= c;
+      Object.assign(originals, answer.originals);
+    }
+    return out;
+  };
+  const out = await askAll(ids);
+  const blocked = Object.entries(out).flatMap(([id, c]) => c.state === "here" && c.needs === "access" ? [{ id, path: c.path }] : []);
+  if (blocked.length) {
+    // A location check can still have the answer from before the person chose a file.
+    // Ask the Mac about those exact paths, including copies outside the configured folders.
+    const paths = blocked.map((b) => b.path);
+    const live = await placesState(paths);
+    if (live) {
+      for (const { id, path } of blocked) {
+        if (live.states[path] === "here") out[id] = { state: "here", path, url: localMediaUrl(path), cached: out[id]?.cached, proxyPath: out[id]?.proxyPath };
+      }
+    } else if (await allowOwnFolders(paths)) {
+      const retried = await askAll(blocked.map((b) => b.id));
+      for (const [id, c] of Object.entries(retried)) out[id] = c;
+    }
+  }
+  const paths = Object.entries(originals).flatMap(([id, hash]) => {
     const path = uploadedPath(id);
     return path && hash ? [{ id, path, hash }] : [];
   });
+  if (paths.length && paths.some(({ id }) => out[id]?.state === "cached" || out[id]?.cached)) {
+    if (!show && !originalOnly) return out;
+    show?.({ ...out });
+  }
   for (let i = 0; i < paths.length; i += 100) {
     const group = paths.slice(i, i + 100);
     const hashes = await importHash(group.map((v) => v.path), true);
@@ -88,36 +119,15 @@ async function filesHere(library: string, versions: string[]): Promise<Here> {
   return out;
 }
 
-/** Every version's answer, from each library in turn (the first that knows it), PLACES_MAX at a time. */
-async function check(libraries: string[], ids: string[], waitForMac = false): Promise<Here> {
-  const askAll = async (libs: string[], versions: string[]): Promise<Here> => {
-    const asks: Promise<Here>[] = [];
-    for (const library of libs)
-      for (let i = 0; i < versions.length; i += PLACES_MAX) {
-        const ask = filesHere(library, versions.slice(i, i + PLACES_MAX)).catch(() => ({}));
-        asks.push(waitForMac ? ask : Promise.race([ask, new Promise<Here>((r) => setTimeout(() => r({}), WAIT_MS))]));
-      }
-    const out: Here = {};
-    for (const got of await Promise.all(asks)) for (const [id, c] of Object.entries(got)) out[id] ??= c;
-    return out;
-  };
-  const out = await askAll(libraries, ids);
-  const blocked = Object.entries(out).flatMap(([id, c]) => c.state === "here" && c.needs === "access" ? [{ id, path: c.path }] : []);
-  if (blocked.length) {
-    // A location check can still have the answer from before the person chose a file.
-    // Ask the Mac about those exact paths, including copies outside the configured folders.
-    const paths = blocked.map((b) => b.path);
-    const live = await placesState(paths);
-    if (live) {
-      for (const { id, path } of blocked) {
-        if (live.states[path] === "here") out[id] = { state: "here", path, url: localMediaUrl(path), cached: out[id]?.cached, proxyPath: out[id]?.proxyPath };
-      }
-    } else if (await allowOwnFolders(paths)) {
-      const retried = await askAll(libraries, blocked.map((b) => b.id));
-      for (const [id, c] of Object.entries(retried)) out[id] = c;
-    }
-  }
-  return out;
+async function withTimeout(answer: Promise<Here>, onTimeout?: () => void): Promise<Here> {
+  let timer: ReturnType<typeof setTimeout>;
+  const fallback = new Promise<Here>((resolve) => {
+    timer = setTimeout(() => {
+      onTimeout?.();
+      resolve({});
+    }, WAIT_MS);
+  });
+  return Promise.race([answer, fallback]).finally(() => clearTimeout(timer));
 }
 
 /** A version's file on this computer for a player (lib/play-here.ts): its original or cached proxy, as pickSource picks it;
@@ -125,7 +135,7 @@ async function check(libraries: string[], ids: string[], waitForMac = false): Pr
 export async function localOf(library: string | string[], versionId: string, originalOnly = false): Promise<string | undefined> {
   const libs = Array.isArray(library) ? library : [library];
   if (!libs.length) return undefined;
-  const { src, badge } = pickSource((await check(libs, [versionId]))[versionId], versionId);
+  const { src, badge } = pickSource((await withTimeout(check(libs, [versionId], undefined, originalOnly)))[versionId], versionId);
   if (originalOnly && badge !== "Original") return undefined;
   return src.startsWith("ctlocal:") ? src : undefined;
 }
@@ -137,7 +147,7 @@ export async function localOf(library: string | string[], versionId: string, ori
  * answer for ids or a library asked before is dropped.
  * ponytail: the clip window and Review only; the grid keeps the server's mark (a live check per card would be one ask per 200 cards)
  */
-export function useHere(library: string | string[] | null, ids: string[], keepLateAnswer = false): [Here | null, () => Promise<Here>] {
+export function useHere(library: string | string[] | null, ids: string[]): [Here | null, () => Promise<Here>] {
   const libraries = library === null ? [] : [library].flat();
   const key = macPlaces() && libraries.length && ids.length ? JSON.stringify([libraries, ids]) : "";
   const [got, setGot] = useState<{ key: string; here: Here } | null>(null);
@@ -150,21 +160,12 @@ export function useHere(library: string | string[] | null, ids: string[], keepLa
       if (n === turn.current) setGot({ key, here });
       return here;
     };
-    const answer = check(libs, versions, keepLateAnswer).then(show);
-    // Photos can upgrade a preview in place. Let the server copy start after the usual wait,
-    // but still use the Mac's answer when a drive or the server takes longer to respond.
-    if (!keepLateAnswer) return answer;
-    let timer: ReturnType<typeof setTimeout>;
-    const fallback = new Promise<Here>((resolve) => {
-      timer = setTimeout(() => {
-        // A timeout says nothing about a file we already confirmed. Only the initial
-        // lookup needs an empty answer to let the server copy start.
-        if (n === turn.current) setGot((old) => old?.key === key ? old : { key, here: {} });
-        resolve({});
-      }, WAIT_MS);
+    // Keep a confirmed copy on timeout. A late answer can still improve the
+    // choices for this version, and a later request supersedes both callbacks.
+    return withTimeout(check(libs, versions, show).then(show), () => {
+      if (n === turn.current) setGot((old) => old?.key === key ? old : { key, here: {} });
     });
-    return Promise.race([answer, fallback]).finally(() => clearTimeout(timer));
-  }, [key, keepLateAnswer]);
+  }, [key]);
   useEffect(() => {
     if (!key) return;
     const ask = () => void again();
@@ -186,12 +187,13 @@ export function libraryCopies(check: PlaceCheck | undefined, server?: string) {
 }
 
 export function useLibraryPlayback(library: string | undefined, version: string | null | undefined,
-  server = version ? `/api/library/media/${encodeURIComponent(version)}/play` : undefined) {
+  server = version ? `/api/library/media/${encodeURIComponent(version)}/play` : undefined, backup?: string) {
   const [here] = useHere(library ?? null, version ? [version] : []);
   const waiting = library && version && macPlaces() && !here;
-  return useMediaPlayback(...(waiting ? [] : libraryCopies(version ? here?.[version] : undefined, server)));
+  const copies = waiting ? [] : libraryCopies(version ? here?.[version] : undefined, server);
+  return usePlaybackFor(JSON.stringify([library, version, server]), ...copies, backup);
 }
 
 export async function localCopies(library: string, version: string) {
-  return libraryCopies((await check([library], [version]))[version]);
+  return libraryCopies((await withTimeout(check([library], [version])))[version]);
 }

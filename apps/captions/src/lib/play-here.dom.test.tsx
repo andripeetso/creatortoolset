@@ -79,6 +79,33 @@ describe("useReviewPlay on-demand Mac caching", () => {
     };
   };
 
+  it("opens a completed Review download while verifying a large upload and keeps it attached", async () => {
+    Object.assign(document.documentElement.dataset, { macLocalFiles: "3", macReviewCache: "1", macImport: "1" });
+    const path = "/Volumes/Footage/cut.mp4";
+    const cached = "/r/.reviews/cut.mp4";
+    let finish!: (result: unknown) => void;
+    const hash = new Promise((resolve) => { finish = resolve; });
+    const postMessage = vi.fn(async (ask) => ask.reviewCache
+      ? { state: "ready", path: cached } : { states: { [path]: "here" } });
+    vi.stubGlobal("webkit", { messageHandlers: { mediaAccess: { postMessage }, thisMac: { postMessage: () => hash } } });
+    vi.stubGlobal("fetch", async () => new Response(null, { status: 206 }));
+    function ReviewPlayer() {
+      const play = useReviewPlay("/api/review/assets/a1/v/1/play", { path, bytes: 100, sha256: "abc" }, { bytes: 100 });
+      return <button onClick={play.onError}>{play.src}</button>;
+    }
+    try {
+      await act(async () => root.render(<ReviewPlayer />));
+      expect(host.textContent).toBe(localMediaUrl(cached));
+      expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ reviewCache: expect.objectContaining({ checkOnly: true }) }));
+      await act(async () => finish({ hashes: { [path]: "abc" } }));
+      expect(host.textContent).toBe(localMediaUrl(cached));
+      act(() => host.querySelector("button")!.click());
+      expect(host.textContent).toBe(localMediaUrl(path));
+    } finally {
+      delete document.documentElement.dataset.macImport;
+    }
+  });
+
   it("checks the same path again when the viewer picks it after a failure", async () => {
     document.documentElement.dataset.macLocalFiles = "3";
     const path = "/Volumes/Footage/cut.mp4";

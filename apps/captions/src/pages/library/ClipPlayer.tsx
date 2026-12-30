@@ -125,7 +125,12 @@ export function ClipPlayer({
   }, [expanded]);
 
   // another source takes over at the second playing now
-  const take = (s: Source) => void (s.src !== pin?.src && setPin({ ...s, at: media.current?.currentTime || pin?.at || startAt }));
+  const position = () => {
+    const v = media.current;
+    // Before metadata the new reader still reports zero for a pending #t seek.
+    return v && (v.readyState >= 1 || v.currentTime > 0) ? v.currentTime : start;
+  };
+  const take = (s: Source) => void (s.src !== pin?.src && setPin({ ...s, at: position() }));
   // what plays stopped answering (the share or the internet went): the proxy, the cached one first, at the same second,
   // and this computer asked again. False when that is what plays already
   const proxy = proxySource(check, a.versionId, serverPlays);
@@ -288,7 +293,7 @@ export function ClipPlayer({
     onError: () => {
       clearTimeout(stall.current);
       if (reader.onError()) {
-        if (pin && media.current?.currentTime) setPin({ ...pin, at: media.current.currentTime });
+        if (pin) setPin({ ...pin, at: position() });
         return;
       }
       if (leave()) return;

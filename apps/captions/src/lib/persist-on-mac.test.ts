@@ -89,6 +89,11 @@ describe("a clip added in the Mac app", () => {
     expect(mac.added[0]![4]).toBe(at);
     expect(mac.added[0]![5]).toEqual({ onMac: true, asFilmed: true });
     expect(sent("/library")[0]?.body).toEqual({ versionId: "version1" });
+    await vi.waitFor(() => expect(take()).toMatchObject({
+      media: { libraryId: "lib1", versionId: "version1" },
+      videoUrl: expect.stringMatching(/^blob:/),
+      playbackProxy: expect.stringContaining("/video?ready="),
+    }));
     expect(sent("/original/multipart")).toHaveLength(0);
     expect(sent("/original/parts")).toHaveLength(0);
     expect(states).toEqual(["local", "done"]); // never Uploading

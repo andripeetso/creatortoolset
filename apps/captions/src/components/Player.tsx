@@ -1,4 +1,4 @@
-import { useCaptionPlayback } from "@/lib/caption-playback";
+import { toggleCaptionPlayback, useCaptionPlayer } from "@/lib/caption-playback";
 import { useEffect, useRef, useState } from "react";
 import {
   Captions,
@@ -16,7 +16,6 @@ import {
   isCadenceBusy,
   isEditorBusy,
   narrowerThanMatched,
-  playerRef,
   useStudio,
 } from "@/lib/store";
 import { posSegmentAt } from "@/lib/captions";
@@ -521,10 +520,25 @@ function TextOverlays({ rect }: { rect: { w: number; h: number } }) {
   );
 }
 
+/** Keep the preview clickable while the Mac looks up the active clip. */
+export function OpeningPreview() {
+  const opening = useStudio((s) => !!s.videoUrl && !isEditorBusy(s));
+  const playing = useStudio((s) => s.playing);
+  if (!opening) return null;
+  return (
+    <button type="button" className="absolute inset-0 flex items-center justify-center" aria-label={playing ? "Pause" : "Play"} onClick={toggleCaptionPlayback}>
+      <span className="flex h-14 w-14 items-center justify-center rounded-full bg-black/45 text-white">
+        {playing ? <Loader2 className="h-6 w-6 animate-spin" /> : <Play className="ml-1 h-6 w-6" fill="currentColor" />}
+      </span>
+    </button>
+  );
+}
+
 export function Player({ first = false, original = false }: { first?: boolean; original?: boolean } = {}) {
   const me = useMe();
   const allowedByView = canUseCloud(me);
-  const play = useCaptionPlayback();
+  const videoEl = useRef<HTMLVideoElement>(null);
+  const play = useCaptionPlayer(videoEl);
   const videoUrl = play.src;
   const videoWidth = useStudio((s) => s.videoWidth);
   const videoHeight = useStudio((s) => s.videoHeight);
@@ -564,7 +578,6 @@ export function Player({ first = false, original = false }: { first?: boolean; o
   const wasCloudTranscribing = useRef(cloudTranscribing);
 
   const wrapRef = useRef<HTMLDivElement>(null);
-  const videoEl = useRef<HTMLVideoElement>(null);
   const [rect, setRect] = useState({ w: 0, h: 0 });
   // any pointer held down on the preview (dragging the caption box, text
   // overlays, resize handles…) hides the paused badge until release
@@ -685,16 +698,6 @@ export function Player({ first = false, original = false }: { first?: boolean; o
     return () => window.removeEventListener("keydown", onKey, true);
   }, [boxSelected]);
 
-  useEffect(() => {
-    playerRef.video = videoEl.current;
-    // A seek can arrive while the Mac is still finding the file.
-    const time = useStudio.getState().currentTime;
-    if (videoEl.current && time > 0 && !videoEl.current.currentTime) videoEl.current.currentTime = time;
-    return () => {
-      playerRef.video = null;
-    };
-  }, [videoUrl]);
-
   // Processing always owns the editor. If a run starts during playback (for
   // example from a keyboard action), stop immediately and keep the store and
   // media element in agreement.
@@ -805,6 +808,7 @@ export function Player({ first = false, original = false }: { first?: boolean; o
           setSelectedText(null);
       }}
     >
+      {!videoUrl && <OpeningPreview />}
       {videoUrl && (
         <video
           ref={videoEl}

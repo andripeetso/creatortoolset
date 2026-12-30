@@ -9,24 +9,31 @@ export function playbackUrls(...copies: (string | undefined)[]): string[] {
 
 /** A change of file starts fresh. A change of reader for the same file keeps the viewer's place. */
 export function useMediaPlayback(...copies: (string | undefined)[]) {
-  const urls = playbackUrls(...copies);
-  const key = JSON.stringify(urls);
-  const [failed, setFailed] = useState<{ key: string; index: number }>();
-  if (failed && failed.key !== key) setFailed(undefined);
-  const index = failed?.key === key ? failed.index : 0;
-  const src = urls[index];
+  return usePlaybackFor(JSON.stringify(copies), ...copies);
+}
+
+/** A refreshed list of copies is not a new clip. Keep an attached reader
+ * until it fails, then use the latest list without retrying a broken reader. */
+export function usePlaybackFor(key: string, ...copies: (string | undefined)[]) {
+  const [choice, setChoice] = useState<{ key: string; pinned?: string; failed: string[] }>();
+  if (choice && choice.key !== key) setChoice(undefined);
+  const current = choice?.key === key ? choice : undefined;
+  const failed = current?.failed ?? [];
+  const urls = playbackUrls(current?.pinned, ...copies).filter((url) => !failed.includes(url));
+  const src = current?.pinned ?? urls[0];
   const resume = useRef<{ key: string; time: number; playing: boolean; rate: number } | null>(null);
   useEffect(() => () => { resume.current = null; }, [key]);
   function onError(event?: SyntheticEvent<HTMLMediaElement | HTMLImageElement>) {
-    if (!src || !urls[index + 1]) return false;
+    if (!src || !urls.some((url) => url !== src)) return false;
     const el = event?.currentTarget;
     if (el instanceof HTMLMediaElement && (el.readyState || el.currentTime || !el.paused)) {
       resume.current = { key, time: el.currentTime, playing: !el.paused, rate: el.playbackRate };
     }
-    setFailed({ key, index: index + 1 });
+    setChoice({ key, failed: [...failed, src] });
     return true;
   }
   function onLoadedMetadata({ currentTarget: el }: SyntheticEvent<HTMLMediaElement>) {
+    if (src && !current?.pinned) setChoice({ key, pinned: src, failed });
     const saved = resume.current;
     resume.current = null;
     if (!saved || saved.key !== key) return false;

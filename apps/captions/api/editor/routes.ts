@@ -950,7 +950,7 @@ async function proxies(c: C, b: Record<string, unknown>, checkOnly: boolean) {
     for (const s of r.e.sources) set.add(s);
     ids = [...set].filter(isId).slice(0, PLACES_MAX);
   }
-  const out = { queued: [] as string[], pending: [] as string[], light: [] as string[], failed: [] as string[], proxied: [] as string[] };
+  const out = { queued: [] as string[], pending: [] as string[], light: [] as string[], failed: [] as string[], proxied: [] as string[], playable: [] as string[] };
   if (!ids.length) return c.json(out);
   const rows = libraryDb()
     .prepare(
@@ -966,7 +966,7 @@ async function proxies(c: C, b: Record<string, unknown>, checkOnly: boolean) {
   }
   for (const [libId, libIds] of byLib) {
     const res = await ensureLibraryProxies(r.user, libId, libIds, { check: !canQueue, retry: canQueue && b.retry === true, prioritize: true, edit: true });
-    if (res) for (const k of ["queued", "pending", "light", "failed", "proxied"] as const) out[k].push(...res[k]);
+    if (res) for (const k of ["queued", "pending", "light", "failed", "proxied", "playable"] as const) out[k].push(...res[k]);
   }
   return c.json(out);
 }

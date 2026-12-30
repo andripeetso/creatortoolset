@@ -105,6 +105,19 @@ describe("with it", () => {
     expect(video()).toBeNull();
   });
 
+  it("keeps a seek back to zero instead of replaying the old start time on fallback", async () => {
+    document.documentElement.dataset.macLocalHttp = "http://127.0.0.1:3000/test";
+    await act(async () => r.render(<ClipPlayer asset={card} detail={null} media={createRef()} startAt={7} />));
+    await skin();
+    expect(video().getAttribute("src")).toContain("#t=7");
+    for (const next of ["ctlocal://media/a", "/api/library/media/v1/play"]) {
+      Object.defineProperty(video(), "readyState", { configurable: true, value: 4 });
+      video().currentTime = 0;
+      await fire("error");
+      expect(video().getAttribute("src")).toBe(next);
+    }
+  });
+
   it("the original stalled for 3 seconds takes the proxy; a stall on the proxy waits", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     await open();

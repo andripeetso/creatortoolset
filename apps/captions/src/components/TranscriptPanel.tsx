@@ -1,3 +1,4 @@
+import { toggleCaptionPlayback } from "@/lib/caption-playback";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
@@ -9,7 +10,7 @@ import {
   TriangleAlert,
   X,
 } from "lucide-react";
-import { isEditorBusy, narrowerThanMatched, playerRef, useStudio } from "@/lib/store";
+import { isEditorBusy, narrowerThanMatched, useStudio } from "@/lib/store";
 import { aiStatus, type AiStatus } from "@/lib/refine";
 import { activeSet, useProviders } from "@/lib/providers";
 import { MODELS, cloudLabel, isCloud } from "@/lib/transcribe";
@@ -939,11 +940,7 @@ export function TranscriptPanel() {
       // words are atomic here, so Space is free to mean play/pause —
       // clicking a word already seeked, so playback starts from it
       e.preventDefault();
-      const v = playerRef.video;
-      if (v) {
-        if (v.paused) v.play();
-        else v.pause();
-      }
+      toggleCaptionPlayback();
       return;
     }
     if (e.key === "Escape") {

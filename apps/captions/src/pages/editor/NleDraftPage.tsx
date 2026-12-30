@@ -172,7 +172,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   // what the server said of each library clip's proxy (none until it answers): on its way ("light": its original plays
   // meanwhile), there ("proxied": /play gives it), or not made. A clip whose proxy lands gets a new retryRev, so NlePlayer
   // loads /play again and plays it
-  const [proxies, setProxies] = useState<Readonly<Record<string, "making" | "light" | "failed" | "proxied" | "none">>>({});
+  const [proxies, setProxies] = useState<Readonly<Record<string, { state: "making" | "light" | "failed" | "proxied" | "none"; playable: boolean }>>>({});
   // the edit's library clips, and what the Mac app says of each on this computer (lib/here.ts; none in a plain browser)
   const [versions, setVersions] = useState<string[]>([]);
   const hasEdit = !!e;
@@ -210,8 +210,15 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
       const was = proxiesRef.current;
       const now = { ...was };
       // no answer: as it was, and a clip never answered for is no longer taken for one whose proxy is on its way
-      for (const v of fresh) now[v] = !r ? (was[v] ?? "none") : r.failed?.includes(v) ? "failed" : !r.pending.includes(v) ? (r.proxied?.includes(v) ? "proxied" : "none") : r.light?.includes(v) ? "light" : "making";
-      const done = fresh.filter((v) => (was[v] === "making" || was[v] === "light") && (now[v] === "none" || now[v] === "proxied"));
+      for (const v of fresh) {
+        if (!r) {
+          now[v] = was[v] ?? { state: "none", playable: false };
+          continue;
+        }
+        const state = r.failed?.includes(v) ? "failed" : !r.pending.includes(v) ? (r.proxied?.includes(v) ? "proxied" : "none") : r.light?.includes(v) ? "light" : "making";
+        now[v] = { state, playable: r.playable?.includes(v) ?? state === "proxied" };
+      }
+      const done = fresh.filter((v) => (was[v]?.state === "making" || was[v]?.state === "light") && (now[v].state === "none" || now[v].state === "proxied"));
       // On Mac, refresh ProxyCache state BEFORE clearing "making" so editorSource switches straight to the newly
       // cached local proxy instead of flashing Media Offline against /play
       if (done.length && macPlaces()) {
@@ -244,8 +251,8 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
       }
     });
   }, [id, name, editable]);
-  const waiting = Object.keys(proxies).filter((v) => proxies[v] === "making" || proxies[v] === "light");
-  const failed = Object.keys(proxies).filter((v) => proxies[v] === "failed");
+  const waiting = Object.keys(proxies).filter((v) => proxies[v].state === "making" || proxies[v].state === "light");
+  const failed = Object.keys(proxies).filter((v) => proxies[v].state === "failed");
 
   // Opens the draft in the Mac app's own editor, where the Mac app draws one in its window.
   useEffect(() => {
@@ -739,11 +746,11 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     }
     // until the server answers, a clip that won't play may be one whose proxy is on its way: drawn as that, never a
     // flash of Media Offline
-    const st = proxies[ver];
+    const st = proxies[ver]?.state;
     const wait = st === undefined || st === "making";
     const server = `/api/library/media/${enc}/play${rev ? `?r=${rev}` : ""}`;
     const url = editorSource(here?.[ver], wait || st === "proxied" || st === "failed", server);
-    const fallback = url !== server && st === "proxied" ? server : undefined;
+    const fallback = url !== server && proxies[ver]?.playable ? server : undefined;
     const thumb = `/api/library/media/${enc}/thumb`;
     const wave = `/api/library/media/${enc}/wave`;
     return { url, thumb, wave, fallback, preparing: wait };
@@ -997,7 +1004,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
               }
             }}
             renders={draft.renders ?? OLD_SERVER}
-            rendered={filed && filedPlay.src ? { url: filedPlay.src, first: !!draft.timeline.plan || waiting.some((v) => proxies[v] === "making"), onError: filedPlay.onError } : null}
+            rendered={filed && filedPlay.src ? { url: filedPlay.src, first: !!draft.timeline.plan || waiting.some((v) => proxies[v].state === "making"), onError: filedPlay.onError } : null}
             readOnly={!editable}
             saving={saving ? { line: "Saving" } : null}
             bin={editable && e ? <MediaBin library={files.library} onUse={(clip) => void dropOf(id, clip).then((d) => control.current?.put(d), (x) => toast.error(message(x)))} /> : undefined}

@@ -1,16 +1,15 @@
-import { useCaptionPlayback } from "@/lib/caption-playback";
+import { useCaptionPlayer } from "@/lib/caption-playback";
 import { useEffect, useRef, useState } from "react";
 import { Loader2, Play } from "lucide-react";
 import {
   activeCadenceOutcome,
   isCadenceBusy,
   isEditorBusy,
-  playerRef,
   useStudio,
 } from "@/lib/store";
 import { fmtClock } from "@/lib/ass";
 import { CaptionVisual } from "../CaptionRenderSurface";
-import { CadenceProcessingStatus } from "../Player";
+import { CadenceProcessingStatus, OpeningPreview } from "../Player";
 
 /**
  * Mobile video preview: video + caption overlay + a move-only caption
@@ -18,7 +17,8 @@ import { CadenceProcessingStatus } from "../Player";
  * letterbox measurement mirror the desktop Player.
  */
 export function MobilePlayer() {
-  const play = useCaptionPlayback();
+  const videoEl = useRef<HTMLVideoElement>(null);
+  const play = useCaptionPlayer(videoEl);
   const videoUrl = play.src;
   const videoWidth = useStudio((s) => s.videoWidth);
   const videoHeight = useStudio((s) => s.videoHeight);
@@ -41,7 +41,6 @@ export function MobilePlayer() {
   const cadenceRunOutcome = useStudio(activeCadenceOutcome);
 
   const wrapRef = useRef<HTMLDivElement>(null);
-  const videoEl = useRef<HTMLVideoElement>(null);
   const [rect, setRect] = useState({ w: 0, h: 0 });
   const [dragging, setDragging] = useState(false);
   const [cadenceComplete, setCadenceComplete] = useState(false);
@@ -62,16 +61,6 @@ export function MobilePlayer() {
       window.clearTimeout(hide);
     };
   }, [cadenceBusy, cadenceRunOutcome]);
-
-  useEffect(() => {
-    playerRef.video = videoEl.current;
-    // A seek can arrive while the Mac is still finding the file.
-    const time = useStudio.getState().currentTime;
-    if (videoEl.current && time > 0 && !videoEl.current.currentTime) videoEl.current.currentTime = time;
-    return () => {
-      playerRef.video = null;
-    };
-  }, [videoUrl]);
 
   useEffect(() => {
     if (!editorBusy) return;
@@ -154,6 +143,7 @@ export function MobilePlayer() {
         ref={wrapRef}
         className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-zinc-900 dark:bg-black"
       >
+        {!videoUrl && <OpeningPreview />}
         {videoUrl && (
           <video
             ref={videoEl}

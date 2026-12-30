@@ -34,7 +34,7 @@ const fake = vi.hoisted(() => ({
   draft: null as unknown as Draft,
   projectId: undefined as string | undefined,
   proxyCalls: [] as Array<[string, string[] | undefined, { check?: boolean; retry?: boolean } | undefined]>,
-  proxyHandler: null as ((editId: string, versions?: string[], opts?: { check?: boolean; retry?: boolean }) => Promise<{ pending: string[]; light?: string[]; failed?: string[]; proxied?: string[] }>) | null,
+  proxyHandler: null as ((editId: string, versions?: string[], opts?: { check?: boolean; retry?: boolean }) => Promise<{ pending: string[]; light?: string[]; failed?: string[]; proxied?: string[]; playable?: string[] }>) | null,
   pending: [] as string[],
   light: [] as string[],
   failed: [] as string[],
@@ -459,6 +459,41 @@ describe("the public timeline page on the editor", () => {
       createElSpy.mockRestore();
       createUrlSpy.mockRestore();
       revokeUrlSpy.mockRestore();
+    }
+  });
+
+  it("keeps the cached clip open and picks up a later server backup if the drive disconnects", async () => {
+    fake.projectId = "ws_mac";
+    fake.libraries = [{ id: "lib_mac", name: "Studio" }];
+    let answer!: () => void;
+    const wait = new Promise<void>((resolve) => { answer = resolve; });
+    fake.proxyHandler = async () => {
+      await wait;
+      return { pending: [], playable: ["ver_a"] };
+    };
+    document.documentElement.dataset.macPlaces = "1";
+    const url = "ctlocal://media/cached";
+    const postMessage = async () => ({ versions: { ver_a: { state: "cached", url } } });
+    (window as unknown as { webkit: object }).webkit = { messageHandlers: { thisMac: { postMessage } } };
+    const ctx = new Proxy({}, { get: () => () => {} });
+    const spy = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(ctx as CanvasRenderingContext2D);
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<MemoryRouter initialEntries={["/editor/e-mac/v1"]}><NleDraftPage id="e-mac" name="v1" /></MemoryRouter>));
+      await flush();
+      const video = () => host.querySelector<HTMLVideoElement>(`video[src="${url}"]`);
+      await vi.waitFor(() => expect(video()).toBeTruthy());
+      const el = video()!;
+      await act(async () => answer());
+      await act(() => new Promise((done) => setTimeout(done, 60)));
+      expect(video()).toBe(el);
+      act(() => void el.dispatchEvent(new Event("error")));
+      expect(el.getAttribute("src")).toBe("/api/library/media/ver_a/play");
+    } finally {
+      act(() => root.unmount());
+      host.remove();
+      spy.mockRestore();
     }
   });
 

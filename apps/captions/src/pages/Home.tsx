@@ -1,3 +1,4 @@
+import { toggleCaptionPlayback } from "@/lib/caption-playback";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { currentWorkspace, onWorkspaceChange } from "@/lib/current-workspace";
 import { useCachedList } from "@/lib/local-cache";
@@ -363,17 +364,14 @@ export default function Home() {
       }
       if (e.code === "Space") {
         e.preventDefault();
-        const v = playerRef.video;
-        if (v) {
-          if (v.paused) v.play();
-          else v.pause();
-        }
+        toggleCaptionPlayback();
       } else if (e.code === "ArrowLeft" || e.code === "ArrowRight") {
         // a frame, Shift a second, paused: Review's keys
         e.preventDefault();
         const st = useStudio.getState();
         const step = e.shiftKey ? 1 : 1 / st.fps;
         playerRef.video?.pause();
+        st.setPlaying(false);
         st.seek(st.currentTime + (e.code === "ArrowRight" ? step : -step));
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z" && mayEdit) {
         e.preventDefault();

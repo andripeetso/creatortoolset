@@ -72,8 +72,11 @@ export function FirstPreview({ sample, original, compare, full }: {
   const decoding = !silent && /decode|audio track|unsupported.*audio/i.test(message);
   const play = (from?: number) => {
     const video = playerRef.video;
-    if (!video) return;
     if (from !== undefined) useStudio.getState().seek(from);
+    if (!video) {
+      if (clip?.videoUrl) useStudio.getState().setPlaying(from !== undefined || !playing);
+      return;
+    }
     if (from === undefined && !video.paused) video.pause();
     else void video.play().catch(() => setError("This video couldn’t play. Try another file."));
   };

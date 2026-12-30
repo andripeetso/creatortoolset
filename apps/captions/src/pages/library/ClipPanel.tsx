@@ -344,7 +344,7 @@ function Panel({ libraryId, asset, startAt, serverPlays, inTrash, readOnly, mayK
   // a blurred copy (only on the computer that made the blur)
   const ids = localFirst ? [] : [a.versionId];
   if (maybeFilmed) ids.push(maybeFilmed.id);
-  const [here, again] = useHere(libraryId, ids, a.kind === "image");
+  const [here, again] = useHere(libraryId, ids);
   const direct = currentPhoto?.path === photoPath ? currentPhoto?.check : undefined;
   const check = direct?.state === "here" && direct.url ? direct : here?.[a.versionId] ?? direct;
   const filmed = maybeFilmed && here?.[maybeFilmed.id]?.state === "here" ? maybeFilmed : undefined;

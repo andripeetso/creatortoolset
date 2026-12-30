@@ -80,6 +80,17 @@ describe("proxies for the editor", () => {
     expect((await ask("stranger", all)).status).toBe(404);
   });
 
+  it("offers a server fallback for a playable original only when hosted and allowed", async () => {
+    const check = () => ensureLibraryProxies("ana", "lib", ["hd720", "mac720", "hasproxy"], { edit: true, check: true });
+    expect((await check())?.playable).toEqual(["hasproxy"]);
+    d.prepare("UPDATE libraries SET settings = json_set(settings, '$.upload', 'all') WHERE id = 'lib'").run();
+    try {
+      expect((await check())?.playable).toEqual(["hd720", "hasproxy"]);
+    } finally {
+      d.prepare("UPDATE libraries SET settings = json_set(settings, '$.upload', 'proxies') WHERE id = 'lib'").run();
+    }
+  });
+
   it("each clip says where its proxy plays and its size: upright as the file turns it, at the library's Proxy quality", async () => {
     const card = (id: string) => ({ id: `a_${id}`, versionId: id }) as AssetCard;
     const [server, cached, none] = await markHere(d, [card("hasproxy"), card("cached4k"), card("hd720")], mac);
@@ -125,20 +136,20 @@ describe("an opened edit's clips that play as they are", () => {
     try {
       expect((await ensureLibraryProxies("ana", "lib", both))!.queued).toEqual([]);
       expect(keyGap).not.toHaveBeenCalled();
-      expect(await ensureLibraryProxies("ana", "lib", both, { edit: true })).toEqual({ queued: ["screen"], pending: ["screen"], light: ["screen"], failed: [], proxied: [] });
+      expect(await ensureLibraryProxies("ana", "lib", both, { edit: true })).toEqual({ queued: ["screen"], pending: ["screen"], light: ["screen"], failed: [], proxied: [], playable: ["screen", "phone"] });
       // its job reads the wait from the summary: the proxy is kept whatever its size (worker.ts farApart)
       expect(JSON.parse((d.prepare("SELECT probe FROM asset_versions WHERE id = 'screen'").get() as { probe: string }).probe).keyGap).toBe(5);
       // asked again: on its way, and the phone clip is not read a second time
-      expect(await ensureLibraryProxies("ana", "lib", both, { edit: true })).toEqual({ queued: [], pending: ["screen"], light: ["screen"], failed: [], proxied: [] });
+      expect(await ensureLibraryProxies("ana", "lib", both, { edit: true })).toEqual({ queued: [], pending: ["screen"], light: ["screen"], failed: [], proxied: [], playable: ["screen", "phone"] });
       expect(keyGap).toHaveBeenCalledTimes(2);
       // its job failed: both check and normal open report failed without auto-requeueing; explicit retry requeues it
       d.prepare("UPDATE jobs SET state = 'failed' WHERE version_id = 'screen' AND kind = 'proxy'").run();
-      expect(await ensureLibraryProxies("ana", "lib", both, { edit: true, check: true })).toEqual({ queued: [], pending: [], light: [], failed: ["screen"], proxied: [] });
-      expect(await ensureLibraryProxies("ana", "lib", both, { edit: true })).toEqual({ queued: [], pending: [], light: [], failed: ["screen"], proxied: [] });
-      expect(await ensureLibraryProxies("ana", "lib", both, { edit: true, retry: true })).toEqual({ queued: ["screen"], pending: ["screen"], light: ["screen"], failed: [], proxied: [] });
+      expect(await ensureLibraryProxies("ana", "lib", both, { edit: true, check: true })).toEqual({ queued: [], pending: [], light: [], failed: ["screen"], proxied: [], playable: ["screen", "phone"] });
+      expect(await ensureLibraryProxies("ana", "lib", both, { edit: true })).toEqual({ queued: [], pending: [], light: [], failed: ["screen"], proxied: [], playable: ["screen", "phone"] });
+      expect(await ensureLibraryProxies("ana", "lib", both, { edit: true, retry: true })).toEqual({ queued: ["screen"], pending: ["screen"], light: ["screen"], failed: [], proxied: [], playable: ["screen", "phone"] });
       // retry on a failed job that still cannot be queued (dense keyframes <= SPARSE_S) keeps it in failed
       d.prepare("INSERT OR REPLACE INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib', 'phone', 'proxy', 'failed', 'ana')").run();
-      expect(await ensureLibraryProxies("ana", "lib", ["phone"], { edit: true, retry: true })).toEqual({ queued: [], pending: [], light: [], failed: ["phone"], proxied: [] });
+      expect(await ensureLibraryProxies("ana", "lib", ["phone"], { edit: true, retry: true })).toEqual({ queued: [], pending: [], light: [], failed: ["phone"], proxied: [], playable: ["phone"] });
       d.prepare("DELETE FROM jobs WHERE version_id = 'phone' AND kind = 'proxy'").run();
 
       // non-local storage library (e.g. S3): keyGap is never measured even with edit: true on Mac server
@@ -146,7 +157,7 @@ describe("an opened edit's clips that play as they are", () => {
       d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('a_s3v', 'lib_s3', 'video', 's3v', 's3v', 'ana', 0)").run();
       d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES ('s3v', 'a_s3v', 1, 'libraries/lib_s3/v/s3v/source', 100, 'sha-s3', ?, 'ready', 'ana', 0)").run(JSON.stringify(H264_720));
       vi.mocked(keyGap).mockClear();
-      expect(await ensureLibraryProxies("ana", "lib_s3", ["s3v"], { edit: true })).toEqual({ queued: [], pending: [], light: [], failed: [], proxied: [] });
+      expect(await ensureLibraryProxies("ana", "lib_s3", ["s3v"], { edit: true })).toEqual({ queued: [], pending: [], light: [], failed: [], proxied: [], playable: ["s3v"] });
       expect(keyGap).not.toHaveBeenCalled();
     } finally {
       delete process.env.CT_SERVER;

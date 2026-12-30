@@ -811,6 +811,7 @@ async function pumpUploads(): Promise<void> {
 }
 
 interface UploadResp {
+  media?: ClipInfo["media"];
   offset?: number;
   complete?: boolean;
   proxyReady?: boolean;
@@ -1438,12 +1439,13 @@ async function keepOnMac(projectId: string, clipId: string, file: File): Promise
     // a file the library had already: the version that is this file, not its clip's newest (a blurred copy of it)
     const quick = up.duplicateOf ? await (await import("./onMac")).quickPrint(file) : "";
     const same = quick ? (await checkUpload(lib.id, file.size, `mac:${quick}`, quick).catch(() => null))?.versionId : undefined;
+    const versionId = same ?? (await getAsset(lib.id, assetId)).versionId;
     const res = await fetch(`/api/projects/${projectId}/clips/${clipId}/library`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ versionId: same ?? (await getAsset(lib.id, assetId)).versionId }),
+      body: JSON.stringify({ versionId }),
     });
-    return res.ok ? ((await res.json()) as UploadResp) : null;
+    return res.ok ? { ...await res.json() as UploadResp, media: { libraryId: lib.id, versionId } } : null;
   } catch (error) {
     // the server was not reached: the clip says so and Retry asks again, the file is not sent instead
     if (error instanceof TypeError) throw error;
@@ -1510,6 +1512,7 @@ async function uploadClip(clipId: string): Promise<void> {
       uploadError: null,
       hasOriginal: true,
       originalBytes: stored.originalBytes || file.size,
+      ...(stored.media && { media: stored.media }),
     }));
     void waitForProxy(projectId, clipId, clip.videoUrl, file.size);
   } catch (e) {
@@ -1587,11 +1590,7 @@ export function retryClipUpload(clipId: string): void {
   queueUpload(clipId);
 }
 
-/**
- * Swap a clip's playback from the raw import blob to the server's small
- * editing proxy. Browsers can't decode some sources at all (ProRes/HEVC
- * .mov) and struggle with multi-GB files — the proxy plays everywhere.
- */
+/** Offer the editing copy as a backup. Switch immediately if the original could not decode. */
 async function switchToProxy(
   projectId: string,
   clipId: string,
@@ -1601,10 +1600,11 @@ async function switchToProxy(
   const s = useStudio.getState();
   const clip = s.clips.find((c) => c.id === clipId);
   if (!clip || clip.videoUrl !== fromUrl) return;
-  // A guided preview already has a playable original, including one the user
-  // just reconnected after a proxy failed. Don't reset playback to that proxy.
-  if (s.previewProject === projectId && s.activeClipId === clipId && fromUrl.startsWith("blob:") && !playerRef.video?.error) {
-    if (clip.proxyWait) patchClip(clipId, { proxyWait: undefined });
+  const proxyUrl = `/api/projects/${projectId}/clips/${clipId}/video?ready=${Date.now()}`;
+  // The editing copy is a backup. Keep the file open and the waveform available.
+  if (fromUrl.startsWith("blob:") && (s.activeClipId !== clipId || !playerRef.video?.error)) {
+    patchClip(clipId, { playbackProxy: proxyUrl, proxyWait: undefined });
+    if (s.activeClipId === clipId) void s.ensureAudio();
     return;
   }
   // Replacing the active <video> source reloads the media element and briefly
@@ -1625,7 +1625,6 @@ async function switchToProxy(
   // Restored projects may have tried this URL before the proxy existed. Give
   // the media element a new URL once processing finishes so it reloads instead
   // of keeping a cached 404/error state.
-  const proxyUrl = `/api/projects/${projectId}/clips/${clipId}/video?ready=${Date.now()}`;
   if (fromUrl.startsWith("blob:")) URL.revokeObjectURL(fromUrl);
   // Keep the original File handle for this tab. Local export must remain
   // available even after playback switches to the lightweight server proxy.
