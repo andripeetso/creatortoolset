@@ -2,7 +2,8 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { usePlayFrom, type Local } from "./play-here";
+import { fastLocalUrl, localMediaUrl } from "./local-files";
+import { usePlayFrom, useReviewPlay, type Local } from "./play-here";
 
 // The player's src as the hook gives it: asked for first in the Mac app, the server's when a local file fails, and never
 // the last file's src for a new one.
@@ -67,6 +68,7 @@ describe("useReviewPlay on-demand Mac caching", () => {
     delete document.documentElement.dataset.macLocalFiles;
     delete document.documentElement.dataset.macReviewCache;
     delete document.documentElement.dataset.macLocalHttp;
+    vi.unstubAllGlobals();
     delete (window as unknown as { webkit?: unknown }).webkit;
   });
 
@@ -77,9 +79,91 @@ describe("useReviewPlay on-demand Mac caching", () => {
     };
   };
 
+  it("checks the same path again when the viewer picks it after a failure", async () => {
+    document.documentElement.dataset.macLocalFiles = "3";
+    const path = "/Volumes/Footage/cut.mp4";
+    const postMessage = vi.fn().mockResolvedValue({ states: { [path]: "here" } });
+    vi.stubGlobal("webkit", { messageHandlers: { mediaAccess: { postMessage } } });
+    vi.stubGlobal("fetch", async () => new Response(null, { status: 206, headers: { "Content-Range": "bytes 0-0/100" } }));
+    await show("/play", { path, bytes: 100, selection: "first" });
+    await flush();
+    expect(now.src).toBe(localMediaUrl(path));
+    act(() => void now.onError());
+    expect(now.src).toBe("/play");
+    await show("/play", { path, bytes: 100, selection: "again" });
+    await flush();
+    expect(now.src).toBe(localMediaUrl(path));
+    expect(postMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps streaming until a newly available original is verified and saves the position at the switch", async () => {
+    Object.assign(document.documentElement.dataset, { macLocalFiles: "3", macReviewCache: "1" });
+    const target = "/api/review/assets/a1/v/1/play";
+    const path = "/Volumes/Footage/cut.mp4";
+    const postMessage = vi.fn().mockResolvedValueOnce({ state: "downloading", received: 1, total: 100 })
+      .mockResolvedValueOnce({ states: { [path]: "here" } });
+    vi.stubGlobal("webkit", { messageHandlers: { mediaAccess: { postMessage } } });
+    let verify!: (response: Response) => void;
+    const allowed = new Promise<Response>((resolve) => { verify = resolve; });
+    vi.stubGlobal("fetch", (url: string) => url === target ? allowed :
+      new Response(null, { status: 206, headers: { "Content-Range": "bytes 0-0/100" } }));
+    const save = vi.fn();
+    function ReviewPlayer({ local }: { local?: Local }) {
+      const state = useReviewPlay(target, local, { bytes: 100, onBeforeUpgrade: save });
+      return <span>{state.src}</span>;
+    }
+    await act(async () => root.render(<ReviewPlayer />));
+    await act(async () => root.render(<ReviewPlayer local={{ path, bytes: 100 }} />));
+    expect(host.textContent).toBe(target);
+    expect(save).not.toHaveBeenCalled();
+    await act(async () => verify(new Response(null, { status: 206 })));
+    expect(save).toHaveBeenCalledOnce();
+    expect(host.textContent).toBe(localMediaUrl(path));
+  });
+
+  it("releases a late download only after the selected original decodes", async () => {
+    Object.assign(document.documentElement.dataset, { macLocalFiles: "3", macReviewCache: "1" });
+    const target = "/api/review/assets/a1/v/3/play";
+    const local = localMediaUrl("/Volumes/Footage/cut.mp4");
+    const el = document.createElement("video");
+    let currentSrc = target;
+    Object.defineProperty(el, "currentSrc", { get: () => currentSrc });
+    let answer!: (value: unknown) => void;
+    const postMessage = vi.fn().mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    vi.stubGlobal("webkit", { messageHandlers: { mediaAccess: { postMessage } } });
+    function ReviewPlayer({ src }: { src?: string }) {
+      useReviewPlay(target, src, { bytes: 100, video: { current: el } });
+      return null;
+    }
+    await act(async () => root.render(<ReviewPlayer />));
+    const { player } = postMessage.mock.calls[0][0].reviewCache;
+    await act(async () => root.render(<ReviewPlayer src={local} />));
+    await act(async () => void el.dispatchEvent(new Event("loadeddata")));
+    expect(postMessage).toHaveBeenCalledOnce();
+    currentSrc = local;
+    await act(async () => void el.dispatchEvent(new Event("loadeddata")));
+    expect(postMessage).toHaveBeenCalledOnce();
+    await act(async () => answer({ state: "downloading", received: 10, total: 100 }));
+    expect(postMessage).toHaveBeenLastCalledWith({ reviewRelease: { target, player, local: true } });
+  });
+
+  it("falls back for an unsupported original without disabling fast playback for other files", async () => {
+    const base = "http://127.0.0.1:5000/tok";
+    Object.assign(document.documentElement.dataset, { macLocalFiles: "3", macLocalHttp: base });
+    const el = document.createElement("video");
+    Object.defineProperty(el, "error", { value: { code: 4 } });
+    function ReviewPlayer() {
+      const state = useReviewPlay("/play", localMediaUrl("/cut.mov"), { bytes: 100, video: { current: el } });
+      return <button onClick={state.onError}>{state.src}</button>;
+    }
+    await act(async () => root.render(<ReviewPlayer />));
+    expect(host.textContent).toContain(base);
+    act(() => host.querySelector("button")!.click());
+    expect(host.textContent).toBe("/play");
+    expect(fastLocalUrl(localMediaUrl("/other.mp4"))).toContain(base);
+  });
+
   it("waits for a pause before switching a playing stream to the cached copy", async () => {
-    const { useReviewPlay } = await import("./play-here");
-    const { localMediaUrl } = await import("./local-files");
     document.documentElement.dataset.macLocalFiles = "3";
     document.documentElement.dataset.macReviewCache = "1";
     answering([{ state: "downloading", received: 10, total: 100 }, { state: "ready", path: "/r/.reviews/dl-p.mp4" }]);
@@ -104,8 +188,6 @@ describe("useReviewPlay on-demand Mac caching", () => {
   });
 
   it("plays a cached copy from the window's loopback server, and from ctlocal:// once that fails", async () => {
-    const { useReviewPlay } = await import("./play-here");
-    const { localMediaUrl } = await import("./local-files");
     document.documentElement.dataset.macLocalFiles = "3";
     document.documentElement.dataset.macReviewCache = "1";
     document.documentElement.dataset.macLocalHttp = "http://127.0.0.1:5000/tok";
@@ -125,8 +207,6 @@ describe("useReviewPlay on-demand Mac caching", () => {
   });
 
   it("streams while downloading, invokes onBeforeUpgrade before switching to ctlocal://, and falls back on local error", async () => {
-    const { useReviewPlay } = await import("./play-here");
-    const { localMediaUrl } = await import("./local-files");
     document.documentElement.dataset.macLocalFiles = "3";
     document.documentElement.dataset.macReviewCache = "1";
     const replies = [
@@ -180,8 +260,6 @@ describe("useReviewPlay on-demand Mac caching", () => {
   it("retries after a transient cache error and surfaces disk_away / no_space", async () => {
     vi.useFakeTimers();
     try {
-      const { useReviewPlay } = await import("./play-here");
-      const { localMediaUrl } = await import("./local-files");
       document.documentElement.dataset.macLocalFiles = "3";
       document.documentElement.dataset.macReviewCache = "1";
       answering([

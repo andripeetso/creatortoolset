@@ -749,7 +749,7 @@ describe("plug-in data and edit references", () => {
     const shared = (await read(app.request(`/s/${token}`))).asset.versions[0];
     expect(shared).not.toHaveProperty("local");
     expect(shared).not.toHaveProperty("localDeviceId");
-    expect(shared).not.toHaveProperty("quick");
+    expect(shared).not.toHaveProperty("sha256");
   });
 
   it.skipIf(!hasFfmpeg)("serves /peaks JSON at 25 peaks/sec with disk cache, share-link access, and wave.json fallback", async () => {

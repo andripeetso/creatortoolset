@@ -695,6 +695,11 @@ extension AppWebView {
             }
             return
         }
+        if let ask = body["reviewRelease"] as? [String: Any], let target = ask["target"] as? String,
+           let name = ask["player"] as? String, let player = UUID(uuidString: name) {
+            ReviewCache.shared.release(target: target, player: player, local: ask["local"] as? Bool == true)
+            return replyHandler(["ok": true], nil)
+        }
         if let ask = body["reviewCache"] as? [String: Any], let target = ask["target"] as? String {
             guard let origin = ThumbCache.origin(page) else {
                 return replyHandler(ReviewCache.Status.error("invalid origin").dictionary(), nil)
@@ -707,6 +712,7 @@ extension AppWebView {
             }
             let expectedBytes = (ask["bytes"] as? NSNumber)?.int64Value ?? 0
             let checkOnly = ask["checkOnly"] as? Bool == true
+            let player = (ask["player"] as? String).flatMap(UUID.init(uuidString:))
             let store = configuration.websiteDataStore.httpCookieStore
             Task { @MainActor in
                 let all = await withCheckedContinuation { c in store.getAllCookies { c.resume(returning: $0) } }
@@ -726,7 +732,7 @@ extension AppWebView {
                         target: target,
                         expectedBytes: expectedBytes,
                         cookies: jar,
-                        checkOnly: checkOnly
+                        checkOnly: checkOnly, player: player
                     )
                     DispatchQueue.main.async { replyHandler(status.dictionary(), nil) }
                 }

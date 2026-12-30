@@ -57,6 +57,8 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         let part: URL
         let task: URLSessionDataTask
         let resumeOffset: Int64
+        var players = Set<UUID>()
+        var cancelWhenUnused = false
         var isPrefetch: Bool
         var resumable = false
         var handle: FileHandle?
@@ -334,6 +336,20 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         }
     }
 
+    /// Once a player can decode its own original, the stream's download is redundant.
+    /// A second player may still be using it. Ordinary navigation keeps prefetching as before.
+    func release(target: String, player: UUID, local: Bool) {
+        lock.withLock {
+            guard let id = activeTaskId, let cur = inFlight[id], cur.target == target,
+                  cur.players.remove(player) != nil else { return }
+            if local { cur.cancelWhenUnused = true }
+            if cur.cancelWhenUnused && cur.players.isEmpty {
+                activeTaskId = nil
+                cur.task.cancel()
+            }
+        }
+    }
+
     /// Returns `.ready(path)` if `target` is cached locally, `.downloading(received, total)` if a download is running or
     /// just started, `.idle` if `checkOnly` and not cached, `.noSpace` if disk space is below the floor, or `.error`.
     func ensure(
@@ -342,7 +358,8 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         target: String,
         expectedBytes: Int64,
         cookies: [HTTPCookie],
-        checkOnly: Bool = false
+        checkOnly: Bool = false,
+        player: UUID? = nil
     ) -> Status {
         guard Self.accepts(target), let url = URL(string: target, relativeTo: origin)?.absoluteURL else {
             return .error("invalid target")
@@ -357,6 +374,7 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         let (state, activeParts): (Status?, Set<URL>) = lock.withLock {
             let parts = Set(inFlight.values.map(\.part))
             if let id = activeTaskId, let cur = inFlight[id], cur.dest == dest {
+                if let player { cur.players.insert(player) }
                 if !checkOnly {
                     cur.isPrefetch = false
                     prefetchQueue.removeAll { $0.target == target }
@@ -387,6 +405,7 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
         return lock.withLock {
             if let id = activeTaskId, let cur = inFlight[id], cur.dest == dest {
+                if let player { cur.players.insert(player) }
                 cur.isPrefetch = false
                 prefetchQueue.removeAll { $0.target == target }
                 return .downloading(received: cur.received, total: cur.total)
@@ -416,6 +435,7 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
                 total: total,
                 isPrefetch: false
             )
+            if let player { entry.players.insert(player) }
             inFlight[task.taskIdentifier] = entry
             activeTaskId = task.taskIdentifier
             task.resume()
@@ -557,7 +577,7 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             }
             let nsErr = error as NSError?
             let isCancelled = !wasCurrent || (nsErr?.domain == NSURLErrorDomain && nsErr?.code == NSURLErrorCancelled)
-            let keepPart = cur.resumable && cur.failedMessage == nil && cur.received > 0
+            let keepPart = !(cur.cancelWhenUnused && cur.players.isEmpty) && cur.resumable && cur.failedMessage == nil && cur.received > 0
                 && !inFlightContainsPart(cur.part)
             if keepPart {
                 try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: cur.part.path)
@@ -604,6 +624,8 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
                     total: cur.serverExpectedBytes,
                     isPrefetch: cur.isPrefetch
                 )
+                nextEntry.players = cur.players
+                nextEntry.cancelWhenUnused = cur.cancelWhenUnused
                 inFlight[nextTask.taskIdentifier] = nextEntry
                 activeTaskId = nextTask.taskIdentifier
                 nextTask.resume()

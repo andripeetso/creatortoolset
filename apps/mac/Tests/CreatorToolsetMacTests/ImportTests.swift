@@ -55,6 +55,24 @@ final class ImportTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(start), 1.8)
     }
 
+    func testReviewHashReusesUnchangedFilesAndDetectsAMiddleEdit() throws {
+        let suite = UUID().uuidString
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        var data = Data(repeating: 0, count: 3 << 20)
+        let path = try write("cut.mp4", data)
+        let sample = Imports.quickPrint(path)
+        let first = try XCTUnwrap(Imports.reviewHash(path, defaults: prefs))
+        XCTAssertEqual(Imports.reviewHash(path, defaults: prefs) { _ in XCTFail("Read unchanged film again"); return "" }, first)
+        data[data.count / 2] = 1
+        try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+        XCTAssertEqual(Imports.quickPrint(path), sample)
+        let next = try XCTUnwrap(Imports.reviewHash(path, defaults: prefs))
+        XCTAssertNotEqual(first, next)
+        try FileManager.default.removeItem(atPath: path)
+        XCTAssertNil(Imports.reviewHash(path, defaults: prefs))
+    }
+
     func testAsksParsed() {
         XCTAssertEqual(importAsk(#"import:copy:{"id":"c1","files":[{"from":"/a/b.mov","to":"/c/b.mov"}]}"#),
                        .copy(id: "c1", files: [ImportPair(from: "/a/b.mov", to: "/c/b.mov")], workspace: nil))

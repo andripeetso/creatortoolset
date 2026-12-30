@@ -4,10 +4,10 @@
 // (a library version's places answer, lib/here.ts). A path plays here only when the server would serve this person the
 // same file (one byte is asked for), so nothing plays locally that the server keeps from them (Blur faces, say).
 
-import { type RefObject, useEffect, useRef, useState } from "react";
-import { fastLocalUrl, localMediaFiles, localMediaUrl, loopbackFailedOn, macReviewCache, placesState, requestReviewCache } from "@/lib/local-files";
+import { type RefObject, useEffect, useMemo, useRef, useState } from "react";
+import { fastLocalUrl, localMediaFiles, localMediaUrl, loopbackFailedOn, macReviewCache, placesState, releaseReviewCache, requestReviewCache } from "@/lib/local-files";
 import { onDisk, type Exists } from "@/lib/relink";
-import { importPrint, macPlaces } from "@/lib/thisMac";
+import { importHash, macPlaces } from "@/lib/thisMac";
 
 /** Whether the server serves `url` to this person: a one-byte read answered (following redirects, rejecting HTML/login bounces and opaque redirects). */
 export async function servedTo(url: string, signal?: AbortSignal): Promise<boolean> {
@@ -24,7 +24,7 @@ export async function servedTo(url: string, signal?: AbortSignal): Promise<boole
 }
 
 /** A local file as a player names it: its path, and with a Review version its size, since a later render can take that path. */
-export type Local = string | { path: string; bytes: number; quick?: string };
+export type Local = string | { path: string; bytes: number; sha256?: string; selection?: string };
 
 /** The size of the file at a ctlocal:// URL, from the Mac app's answer to a one-byte read (Content-Range); null when it doesn't play. */
 export async function localBytes(url: string): Promise<number | null> {
@@ -85,10 +85,9 @@ export async function playFrom(
   const localCheck: Promise<CheckOutcome> = checkHere(path, said, exists).then(async (r) => {
     if (!r.ok) return { ok: false, info: { reason: r.reason, path, server, ...(r.disk ? { disk: r.disk } : {}) } };
     if (typeof local === "string") return { ok: true };
-    if (local.quick) {
-      // Includes the byte count and both ends, so even a same-size replacement is checked.
-      const prints = await importPrint([path]).catch(() => null);
-      return prints?.[path] === local.quick ? { ok: true } : { ok: false, info: { reason: "file_changed", path, server } };
+    if (local.sha256) {
+      const hash = (await importHash([path], true))[path];
+      return hash && hash === local.sha256 ? { ok: true } : { ok: false, info: { reason: "file_changed", path, server } };
     }
     const n = await size(url).catch(() => null);
     if (n === local.bytes) return { ok: true };
@@ -137,9 +136,13 @@ async function checkHere(
  * A <video>'s src (undefined while the Mac app is asked) and its onError: a local file that fails to load falls back to
  * the server copy. `local` may be looked up first (a chat card asks Review for it). Outside the Mac app: `server` at once.
  */
-export function usePlayFrom(server: string, local: Local | undefined | (() => Promise<Local | undefined>)) {
+export function usePlayFrom(
+  server: string,
+  local: Local | undefined | (() => Promise<Local | undefined>),
+  beforeLocal?: () => void,
+) {
   const ask = !!local && (localMediaFiles() || macPlaces());
-  const named = typeof local === "function" ? "lookup" : typeof local === "object" ? `${local.path}\n${local.bytes}\n${local.quick ?? ""}` : (local ?? "");
+  const named = typeof local === "function" ? "lookup" : typeof local === "object" ? `${local.path}\n${local.bytes}\n${local.sha256 ?? local.selection ?? ""}` : (local ?? "");
   const key = `${server}\n${named}\n${ask}`;
   // the src kept with the inputs it was picked for, so a new file never starts loading the last one's
   const [got, setGot] = useState<{ key: string; src: string }>();
@@ -150,7 +153,11 @@ export function usePlayFrom(server: string, local: Local | undefined | (() => Pr
     void path
       .then((p) => playFrom(server, p))
       .catch(() => server)
-      .then((src) => live && setGot({ key, src }));
+      .then((src) => {
+        if (!live) return;
+        if (src !== server) beforeLocal?.();
+        setGot({ key, src });
+      });
     return () => {
       live = false;
     };
@@ -175,6 +182,26 @@ export function isLocalSrc(src: string | undefined): boolean {
   return !!src && (src.startsWith("ctlocal:") || (!!base && src.startsWith(`${base}/`)));
 }
 
+// A cache request can still be fetching cookies when playback moves on. Release
+// after its reply so a late request cannot leave a player attached to the download.
+function cachePlayer(server: string) {
+  const id = crypto.randomUUID();
+  let latest: ReturnType<typeof requestReviewCache> | undefined;
+  return {
+    request(bytes: number, checkOnly: boolean) {
+      latest = requestReviewCache(server, bytes, checkOnly, id);
+      return latest;
+    },
+    async release(local: boolean) {
+      const request = latest;
+      if ((await request)?.state === "downloading" && request === latest) {
+        latest = undefined;
+        releaseReviewCache(server, id, local);
+      }
+    },
+  };
+}
+
 /**
  * Review playback on Mac: uses `usePlayFrom` for a version rendered on this Mac, and otherwise asks the Mac app's
  * on-demand ReviewCache (`ReviewCache.swift`) to cache the video under the account's `.reviews/` folder. A cached video
@@ -194,11 +221,15 @@ export function useReviewPlay(
     video?: RefObject<HTMLVideoElement | null>;
   },
 ): { src: string | undefined; onError: () => void; cacheStatus: ReviewCacheStatus } {
-  const base = usePlayFrom(server, local);
   const canCache = (opts.enabled ?? true) && macReviewCache() && localMediaFiles() && server.startsWith("/api/review/assets/");
-  const needCache = canCache && base.src === server;
   const cacheKey = `${server}\n${opts.bytes}\n${opts.checkOnly ? "1" : "0"}`;
   const [cached, setCached] = useState<{ key: string; src: string; status: ReviewCacheStatus; failed?: boolean }>();
+  // The library can finish verifying a new upload after streaming has started.
+  // Keep that stream attached during the check and save its position at the actual switch.
+  const active = cached?.key === cacheKey ? cached : undefined;
+  const picked = typeof local === "object" && local.selection;
+  const base = usePlayFrom(server, local, active || picked ? opts.onBeforeUpgrade : undefined);
+  const needCache = canCache && base.src === server;
   const [, setLoopbackOff] = useState(false);
   const upgradeRef = useRef(opts.onBeforeUpgrade);
   upgradeRef.current = opts.onBeforeUpgrade;
@@ -207,8 +238,33 @@ export function useReviewPlay(
   const videoRef = useRef(opts.video);
   videoRef.current = opts.video;
 
+  const player = useMemo(() => canCache ? cachePlayer(server) : undefined, [canCache, server]);
   useEffect(() => {
-    if (!needCache) return;
+    if (!player) return;
+    const release = () => void player.release(false);
+    window.addEventListener("pagehide", release);
+    return () => {
+      window.removeEventListener("pagehide", release);
+      release();
+    };
+  }, [player]);
+
+  // Keep downloading until the decoder accepts the selected file. An unreadable file
+  // must still be able to fall back to the stream.
+  const original = base.src?.startsWith("ctlocal:") ? fastLocalUrl(base.src) : undefined;
+  useEffect(() => {
+    const el = videoRef.current?.current;
+    if (!original || !player || !el) return;
+    const loaded = () => {
+      if (el.currentSrc === original) void player.release(true);
+    };
+    if (el.readyState >= 2) loaded();
+    el.addEventListener("loadeddata", loaded);
+    return () => el.removeEventListener("loadeddata", loaded);
+  }, [original, player]);
+
+  useEffect(() => {
+    if (!needCache || !player) return;
     let live = true;
     let timer = 0;
     let wasStreaming = false;
@@ -218,7 +274,7 @@ export function useReviewPlay(
     const keep = (next: { src: string; status: ReviewCacheStatus }) =>
       setCached((prev) => (prev?.key === cacheKey && prev.failed ? prev : { key: cacheKey, ...next }));
     const poll = async () => {
-      const ans = await requestReviewCache(server, opts.bytes, opts.checkOnly === true);
+      const ans = await player.request(opts.bytes, opts.checkOnly === true);
       if (!live) return;
       if (ans?.state === "ready") {
         errorRetries = 0;
@@ -296,22 +352,22 @@ export function useReviewPlay(
       ctl.abort();
       window.clearTimeout(timer);
     };
-  }, [needCache, cacheKey, server, opts.bytes, opts.checkOnly]);
+  }, [needCache, cacheKey, server, opts.bytes, opts.checkOnly, player]);
 
   // a loopback src that fails once (an older WebKit, say) plays from ctlocal:// for the rest of the page's life
   const offLoopback = (src: string | undefined) => {
-    if (!loopbackFailedOn(src)) return false;
+    const code = videoRef.current?.current?.error?.code;
+    // A decode or format failure belongs to this clip, not the Mac media server.
+    if (code === 3 || code === 4 || !loopbackFailedOn(src)) return false;
     setLoopbackOff(true);
     return true;
   };
-  if (base.src?.startsWith("ctlocal:")) {
-    const src = fastLocalUrl(base.src);
-    return { src, onError: () => offLoopback(src) || base.onError(), cacheStatus: { state: "local" } };
+  if (original) {
+    return { src: original, onError: () => {
+      if (!offLoopback(original)) base.onError();
+    }, cacheStatus: { state: "local" } };
   }
-  if (!needCache) {
-    return { src: base.src, onError: base.onError, cacheStatus: null };
-  }
-  const active = cached?.key === cacheKey ? cached : undefined;
+  if (!canCache) return { src: picked ? server : base.src, onError: base.onError, cacheStatus: null };
   const src = active?.src && fastLocalUrl(active.src);
   return {
     src,

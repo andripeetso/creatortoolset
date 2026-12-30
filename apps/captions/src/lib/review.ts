@@ -7,7 +7,7 @@ import type { SymbolicMeta } from "@contracts/closed-manifest";
 import { whenSaid } from "./when-said";
 import { localThumb } from "./local-thumbs";
 import { requestReviewPrefetch } from "./local-files";
-import { rememberOriginal, reviewOriginal } from "./review-original";
+import { originalPath, rememberUpload } from "./review-original";
 
 /** Review — Frame.io-style video review. Server: api/review.ts. */
 
@@ -31,7 +31,7 @@ export type StemSet = { groups: { key: string; label: string; mix: number }[]; f
 
 export interface ReviewVersion {
   versionId?: string;
-  quick?: string;
+  sha256?: string;
   localDeviceId?: string;
   n: number;
   name: string;
@@ -270,7 +270,7 @@ export function cacheWaiting(list: ReviewAsset[]): void {
   const items = list
     .filter((a) => a.approval.status === "needs_review")
     .map((a) => ({ a, v: a.versions.filter((v) => v.status === "ready" && !v.removed).at(-1) }))
-    .filter((x): x is { a: ReviewAsset; v: ReviewVersion } => !!x.v && !reviewOriginal(x.v))
+    .filter((x): x is { a: ReviewAsset; v: ReviewVersion } => !!x.v && !originalPath(x.v))
     .sort((x, y) => y.v.createdAt - x.v.createdAt)
     .slice(0, 12)
     .map(({ a, v }) => ({ target: mediaUrl(`/api/review/assets/${a.id}`, v, "play"), bytes: v.playBytes ?? v.bytes }));
@@ -315,7 +315,7 @@ export async function uploadReviewFile(
       : (plugged ? await tusRelayUpload<ReviewAsset>(file, fields, onProgress, sig, wsHeaders) : null) ??
         (await chunkedUpload<ReviewAsset>("/api/uploads/relay", "/api/uploads/relay", file, fields, onProgress, undefined, sig, undefined, wsHeaders));
   const uploaded = asset.versions.at(-1);
-  if (uploaded && uploaded.name === file.name) await rememberOriginal(file, uploaded).catch(() => undefined);
+  if (uploaded && uploaded.name === file.name) await rememberUpload(file, uploaded).catch(() => undefined);
   if (!timeline) return asset;
   sig?.throwIfAborted();
   const n = Math.max(...asset.versions.map((v) => v.n));

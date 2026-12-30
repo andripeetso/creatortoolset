@@ -504,7 +504,7 @@ describe("Review version actions", () => {
 });
 
 describe("Review playback speed keys (1/2/3) and stability", () => {
-  const mountPlayer = async (shown: ReviewView = view) => {
+  const mountPlayer = async (shown: ReviewView = view, url = "/review/a1") => {
     useAuth.setState({ me: { username: "owner", role: "admin", cloud: false, off: [] } as Me });
     h.view = shown;
     host = document.createElement("div");
@@ -512,7 +512,7 @@ describe("Review playback speed keys (1/2/3) and stability", () => {
     root = createRoot(host);
     await act(async () => {
       root!.render(
-        <MemoryRouter initialEntries={["/review/a1"]}>
+        <MemoryRouter initialEntries={[url]}>
           <Routes>
             <Route path="/review/:assetId" element={<ReviewAssetPage />} />
           </Routes>
@@ -741,7 +741,7 @@ describe("Review playback speed keys (1/2/3) and stability", () => {
     expect(video.playbackRate).toBe(3);
   });
 
-  it("keeps a Play click during the Mac cache lookup and resumes a stalled stream from disk", async () => {
+  it.each(["/review/a1", "/review/a1?c=note"])("keeps Play during the cache lookup and resumes a stalled stream from disk on %s", async (url) => {
     vi.useFakeTimers();
     const data = document.documentElement.dataset;
     data.macLocalFiles = "3";
@@ -751,17 +751,23 @@ describe("Review playback speed keys (1/2/3) and stability", () => {
       const lookup = new Promise((resolve) => { answer = resolve; });
       const postMessage = vi.fn().mockReturnValueOnce(lookup).mockResolvedValue({ state: "ready", path: "/r/.reviews/cut.mp4" });
       vi.stubGlobal("webkit", { messageHandlers: { mediaAccess: { postMessage } } });
-      const { video, playSpy } = await mountPlayer();
+      Element.prototype.scrollIntoView ??= () => {};
+      const comments = [{ id: "note", version: 1, t: 4, text: "note", author: "owner", createdAt: 1, mine: true }];
+      const { video, playSpy, pauseSpy } = await mountPlayer({ ...view, comments }, url);
       await act(async () => host!.querySelector<HTMLButtonElement>('button[title="Play (space)"]')!.click());
       expect(playSpy).not.toHaveBeenCalled();
       await act(async () => answer({ state: "downloading", received: 1, total: 4 }));
       expect(playSpy).toHaveBeenCalledOnce();
       expect(host!.textContent).toContain("Saving 25%");
-      let cur = 5;
+      expect(pauseSpy).not.toHaveBeenCalled();
+      let cur = 0;
       Object.defineProperties(video, {
         currentTime: { configurable: true, get: () => cur, set: (t) => { cur = t; } },
         readyState: { configurable: true, get: () => 4 },
       });
+      await act(async () => { video.dispatchEvent(new Event("loadedmetadata")); });
+      expect(cur).toBe(url.includes("?c=") ? 4 : 0);
+      cur = 5;
       await act(async () => { await vi.advanceTimersByTimeAsync(1050); });
       expect(video.src).toContain("/play");
       await act(async () => { video.dispatchEvent(new Event("waiting")); });

@@ -131,7 +131,7 @@ import { keyAction } from "@/lib/nle/keys";
 import { isPhoneHub } from "@/lib/mobile";
 import { webPlugins } from "@/plugins.gen";
 import { canReveal, revealReviewFile } from "./library/clip";
-import { captureReviewFiles, rememberOriginal, reviewOriginal, type ReviewOriginal } from "@/lib/review-original";
+import { captureReviewFiles, reconnectOriginal, reviewOriginal } from "@/lib/review-original";
 import { macImports } from "@/lib/thisMac";
 import { isLocalSrc, useReviewPlay } from "@/lib/play-here";
 import { localThumb } from "@/lib/local-thumbs";
@@ -304,23 +304,18 @@ function Review({
   const version = asset.versions.find((v) => v.n === n)!;
   const fps = version.fps;
   const video = useRef<HTMLVideoElement>(null);
-  const versionKey = `${asset.id}:${n}:${version.createdAt}`;
-  const upgradeResume = useRef<{ forKey: string; time: number; playing: boolean; rate: number } | null>(null);
+  const upgradeResume = useRef<{ time: number; playing: boolean } | null>(null);
   const [buffering, setBuffering] = useState(false);
-  useEffect(() => {
-    upgradeResume.current = null;
-    setBuffering(false);
-  }, [versionKey]);
   const localInput = useRef<HTMLInputElement>(null);
   const [checkingFile, setCheckingFile] = useState(false);
-  const [chosen, setChosen] = useState<ReviewOriginal>();
+  const [chosen, setChosen] = useState<Awaited<ReturnType<typeof reconnectOriginal>>>();
   const original = useMemo(() => chosen ?? reviewOriginal(version), [chosen, version]);
   const savePosition = () => {
     const el = video.current;
     if (!el) return;
     upgradeResume.current = {
-      forKey: versionKey, time: scrubTarget.current ?? pendingSeek.current ?? el.currentTime,
-      playing: !el.paused || scrubWasPlaying.current, rate: el.playbackRate,
+      time: scrubTarget.current ?? pendingSeek.current ?? el.currentTime,
+      playing: !el.paused || scrubWasPlaying.current,
     };
   };
   const play = useReviewPlay(
@@ -334,14 +329,11 @@ function Review({
     },
   );
   const chooseOriginal = async (file: File) => {
-    if (!version.quick || !version.versionId) return;
-    captureReviewFiles([file]);
     setCheckingFile(true);
-    const match = await rememberOriginal(file, version).catch(() => undefined);
+    const match = await reconnectOriginal(file, version).catch(() => undefined);
     if (!mounted.current) return;
     setCheckingFile(false);
     if (!match) return toast.error("Choose the original file for this version.");
-    savePosition();
     setChosen(match);
   };
   const player = useRef<HTMLDivElement>(null);
@@ -669,17 +661,6 @@ function Review({
     if (el.seeking) pendingSeek.current = to;
     else if (Math.abs(el.currentTime - to) > 0.005) el.currentTime = to;
   };
-  useEffect(() => {
-    pendingSeek.current = null;
-    scrubbingRef.current = false;
-    scrubWasPlaying.current = false;
-    transientPauseRef.current = false;
-    seekStartedAt.current = 0;
-    slowSeek.current = false;
-    clearSeekWatchdog();
-    lastVfc.current = 0;
-    setShuttle(0);
-  }, [versionKey]);
   useEffect(() => {
     slowSeek.current = false;
   }, [play.src]);
@@ -1042,12 +1023,14 @@ function Review({
 
   const arrived = useRef(false);
   useEffect(() => {
-    if (arrived.current || !play.src) return; // the player's src first: in the Mac app it waits for where the file is
+    // Queue the comment as soon as the player mounts. Waiting for the Mac lookup here
+    // would pause a newer Play click or replace a later comment the viewer picked.
+    if (arrived.current || !video.current) return;
     arrived.current = true;
     const c = threads.find((x) => x.id === focusId);
     if (c) focusComment(c);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once when play.src resolves
-  }, [play.src, focusId, view.comments]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once when the video mounts
+  }, [version.status, focusId, view.comments]);
 
   const patchComments = (fn: (list: ReviewComment[]) => ReviewComment[]) =>
     setView((v) => (v ? { ...v, comments: fn(v.comments) } : v));
@@ -1442,25 +1425,15 @@ function Review({
                     if (Number.isFinite(el.duration)) setDuration(el.duration);
                     syncVideoRate(el);
                     const saved = upgradeResume.current;
-                    if (saved) {
-                      upgradeResume.current = null;
-                      if (saved.forKey === versionKey) {
-                        // a seek made while the cached copy loaded (a drag, a click) is newer than the saved place
-                        const to = pendingSeek.current ?? saved.time;
-                        pendingSeek.current = null;
-                        if (to > 0 && (!Number.isFinite(el.duration) || to < el.duration)) {
-                          el.currentTime = to;
-                        }
-                        syncVideoRate(el);
-                        if (saved.playing) void el.play().catch(() => {});
-                        return;
-                      }
+                    upgradeResume.current = null;
+                    const to = pendingSeek.current ?? saved?.time;
+                    pendingSeek.current = null;
+                    if (to != null && Math.abs(el.currentTime - to) > 0.005 && (!Number.isFinite(el.duration) || to < el.duration)) {
+                      el.currentTime = to;
                     }
-                    const queued = pendingSeek.current;
-                    if (queued !== null) {
-                      pendingSeek.current = null;
-                      if (Math.abs(el.currentTime - queued) > 0.005) el.currentTime = queued;
-                    }
+                    if (saved?.playing) void el.play().catch(() => {
+                      if (el === video.current && el.paused) setPlaying(false);
+                    });
                   }}
                   onTimeUpdate={(e) => {
                     const el = e.currentTarget;
@@ -1614,7 +1587,7 @@ function Review({
               <span className="hidden text-zinc-600 sm:inline"> / {timecode(duration, fps)}</span>
             </span>
             {fps > 0 && <span className="ml-2 hidden text-xs text-zinc-600 sm:inline">{fps} fps</span>}
-            {manage && version.quick && version.versionId && macImports() && !isLocalSrc(play.src) && play.src && play.cacheStatus?.state !== "local" && (
+            {manage && version.sha256 && !version.playBytes && version.versionId && macImports() && !isLocalSrc(play.src) && play.src && play.cacheStatus?.state !== "local" && (
               <>
                 <button className="ml-2 text-xs text-zinc-400 hover:underline" disabled={checkingFile}
                   onClick={() => localInput.current?.click()}>

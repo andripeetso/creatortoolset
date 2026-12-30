@@ -1,10 +1,9 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { localMediaUrl } from "./local-files";
-import { quickPrint } from "./onMac";
 import { playFrom } from "./play-here";
 import { uploadReviewFile, type ReviewVersion } from "./review";
-import { captureReviewFiles, rememberOriginal, reviewOriginal } from "./review-original";
+import { captureReviewFiles, reconnectOriginal, reviewOriginal } from "./review-original";
 import { chunkedUpload } from "./uploads";
 
 vi.mock("./uploads", async (original) => ({
@@ -13,7 +12,7 @@ vi.mock("./uploads", async (original) => ({
 
 const path = "/Volumes/Footage/Cut.mp4";
 const file = new File(["abcd"], "Cut.mp4");
-const version = { versionId: "cut", bytes: 4, name: file.name } as ReviewVersion;
+const version = { versionId: "cut", sha256: "original", bytes: 4, name: file.name } as ReviewVersion;
 const postMessage = vi.fn();
 
 beforeEach(() => {
@@ -37,20 +36,41 @@ it.each([false, true])("uses the uploaded original after the next selection and 
   vi.stubGlobal("fetch", vi.fn(async () => Response.json({ active: "chunked" })));
   vi.mocked(chunkedUpload).mockResolvedValueOnce({ versions: [version] });
   await uploadReviewFile(file, () => {});
+  expect(reviewOriginal({ ...version, sha256: undefined })).toBeUndefined();
   const local = reviewOriginal({ ...version, n: 3 });
-  expect(local).toEqual({ path, bytes: 4, quick: await quickPrint(file) });
+  expect(local).toEqual({ path, bytes: 4, sha256: version.sha256 });
   expect(reviewOriginal({ ...version, versionId: undefined })).toBeUndefined();
   expect(reviewOriginal({ ...version, versionId: "other" })).toBeUndefined();
   const check = { said: async () => ({ states: { [path]: "here" as const }, disks: {} }), serves: async () => true, onFallback: vi.fn() };
-  postMessage.mockResolvedValueOnce({ prints: { [path]: await quickPrint(file) } });
+  postMessage.mockResolvedValueOnce({ hashes: { [path]: version.sha256 } });
   expect(await playFrom("/play", local, check)).toBe(localMediaUrl(path));
-  postMessage.mockResolvedValueOnce({ prints: { [path]: await quickPrint(new Blob(["abce"])) } });
+  postMessage.mockResolvedValueOnce({ hashes: { [path]: "other" } });
   expect(await playFrom("/play", local, check)).toBe("/play");
+});
+
+it("remembers a verified replacement path and retries it on each explicit selection", async () => {
+  const moved = { ...version, local: "/Volumes/Old/Cut.mp4" };
+  const pick = () => {
+    postMessage.mockResolvedValueOnce({ files: [{ name: file.name, path, size: 4 }] });
+    postMessage.mockResolvedValueOnce({ hashes: { [path]: version.sha256 } });
+    return reconnectOriginal(file, moved);
+  };
+  const first = await pick();
+  expect(first?.path).toBe(path);
+  expect(reviewOriginal(moved)).toEqual({ path, bytes: 4, sha256: version.sha256 });
+  expect((await pick())?.selection).not.toEqual(first?.selection);
 });
 
 it("rejects a different local file of the same size for an existing version", async () => {
   postMessage.mockResolvedValueOnce({ files: [{ name: file.name, path, size: 4 }] });
-  captureReviewFiles([file]);
-  expect(await rememberOriginal(file, { ...version, quick: await quickPrint(new Blob(["abce"])) })).toBeUndefined();
+  postMessage.mockResolvedValueOnce({ hashes: { [path]: "other" } });
+  expect(await reconnectOriginal(file, version)).toBeUndefined();
   expect(reviewOriginal(version)).toBeUndefined();
+});
+
+it("uses the compatible playback copy when Review converted the upload", async () => {
+  const converted = { ...version, playBytes: 3, local: path };
+  expect(await reconnectOriginal(file, converted)).toBeUndefined();
+  expect(reviewOriginal(converted)).toBeUndefined();
+  expect(postMessage).not.toHaveBeenCalled();
 });

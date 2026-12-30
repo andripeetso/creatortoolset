@@ -113,6 +113,37 @@ final class ReviewCacheTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: freshPart.path))
     }
 
+    func testOriginalCancelsOnlyItsOwnDownloadAfterLastPlayerLeaves() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let origin = URL(string: "https://studio.example.com")!
+        let target = "/api/review/assets/a1/v/1/play?c=1"
+        let started = expectation(description: "downloading")
+        let stopped = expectation(description: "cancelled")
+        StubReviewProtocol.reset { proto, _ in
+            proto.onStop = { stopped.fulfill() }
+            started.fulfill()
+        }
+        defer { StubReviewProtocol.reset(nil) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubReviewProtocol.self]
+        let cache = ReviewCache(configuration: config)
+        let a = UUID(), b = UUID()
+        func state(_ player: UUID? = nil, start: Bool = false) -> ReviewCache.Status {
+            cache.ensure(accountFolder: folder, origin: origin, target: target, expectedBytes: 100, cookies: [], checkOnly: !start, player: player)
+        }
+        XCTAssertEqual(state(a, start: true), .downloading(received: 0, total: 100))
+        wait(for: [started], timeout: 5)
+        XCTAssertEqual(state(b), .downloading(received: 0, total: 100))
+        cache.release(target: target, player: a, local: true)
+        cache.release(target: target + "2", player: b, local: true)
+        cache.release(target: target, player: UUID(), local: true)
+        XCTAssertEqual(state(), .downloading(received: 0, total: 100))
+        cache.release(target: target, player: b, local: false)
+        wait(for: [stopped], timeout: 5)
+        XCTAssertEqual(state(), .idle)
+    }
+
     func testSwitchingVideosMidDownloadCleansUpCancelledPartFile() throws {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("review-switch-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmp) }

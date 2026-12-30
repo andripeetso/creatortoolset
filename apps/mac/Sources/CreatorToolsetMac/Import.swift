@@ -46,7 +46,7 @@ enum ImportAsk: Equatable {
     case scan(String)
     case print([String])
     /// the whole files' SHA-256 (Blur faces: the key a blurred render links to its original on), by path
-    case hash([String])
+    case hash([String], review: Bool = false)
     case locate(folder: String?, files: [LocateFile])
     case make(in: String, names: [String])
     case thumb(path: String, max: Int)
@@ -80,7 +80,7 @@ func importAsk(_ ask: String) -> ImportAsk? {
         return files.count == list.count ? .copy(id: id, files: files, workspace: workspace) : nil
     case "scan": return (json["path"] as? String).map(ImportAsk.scan)
     case "print": return (json["paths"] as? [String]).map { ImportAsk.print(Array($0.prefix(5000))) }
-    case "hash": return (json["paths"] as? [String]).map { ImportAsk.hash(Array($0.prefix(100))) }
+    case "hash": return (json["paths"] as? [String]).map { ImportAsk.hash(Array($0.prefix(100)), review: json["review"] as? Bool == true) }
     case "make":
         guard let folder = json["in"] as? String, let names = json["names"] as? [String], names.count <= 10 else { return nil }
         return .make(in: (folder as NSString).expandingTildeInPath, names: names)
@@ -183,12 +183,12 @@ final class Imports: @unchecked Sendable {
                 for p in paths where Places.shared.reachable(p) && (Self.inside(p, granted) != nil || Self.isAssistantMedia(p, assistant)) { prints[p] = Self.quickPrint(p) }
                 main(["prints": prints])
             }
-        case .hash(let paths)?:
+        case .hash(let paths, let review)?:
             DispatchQueue.global(qos: .utility).async {
                 let granted = MediaFiles.granted(server: server, workspace: nil)
                 var hashes: [String: String] = [:]
                 for p in paths where Places.shared.reachable(p) && (Self.inside(p, granted) != nil || Self.isAssistantMedia(p, assistant)) {
-                    hashes[p] = try? LibraryCopyJob.sha256(of: URL(fileURLWithPath: p))
+                    hashes[p] = review ? Self.reviewHash(p) : (try? LibraryCopyJob.sha256(of: URL(fileURLWithPath: p)))
                 }
                 main(["hashes": hashes])
             }
@@ -600,6 +600,24 @@ final class Imports: @unchecked Sendable {
             if files.count >= max { break }
         }
         return ["files": files.sorted { ($0["path"] as? String ?? "") < ($1["path"] as? String ?? "") }]
+    }
+
+    // Reopening a verified film should cost one stat, even after relaunching. Read permission
+    // is checked by the caller on every request. An in-place edit changes ctime even if mtime is restored.
+    static func reviewHash(_ path: String, defaults: UserDefaults = .standard,
+                           read: (URL) throws -> String = LibraryCopyJob.sha256) -> String? {
+        func stamp() -> String? {
+            var f = stat()
+            guard stat(path, &f) == 0, (f.st_mode & S_IFMT) == S_IFREG else { return nil }
+            return "\(f.st_dev):\(f.st_ino):\(f.st_size):\(f.st_mtimespec.tv_sec):\(f.st_mtimespec.tv_nsec):\(f.st_ctimespec.tv_sec):\(f.st_ctimespec.tv_nsec)"
+        }
+        guard let before = stamp() else { return nil }
+        let key = "reviewHash." + LibraryCopyJob.hex(SHA256.hash(data: Data(path.utf8)))
+        if let saved = defaults.dictionary(forKey: key), saved["stamp"] as? String == before,
+           let hash = saved["hash"] as? String { return hash }
+        guard let hash = try? read(URL(fileURLWithPath: path)), stamp() == before else { return nil }
+        defaults.set(["stamp": before, "hash": hash], forKey: key)
+        return hash
     }
 
     /// SHA-256 over the size as decimal text, the first MiB, and the last MiB when the file is over 2 MiB: the page's

@@ -160,8 +160,9 @@ export async function requestReviewCache(
   target: string,
   bytes: number,
   checkOnly = false,
+  player?: string,
 ): Promise<ReviewCacheAnswer | null> {
-  const a = await askMac({ reviewCache: { target, bytes, ...(checkOnly ? { checkOnly: true } : {}) } });
+  const a = await askMac({ reviewCache: { target, bytes, player, ...(checkOnly ? { checkOnly: true } : {}) } });
   const state = typeof a?.state === "string" ? a.state : null;
   if (state === "ready" && typeof a?.path === "string" && a.path) return { state: "ready", path: a.path };
   if (state === "downloading") {
@@ -176,6 +177,11 @@ export async function requestReviewCache(
   }
   if (state === "error") return { state: "error", ...(typeof a?.error === "string" ? { error: a.error } : {}) };
   return null;
+}
+
+/** A separate message lets older Mac apps ignore releases without starting a new download. */
+export function releaseReviewCache(target: string, player: string, local: boolean) {
+  void askMac({ reviewRelease: { target, player, local } });
 }
 
 let own: { key: string; at: number; p: Promise<boolean> } | null = null;

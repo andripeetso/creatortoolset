@@ -1499,6 +1499,8 @@ async function mirror(id: string): Promise<void> {
     d.exec("ROLLBACK");
     throw e;
   }
+  // Large uploads can be playable before the library finishes reading the file.
+  if (live && added.some((a) => a.sha256)) announceSoon(m.owner, "review");
 }
 
 /** toLibrary for each id in turn; a library error is logged, never Review's answer. */
@@ -1830,7 +1832,15 @@ function applySharePatch(cur: Share | undefined, patch: PreparedSharePatch): { s
 const isAuthor = (v: Viewer, cm: Comment) =>
   (!!v.user && cm.user === v.user) || (!!v.guestKey && cm.guestKey === v.guestKey);
 
-function publicAsset(m: Meta, manage: boolean, download = manage || !!m.share?.download, prints?: Map<string, string>) {
+// Detail and its updates use the same full-file hashes. List rows and share links never need them.
+function playerAsset(m: Meta, manage: boolean, download = manage || !!m.share?.download) {
+  if (!manage) return publicAsset(m, false, download);
+  const rows = libraryDb().prepare("SELECT id, sha256 FROM output_versions WHERE asset_id = ? AND sha256 != ''")
+    .all(m.id) as { id: string; sha256: string }[];
+  return publicAsset(m, true, download, new Map(rows.map((row) => [row.id, row.sha256])));
+}
+
+function publicAsset(m: Meta, manage: boolean, download = manage || !!m.share?.download, hashes?: Map<string, string>) {
   return {
     id: m.id,
     name: m.name,
@@ -1840,7 +1850,7 @@ function publicAsset(m: Meta, manage: boolean, download = manage || !!m.share?.d
     lockedAt: m.lockedAt ?? null,
     versions: m.versions.map((v) => ({
       n: v.n,
-      ...(manage && v.versionId ? { versionId: v.versionId, quick: prints?.get(v.versionId) } : {}),
+      ...(manage && v.versionId ? { versionId: v.versionId, sha256: hashes?.get(v.versionId) } : {}),
       name: v.name,
       duration: v.duration,
       fps: v.fps,
@@ -2983,7 +2993,7 @@ reviewApp.patch("/assets/:id", async (c) => {
   if (oldToken) await rm(linkPath(oldToken), { force: true });
   if (meta.share) await writeFile(linkPath(meta.share.token), meta.id);
   if (name) await syncLibrary(meta.id);
-  return c.json(publicAsset(meta, true));
+  return c.json(playerAsset(meta, true));
 });
 
 // POST /api/review/:id/stop → { ok }: the video's versions being processed end now as Stopped; the uploaded files stay
@@ -4078,12 +4088,8 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
         announce(m.owner, "review", null, undefined, await workspaceOfVideo(m));
       }
     }
-    // Only the manager's player needs the existing library fingerprints to match a local copy.
-    const prints = v.manage && base === "/assets/:id"
-      ? libraryDb().prepare("SELECT id, quick FROM output_versions WHERE asset_id = ? AND quick IS NOT NULL").all(v.meta.id) as { id: string; quick: string }[]
-      : [];
     const view = {
-      asset: publicAsset(v.meta, v.manage, v.download, new Map(prints.map((p) => [p.id, p.quick]))),
+      asset: playerAsset(v.meta, v.manage, v.download),
       comments: comments.map((cm) => publicComment(v, cm)),
       manage: v.manage,
       user: v.user ?? null,
@@ -4478,6 +4484,6 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     const finals = status === "approved" && v.manage && newest && !newest.next && (!owner || mayUse(owner, "media"))
       ? await versionToFinals(meta, newest).catch((e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }))
       : undefined;
-    return c.json({ ...publicAsset(meta, v.manage, v.download), ...(finals ? { finals: "error" in finals ? { error: finals.error } : finals } : {}) });
+    return c.json({ ...playerAsset(meta, v.manage, v.download), ...(finals ? { finals: "error" in finals ? { error: finals.error } : finals } : {}) });
   });
 }
