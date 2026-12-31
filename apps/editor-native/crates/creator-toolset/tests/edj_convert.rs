@@ -19,6 +19,34 @@ use filmcraft_creator_toolset::{
 const EDJ_FIXTURE: &str = include_str!("../../../../captions/contracts/edj.fixture.json");
 
 #[test]
+fn program_monitor_fits_draft_footage_before_zoom_and_rotation() {
+    let draft: DraftTimeline = serde_json::from_value(json!({
+        "name": "Portrait", "width": 1080, "height": 1920, "fps": 30,
+        "sources": { "portrait": { "w": 2160, "h": 3840 }, "wide": { "w": 3840, "h": 2160 } },
+        "tracks": { "V1": { "items": [
+            { "src": "portrait", "rec": 0, "in": 0, "len": 30 },
+            { "src": "portrait", "rec": 30, "in": 0, "len": 30, "zoom": 1.15 },
+            { "src": "wide", "rec": 60, "in": 0, "len": 30, "rot": 90 },
+            { "src": "wide", "rec": 90, "in": 0, "len": 30, "rot": 90, "zoom": 16.0 / 9.0 }
+        ] } }
+    }))
+    .unwrap();
+    let edj = draft_to_edj(&draft);
+    let (project, id) = edj_to_project_with_seq(&edj, &BTreeMap::new(), "portrait").unwrap();
+    let seq = project.sequence(id).unwrap();
+    for (index, zoom) in [1.0, 1.15, 0.5625, 1.0].into_iter().enumerate() {
+        let clip = &seq.video_tracks[0].items[index];
+        let size = project.source_size(clip.item).unwrap();
+        let matrix = filmcraft_render::motion_matrix(seq, clip, size, project.source_par(clip.item), Tick::ZERO);
+        let bounds = matrix.bounds(&filmcraft_geom::Rect::new(0.0, 0.0, size.0.into(), size.1.into()));
+        assert!((bounds.w - 1080.0 * zoom).abs() < 0.01 && (bounds.h - 1920.0 * zoom).abs() < 0.01, "clip {index}: {bounds:?}");
+        assert!((bounds.x + bounds.w / 2.0 - 540.0).abs() < 0.01 && (bounds.y + bounds.h / 2.0 - 960.0).abs() < 0.01);
+    }
+    let saved = project_to_edj(&project, id, Some(&edj)).unwrap();
+    assert_eq!(saved.tracks["V1"].items, edj.tracks["V1"].items);
+}
+
+#[test]
 fn golden_fixture_serde_lossless_roundtrip() {
     let parsed: EdjTimeline = serde_json::from_str(EDJ_FIXTURE).expect("parse edj.fixture.json");
     assert_eq!(parsed.edj_version, Some(2));
@@ -508,7 +536,8 @@ fn assert_mutated_edj(exported: &EdjTimeline) {
     assert_eq!(v1[0].in_frame, 220.0);
     assert_eq!(v1[0].speed, Some(2.0));
     assert_eq!(v1[0].enabled, Some(false));
-    assert_eq!(v1[0].zoom, Some(1.5));
+    // A 150% fitted scale for a 16:9 source on 9:16 V1 is 1.5 × (9/16)² in cover units.
+    assert!((v1[0].zoom.unwrap() * (16.0_f64 / 9.0).powi(2) - 1.5).abs() < 2e-6);
     assert_eq!(v1[0].pan, Some(60.0)); // 600 - 1080/2
     assert_eq!(v1[0].tilt, Some(60.0)); // 1920/2 - 900
     assert_eq!(v1[0].rot, Some(15.0));

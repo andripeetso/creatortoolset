@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use crate::edj::{
     EdjCaptions, EdjCrop, EdjGrade, EdjItem, EdjKey, EdjLink, EdjMarker, EdjSource, EdjTimeline, EdjTimelineHeader, EdjTrack, EdjTransition, KeyEase, KeyProp,
-    TransAlign, TransType, is_video_track, round3, track_number, trans_span,
+    TransAlign, TransType, cover_zoom, is_video_track, round3, round6, track_covers_frame, track_number, trans_span,
 };
 use crate::relink::{LOCAL_PREFIX, referenced_sources};
 
@@ -204,6 +204,7 @@ struct EdjClipSidecar {
     orig_gain_db: f64,
     orig_link: Option<u64>,
     orig_scale: f64,
+    /// Motion scale includes the track's cover zoom and any shake margin. Undo both on edits.
     #[serde(default = "default_scale_overscan")]
     orig_scale_overscan: f64,
     orig_pos: [f64; 2],
@@ -773,9 +774,9 @@ fn build_track_item(
         .map(edj_color_to_label)
         .unwrap_or(if kind == TrackKind::Audio { Label::Caribbean } else { Label::Iris });
 
-    let (mut effects, orig_scale, orig_scale_overscan, orig_pos, orig_rot, orig_opacity, orig_blend, scale_to_frame) = match kind {
-        TrackKind::Video => build_video_effects(edj, it, src_fps, speed),
-        TrackKind::Audio => (build_audio_effects(edj, it, src_fps, speed), 100.0, 1.0, [0.0, 0.0], 0.0, 100.0, 0, false),
+    let (mut effects, orig_scale, orig_scale_overscan, orig_pos, orig_rot, orig_opacity, orig_blend) = match kind {
+        TrackKind::Video => build_video_effects(edj, tid, it, src_fps, speed),
+        TrackKind::Audio => (build_audio_effects(edj, it, src_fps, speed), 100.0, 1.0, [0.0, 0.0], 0.0, 100.0, 0),
     };
     if kind == TrackKind::Video && !it.graphic_layers.is_empty() {
         effects.extend(it.graphic_layers.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).cloned());
@@ -829,7 +830,8 @@ fn build_track_item(
         markers: Vec::new(),
         gain_db: total_gain_db,
         frame_hold: if freeze { Some(source_in) } else { None },
-        scale_to_frame,
+        // The draft renderer fits the unrotated source before applying zoom and rotation.
+        scale_to_frame: kind == TrackKind::Video,
         essential: None,
         multicam: None,
         time_interpolation: filmcraft_project::TimeInterpolation::default(),
@@ -951,53 +953,24 @@ fn apply_fade_keyframes(
     param.keyframes.dedup_by(|a, b| a.time == b.time);
 }
 
-fn resolve_frame_mode_scale(
-    edj: &EdjTimeline,
-    it: &EdjItem,
-    frame_mode: Option<&str>,
-    w: f64,
-    h: f64,
-) -> (f64, bool) {
-    let mut scale_to_frame = false;
-    let mut scale = it.zoom.unwrap_or(1.0) * 100.0;
-    if it.zoom.is_none()
-        && let Some(mode) = frame_mode
-    {
-        match mode {
-            "fit" | "blur" => scale_to_frame = true,
-            "fill" => {
-                if let Some(src) = edj.sources.get(&it.src)
-                    && let (Some(sw), Some(sh)) = (src.w.filter(|&v| v > 0), src.h.filter(|&v| v > 0))
-                {
-                    let rw = w / f64::from(sw);
-                    let rh = h / f64::from(sh);
-                    let ratio = rw.max(rh) / rw.min(rh);
-                    if (ratio - 1.0).abs() > 1e-3 {
-                        scale = round3(ratio * 100.0);
-                    }
-                }
-            }
-            "inset" => scale = 75.0,
-            _ => {}
-        }
-    }
-    (scale, scale_to_frame)
-}
-
-fn build_video_effects(
-    edj: &EdjTimeline,
-    it: &EdjItem,
-    src_fps: f64,
-    speed: f64,
-) -> (Vec<EffectInstance>, f64, f64, [f64; 2], f64, f64, u32, bool) {
+fn build_video_effects(edj: &EdjTimeline, tid: &str, it: &EdjItem, src_fps: f64, speed: f64) -> (Vec<EffectInstance>, f64, f64, [f64; 2], f64, f64, u32) {
     let mut effects = effect::intrinsic_video();
     let seq_fps = edj.fps();
     let w = f64::from(edj.width());
     let h = f64::from(edj.height());
     let frame_mode = it.extra.get("frame").and_then(Value::as_str);
 
-    // Bridge plan framing ("fill" / "fit" / "blur" / "letterbox" / "inset")
-    let (scale, scale_to_frame) = resolve_frame_mode_scale(edj, it, frame_mode, w, h);
+    // Undo draft_to_edj's track conversion for the static zoom. Zoom keys already use fitted units.
+    let cover = cover_zoom(edj.sources.get(&it.src), edj.width(), edj.height());
+    let base = if track_covers_frame(tid) { cover } else { 1.0 };
+    let zoom = match (it.zoom, frame_mode) {
+        (Some(zoom), _) => zoom * base,
+        (None, Some("fit" | "blur" | "letterbox")) => 1.0,
+        (None, Some("fill")) => cover,
+        (None, Some("inset")) => 0.75,
+        (None, _) => base,
+    };
+    let scale = zoom * 100.0;
 
     let pos_x = w / 2.0 + it.pan.unwrap_or(0.0);
     let pos_y = h / 2.0 - it.tilt.unwrap_or(0.0);
@@ -1118,7 +1091,7 @@ fn build_video_effects(
         .and_then(|p| p.value.as_f64())
         .unwrap_or(scale);
 
-    (effects, effective_scale, scale_overscan, [pos_x, pos_y], rot, opacity, blend_choice, scale_to_frame)
+    (effects, effective_scale, base * scale_overscan, [pos_x, pos_y], rot, opacity, blend_choice)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2034,11 +2007,8 @@ fn set_or_prune_key_prop(item: &mut EdjItem, prop: KeyProp, keys: Vec<EdjKey>) {
 }
 
 fn scale_to_edj_zoom(scale: f64, overscan: f64, item: &EdjItem) -> Option<f64> {
-    let z = round3(scale / (100.0 * sanitize_scale_overscan(overscan)));
-    let framing_uses_none = matches!(
-        item.extra.get("frame").and_then(Value::as_str),
-        Some("inset" | "fill")
-    );
+    let z = round6(scale / (100.0 * sanitize_scale_overscan(overscan)));
+    let framing_uses_none = matches!(item.extra.get("frame").and_then(Value::as_str), Some("inset" | "fill" | "fit" | "blur" | "letterbox"));
     if !framing_uses_none && (z - 1.0).abs() < 1e-6 { None } else { Some(z) }
 }
 
@@ -2540,6 +2510,8 @@ mod tests {
     #[test]
     fn shake_fx_roundtrip_is_idempotent_without_zoom_compounding() {
         let mut tl = base_timeline();
+        // A wide source on V1 covers the portrait sequence before the shake margin.
+        let cover = (1920.0_f64 / 1080.0).powi(2);
         let mut c0 = EdjItem::new("a", 0, 90, 0.0);
         c0.extra.insert(
             "fx".to_string(),
@@ -2573,8 +2545,8 @@ mod tests {
                 .value
                 .as_f64()
                 .unwrap();
-            assert!((s0 - 110.0).abs() < 1e-4, "round {round}: clip 0 scale compounded to {s0}");
-            assert!((s1 - 141.25).abs() < 1e-4, "round {round}: clip 1 scale compounded to {s1}");
+            assert_eq!(s0, round3(110.0 * cover), "round {round}: clip 0 scale compounded");
+            assert_eq!(s1, round3(141.25 * cover), "round {round}: clip 1 scale compounded");
 
             let saved = project_to_edj(&project, seq_id, Some(&cur)).unwrap();
             assert_eq!(saved.tracks["V1"].items[0].zoom, None, "round {round}: clip 0 base zoom drifted");
@@ -2588,12 +2560,8 @@ mod tests {
         let (mut project, seq_id) = edj_to_project_with_seq(&cur, &BTreeMap::new(), "shake-edit").unwrap();
         if let Some(ItemKind::Sequence(seq_arc)) = project.item_mut(seq_id).map(|i| &mut i.kind) {
             let seq = Arc::make_mut(seq_arc);
-            seq.video_tracks[0].items[0]
-                .effect_mut("motion")
-                .unwrap()
-                .param_mut("scale")
-                .unwrap()
-                .value = ParamValue::Float(132.0); // 1.2 base zoom * 1.1 shake overscan
+            let motion = seq.video_tracks[0].items[0].effect_mut("motion").unwrap();
+            motion.param_mut("scale").unwrap().value = ParamValue::Float(132.0 * cover); // 1.2 base zoom * 1.1 shake overscan
         }
         let saved_after_edit = project_to_edj(&project, seq_id, Some(&cur)).unwrap();
         assert_eq!(saved_after_edit.tracks["V1"].items[0].zoom, Some(1.2));
@@ -2613,7 +2581,7 @@ mod tests {
             .value
             .as_f64()
             .unwrap();
-        assert!((reloaded_scale - 132.0).abs() < 1e-4, "reloaded scale was {reloaded_scale}");
+        assert_eq!(reloaded_scale, round3(132.0 * cover));
         let resaved = project_to_edj(&reloaded, reloaded_seq, Some(&saved_after_edit)).unwrap();
         assert_eq!(resaved.tracks["V1"].items[0].zoom, Some(1.2));
     }

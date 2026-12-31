@@ -3005,6 +3005,7 @@ dependencies = [
  "filmcraft-geom",
  "filmcraft-media",
  "filmcraft-project",
+ "filmcraft-render",
  "filmcraft-time",
  "serde",
  "serde_json",

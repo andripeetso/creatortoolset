@@ -1159,10 +1159,8 @@ pub struct DraftMarker {
     pub extra: BTreeMap<String, Value>,
 }
 
-fn cover_fit_ratio(track: &str, src: Option<&EdjSource>, w_tl: u32, h_tl: u32) -> f64 {
-    if !is_video_track(track) || !track_covers_frame(track) {
-        return 1.0;
-    }
+/// Zoom needed to cover the frame, relative to the whole source fitted inside it.
+pub(crate) fn cover_zoom(src: Option<&EdjSource>, w_tl: u32, h_tl: u32) -> f64 {
     let Some(s) = src else { return 1.0 };
     let (sw, sh) = (s.w.unwrap_or(0) as f64, s.h.unwrap_or(0) as f64);
     if !(sw > 0.0 && sh > 0.0 && w_tl > 0 && h_tl > 0) {
@@ -1170,7 +1168,7 @@ fn cover_fit_ratio(track: &str, src: Option<&EdjSource>, w_tl: u32, h_tl: u32) -
     }
     let rw = f64::from(w_tl) / sw;
     let rh = f64::from(h_tl) / sh;
-    rw.min(rh) / rw.max(rh)
+    rw.max(rh) / rw.min(rh)
 }
 
 /// Convert a Creator Toolset server Draft `Timeline` into an editable [`EdjTimeline`] (`draft.ts` `toNle`).
@@ -1182,8 +1180,8 @@ pub fn draft_to_edj(draft: &DraftTimeline) -> EdjTimeline {
             if let Some(gdb) = it.extra.remove("gainDb").and_then(|v| v.as_f64()) {
                 it.gain_db = Some(gdb);
             }
-            let r = cover_fit_ratio(tid, draft.sources.get(&it.src), draft.width, draft.height);
-            let zoom = it.zoom.unwrap_or(1.0) * r;
+            let base = if track_covers_frame(tid) { cover_zoom(draft.sources.get(&it.src), draft.width, draft.height) } else { 1.0 };
+            let zoom = it.zoom.unwrap_or(1.0) / base;
             it.zoom = if (zoom - 1.0).abs() < 1e-9 { None } else { Some(zoom) };
         }
         tracks.insert(tid.clone(), out_tr);
