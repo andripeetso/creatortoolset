@@ -1,5 +1,11 @@
 # AGENTS.md
 
+## Permanent Cloud deployment rule
+
+Never connect to a game server for Creator Toolset work, through any alias or address. For the maintainers' Cloud service, read `~/.config/creator-toolset/DEPLOY.md` before connecting. Use only the private Helsinki deployment helper. It checks the SSH destination before connecting and asserts the remote hostname at the start of every command. If the policy or helper is missing or the host differs, stop. Never substitute the self-host installer or an old deployment script.
+
+## Repository guide
+
 Guide for coding agents and contributors working in this repository. Keep it short and true: when a rule here stops being true, update it in the same change.
 
 ## What this is
