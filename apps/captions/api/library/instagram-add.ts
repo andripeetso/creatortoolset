@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import type { AuthVars } from "../auth";
 import { keepFetched, removeFile, useFile } from "../assistant-files";
-import { InstagramRefused, loginState, mayUseInstagram, readPost, signOut, startSignIn } from "../lib/instagram/session";
+import { canOpenChrome, InstagramRefused, loginState, mayUseInstagram, readPost, signInWithCookies, signOut, startSignIn } from "../lib/instagram/session";
 
 /**
  * Media Library → Add from Instagram: a post or reel by its link, read with the person's own Instagram sign-in
@@ -9,30 +9,40 @@ import { InstagramRefused, loginState, mayUseInstagram, readPost, signOut, start
  */
 export const instagramAddApp = new Hono<{ Variables: AuthVars }>();
 
-const NOT_MINE = "Only this Mac's owner can add from Instagram";
+const NOT_ALLOWED = "Sign in with a write-enabled account to add from Instagram";
 
 instagramAddApp.get("/instagram/login", (c) => {
   const u = c.get("user");
-  return c.json({ ...loginState(u.username), allowed: mayUseInstagram(u) });
+  return c.json({ ...loginState(u.username, u), allowed: mayUseInstagram(u) });
 });
 
-instagramAddApp.post("/instagram/login", (c) => {
+instagramAddApp.post("/instagram/login", async (c) => {
   const u = c.get("user");
-  if (!mayUseInstagram(u)) return c.json({ error: NOT_MINE }, 403);
+  if (!mayUseInstagram(u)) return c.json({ error: NOT_ALLOWED }, 403);
+  const b = (await c.req.json().catch(() => null)) as { cookies?: unknown } | null;
+  if (typeof b?.cookies === "string" && b.cookies.trim()) {
+    try {
+      signInWithCookies(u.username, b.cookies);
+      return c.json({ ...loginState(u.username, u), allowed: true });
+    } catch (e) {
+      return c.json({ error: e instanceof Error ? e.message : String(e) }, e instanceof InstagramRefused ? 400 : 500);
+    }
+  }
+  if (!canOpenChrome(u)) return c.json({ error: "Paste the sessionid cookie from a signed-in browser" }, 400);
   startSignIn(u.username);
-  return c.json(loginState(u.username));
+  return c.json({ ...loginState(u.username, u), allowed: true });
 });
 
 instagramAddApp.delete("/instagram/login", (c) => {
   const u = c.get("user");
-  if (!mayUseInstagram(u)) return c.json({ error: NOT_MINE }, 403);
+  if (!mayUseInstagram(u)) return c.json({ error: NOT_ALLOWED }, 403);
   signOut(u.username);
-  return c.json(loginState(u.username));
+  return c.json({ ...loginState(u.username, u), allowed: true });
 });
 
 instagramAddApp.post("/instagram/add", async (c) => {
   const u = c.get("user");
-  if (!mayUseInstagram(u)) return c.json({ error: NOT_MINE }, 403);
+  if (!mayUseInstagram(u)) return c.json({ error: NOT_ALLOWED }, 403);
   const b = (await c.req.json().catch(() => null)) as { link?: unknown } | null;
   try {
     const post = await readPost(u.username, typeof b?.link === "string" ? b.link : "");

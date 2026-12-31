@@ -14,12 +14,15 @@ import { convertColour, flatStats, isFlat, rangeOf } from "./plugin";
  */
 const TABLES: Record<Profile, [number, number][]> = {
   slog3: [[0, 95], [0.18, 420], [0.9, 598]],
+  slog3_sgamut3: [[0, 95], [0.18, 420], [0.9, 598]],
   flog: [[0, 95], [0.18, 470], [0.9, 705]],
   flog2: [[0, 95], [0.18, 400], [0.9, 570]],
   vlog: [[0, 128], [0.18, 433], [0.9, 602]],
   applelog: [[0, 154], [0.18, 500], [0.9, 697], [12, 1023]],
+  clog: [[0, 128], [0.2, 351], [1, 614]].map(([x, cv]) => [x! * 0.9, cv!]),
   clog2: [[0, 95], [0.2, 407], [1, 575], [8, 797], [16, 871], [64, 1020]].map(([x, cv]) => [x! * 0.9, cv!]),
   clog3: [[0, 128], [0.2, 351], [1, 577], [8, 908], [16, 1020]].map(([x, cv]) => [x! * 0.9, cv!]),
+  dlog: [[0, 95], [0.18, 408], [0.9, 586]],
 };
 const near = (a: number[][], b: number[][], d: number) => a.flat().forEach((v, i) => expect(Math.abs(v - b.flat()[i]!)).toBeLessThan(d));
 
@@ -94,10 +97,11 @@ function fuji(mode: number): Buffer {
 }
 
 describe("what the file says", () => {
-  it("Sony: S-Log3 with S-Gamut3.Cine is S-Log3, rec709 is normal, another log is named", () => {
+  it("Sony: S-Log3 with S-Gamut3.Cine or S-Gamut3 resolves to its profile, rec709 is normal, another log is named", () => {
     expect(readTag(Buffer.from(SONY_SLOG3))).toEqual({ log: "slog3" });
     expect(readTag(Buffer.from(SONY_709))).toEqual({ normal: true });
-    expect(readTag(Buffer.from(SONY_SLOG3.replace("s-gamut3-cine", "s-gamut3")))).toEqual({ other: "s-log3-cine with s-gamut3 colour primaries" });
+    expect(readTag(Buffer.from(SONY_SLOG3.replace("s-gamut3-cine", "s-gamut3")))).toEqual({ log: "slog3_sgamut3" });
+    expect(readTag(Buffer.from(SONY_SLOG3.replace("s-log3-cine", "s-log2")))).toEqual({ other: "s-log2 with s-gamut3-cine colour primaries" });
   });
   it("Fujifilm: video mode 0x10 is F-Log, 0x30 F-Log2, 0 and HLG normal", () => {
     expect(readTag(fuji(0x10))).toEqual({ log: "flog" });

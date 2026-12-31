@@ -85,6 +85,7 @@ export const addEditStep = (folder: string) => send<{ folder: string }>(`/api/ed
 export const listLuts = () => send<CameraLut[]>("/api/edit-steps/luts");
 export const renameLut = (id: string, name: string) => send<CameraLut[]>(`/api/edit-steps/luts/${id}`, "PUT", { name });
 export const deleteLut = (id: string) => send<CameraLut[]>(`/api/edit-steps/luts/${id}`, "DELETE");
+export const addCameraProfileLut = (profile: string) => send<CameraLut[]>(`/api/edit-steps/luts/profiles/${encodeURIComponent(profile)}`, "POST");
 export async function addLut(file: File): Promise<CameraLut[]> {
   const form = new FormData();
   form.append("file", file);

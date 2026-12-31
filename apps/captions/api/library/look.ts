@@ -6,7 +6,7 @@ import type { IndexShot } from "../../contracts/edit-plan";
 import { LOOK_LEVELS, STRETCH_TAGS, STRETCH_TEXT_MAX, type CameraMove, type LookLevel } from "../../contracts/library";
 import type { InferenceSession } from "onnxruntime-node";
 import { ffmpegCommand } from "../ffmpeg-runtime";
-import { cutModel, cutsFromModel, modelWindows, TH, TW } from "./cuts";
+import { cutModel, cutsFromModel, DOVER_FPS, DOVER_IN, doverModel, doverWindows, modelWindows, TH, TW } from "./cuts";
 import { parseJsonObject } from "../lib/instagram/vision";
 import { ffmpegSlot, ffmpegTo, jobSignal, runMediaTool, trackProcess } from "./media/run";
 
@@ -84,6 +84,8 @@ export interface PictureRead {
   shift?: Float32Array;
   zoom?: Float32Array;
   blur?: Float32Array;
+  /** DOVER-Mobile perceptual video-quality scores (0..1) at DOVER_FPS a second, when the ONNX model is installed */
+  dover?: Float32Array;
   /** the frames where a new shot starts, when the cut model found them (cuts.ts); else cutsOf finds them */
   cuts?: number[];
   /** the cut model's odds of each frame (cuts.ts), with `cuts`: what a computer sends as PictureSignal one and many */
@@ -173,11 +175,11 @@ export async function readPicture(src: string, fps: number, signal?: AbortSignal
   return ffmpegSlot(
     async () => {
       sig?.throwIfAborted();
-      const model = await cutModel();
+      const [model, dover] = await Promise.all([cutModel(), doverModel()]);
       try {
-        return await readFrames(src, rate, L, size, model, sig, span);
+        return await readFrames(src, rate, L, size, model, dover, sig, span);
       } finally {
-        await model?.release();
+        await Promise.all([model?.release(), dover?.release()]);
       }
     },
     false,
@@ -185,7 +187,16 @@ export async function readPicture(src: string, fps: number, signal?: AbortSignal
   );
 }
 
-function readFrames(src: string, rate: number, L: number, size: number, model: InferenceSession | null, signal?: AbortSignal, span?: { a: number; b: number }): Promise<PictureRead> {
+function readFrames(
+  src: string,
+  rate: number,
+  L: number,
+  size: number,
+  model: InferenceSession | null,
+  dover: InferenceSession | null,
+  signal?: AbortSignal,
+  span?: { a: number; b: number },
+): Promise<PictureRead> {
   const abortReason = () => signal?.reason ?? Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
   if (signal?.aborted) {
     return Promise.reject(abortReason());
@@ -196,21 +207,29 @@ function readFrames(src: string, rate: number, L: number, size: number, model: I
       return;
     }
     const sharp = `scale='if(gte(iw,ih),${SHARP_W},-2)':'if(gte(iw,ih),-2,${SHARP_W})':flags=area,format=gray`;
+    const splits = ["[a]", "[b]", "[c]", ...(model ? ["[d]"] : []), ...(dover ? ["[e]"] : [])];
     const toModel = model ? `;[d]scale=${TW}:${TH},format=rgb24[o4]` : "";
+    const toDover = dover ? `;[e]fps=${DOVER_FPS},scale=${DOVER_IN}:${DOVER_IN}:flags=bicubic,format=rgb24[o5]` : "";
+    const extraMaps = [
+      ...(model ? ["-map", "[o4]", "-f", "rawvideo", "pipe:5"] : []),
+      ...(dover ? ["-map", "[o5]", "-f", "rawvideo", `pipe:${model ? 6 : 5}`] : []),
+    ];
+    const extraStdio = [...(model ? (["pipe"] as const) : []), ...(dover ? (["pipe"] as const) : [])];
     const p = trackProcess(
       spawn(
         ffmpegCommand(),
         [
           ...["-hide_banner", "-loglevel", "error", "-nostdin", ...(span ? ["-ss", String(span.a), "-t", String(Math.max(0.1, span.b - span.a))] : []), "-i", src, "-an", "-sn"],
-          ...["-filter_complex", `[0:v]fps=${rate},split=${model ? 4 : 3}[a][b][c]${model ? "[d]" : ""};[a]scale=${FW}:${FH}:flags=area,format=rgb24[o1];[b]scale=${SW}:${SH}:flags=area,format=gray[o2];[c]fps=${SHARP_FPS},${sharp}[o3]${toModel}`],
+          ...["-filter_complex", `[0:v]fps=${rate},split=${splits.length}${splits.join("")};[a]scale=${FW}:${FH}:flags=area,format=rgb24[o1];[b]scale=${SW}:${SH}:flags=area,format=gray[o2];[c]fps=${SHARP_FPS},${sharp}[o3]${toModel}${toDover}`],
           ...["-map", "[o1]", "-f", "rawvideo", "pipe:1", "-map", "[o2]", "-f", "rawvideo", "pipe:3", "-map", "[o3]", "-c:v", "pgm", "-f", "image2pipe", "pipe:4"],
-          ...(model ? ["-map", "[o4]", "-f", "rawvideo", "pipe:5"] : []),
+          ...extraMaps,
         ],
-        { stdio: ["ignore", "pipe", "pipe", "pipe", "pipe", ...(model ? (["pipe"] as const) : [])] },
+        { stdio: ["ignore", "pipe", "pipe", "pipe", "pipe", ...extraStdio] },
       ),
     );
     // the cut model's frames, run as they come (a window each 50 frames)
     const windows = model ? modelWindows(model) : null;
+    const doverWin = dover ? doverWindows(dover) : null;
     let settled = false;
     let stopping = false;
     let aborted = false;
@@ -248,6 +267,15 @@ function readFrames(src: string, rate: number, L: number, size: number, model: I
         const F = TW * TH * 3;
         for (; tiny.length >= F; tiny = tiny.subarray(F)) windows.push(Buffer.from(tiny.subarray(0, F)));
         tiny = Buffer.from(tiny);
+      });
+    let doverBuf: Buffer = Buffer.alloc(0);
+    if (doverWin)
+      ((p.stdio as readonly unknown[])[model ? 6 : 5] as NodeJS.ReadableStream).on("data", (d: Buffer) => {
+        if (stopping) return;
+        doverBuf = doverBuf.length ? Buffer.concat([doverBuf, d]) : d;
+        const DF = DOVER_IN * DOVER_IN * 3;
+        for (; doverBuf.length >= DF; doverBuf = doverBuf.subarray(DF)) doverWin.push(Buffer.from(doverBuf.subarray(0, DF)));
+        doverBuf = Buffer.from(doverBuf);
       });
     // the move, radial zoom and blur, read as they come
     const hi: number[] = [];
@@ -350,7 +378,7 @@ function readFrames(src: string, rate: number, L: number, size: number, model: I
       settled = true;
       stopping = true;
       cleanup();
-      await windows?.drain().catch(() => {});
+      await Promise.all([windows?.drain().catch(() => {}), doverWin?.drain().catch(() => {})]);
       reject(aborted ? abortReason() : e);
     });
     p.on("close", async (code) => {
@@ -359,24 +387,28 @@ function readFrames(src: string, rate: number, L: number, size: number, model: I
       stopping = true;
       cleanup();
       if (aborted || signal?.aborted) {
-        await windows?.drain().catch(() => {});
+        await Promise.all([windows?.drain().catch(() => {}), doverWin?.drain().catch(() => {})]);
         return reject(abortReason());
       }
       if (code !== 0) {
         // drain any in-flight inference so model.release() never runs mid-session.run()
-        await windows?.drain().catch(() => {});
+        await Promise.all([windows?.drain().catch(() => {}), doverWin?.drain().catch(() => {})]);
         return reject(new Error(err.trim() || `ffmpeg exited ${code}`));
       }
       // the model's cuts, or cutsOf's when it failed on this file (the card's memory taken by another program)
-      const odds = await windows
-        ?.end()
-        .then((o) => (o.one.length === step.length ? o : undefined))
-        .catch((e: unknown) => void console.warn("[library] cut model:", e instanceof Error ? e.message : e));
+      const [odds, doverScores] = await Promise.all([
+        windows
+          ?.end()
+          .then((o) => (o.one.length === step.length ? o : undefined))
+          .catch((e: unknown) => void console.warn("[library] cut model:", e instanceof Error ? e.message : e)),
+        doverWin?.end().catch((e: unknown) => void console.warn("[library] dover model:", e instanceof Error ? e.message : e)),
+      ]);
       const cuts = odds && cutsFromModel(odds.one, odds.many, rate);
       const all = new Uint8Array(maps.length * CX * CY);
       maps.forEach((m, i) => all.set(m, i * CX * CY));
       resolve({
         ...(cuts && odds ? { cuts, odds } : {}),
+        ...(doverScores?.length ? { dover: doverScores } : {}),
         fps: rate,
         step: Float32Array.from(step),
         cut: Float32Array.from(cut),
@@ -679,19 +711,27 @@ export interface Measures {
   shake: number | null;
   /** Worst sustained SHAKE_BURST_S-second window median jolt; null when the shot is shorter than one burst window. */
   shakeBurst?: number | null;
+  /** DOVER-Mobile neural video-quality score (0..1) over [a, b); null when the model is not installed. */
+  dover?: number | null;
 }
 
 /** A measure's share of the way from fine (0) past BAD (0.5) to twice as far (1). */
 const severity = (v: number, ok: number, bad: number) => Math.max(0, Math.min(1, (0.5 * (v - ok)) / (bad - ok)));
 
-/** What frames [a, b) measure (qualityOf): blur, the bright end and shake (shot median plus worst sustained burst
- * window); null when the read has no measures, a measure null when the shot is too short or flat to tell. */
+/** What frames [a, b) measure (qualityOf): blur, the bright end, shake (shot median plus worst sustained burst
+ * window), and DOVER-Mobile when present; null when the read has no measures, a measure null when too short or flat. */
 export function measuresOf(read: PictureRead, a: number, b: number): Measures | null {
-  const { hi, shift, blur, fps } = read;
+  const { hi, shift, blur, dover, fps } = read;
   if (!hi?.length || !shift || !blur) return null;
   const end = Math.min(b, hi.length);
   const blurs: number[] = [];
   for (let k = Math.ceil((a / fps) * SHARP_FPS); k < blur.length && (k / SHARP_FPS) * fps < end; k++) if (blur[k]! >= 0) blurs.push(blur[k]!);
+  const dovers: number[] = [];
+  if (dover?.length) {
+    for (let k = Math.floor((a / fps) * DOVER_FPS); k < dover.length && (k / DOVER_FPS) * fps < end; k++) {
+      if (Number.isFinite(dover[k])) dovers.push(dover[k]!);
+    }
+  }
   const jolts: number[] = [];
   for (let i = a + 2; i < Math.min(end, shift.length / 2); i++) jolts.push(Math.hypot(shift[2 * i]! - shift[2 * i - 2]!, shift[2 * i + 1]! - shift[2 * i - 1]!) * (fps / 30) ** 2);
   const burstWin = Math.max(7, Math.round(SHAKE_BURST_S * fps) | 1);
@@ -709,10 +749,11 @@ export function measuresOf(read: PictureRead, a: number, b: number): Measures | 
     hi: end > a ? median(Array.from(hi.subarray(a, end))) : null,
     shake: jolts.length >= 3 ? median(jolts) : null,
     shakeBurst,
+    ...(dovers.length ? { dover: median(dovers) } : {}),
   };
 }
 
-/** The quality of frames [a, b): 1 well taken … 0 far past a flaw, and its flaws; nothing when the read has no measures. */
+/** The quality of frames [a, b): 1 well taken … 0 far past a flaw, and its flaws; blends DOVER-Mobile when present. */
 export function qualityOf(read: PictureRead, a: number, b: number): Pick<IndexShot, "quality" | "flaws"> {
   const m = measuresOf(read, a, b);
   if (!m) return {};
@@ -721,8 +762,11 @@ export function qualityOf(read: PictureRead, a: number, b: number): Pick<IndexSh
     m.shakeBurst == null ? 0 : severity(m.shakeBurst, SHAKE_BURST_OK, SHAKE_BURST_BAD),
   );
   const sev = [m.blur === null ? 0 : severity(m.blur, BLUR_OK, BLUR_BAD), m.hi === null ? 0 : severity(m.hi, HI_OK, HI_BAD), shakeSev];
+  const worst = Math.max(...sev);
   const flaws = FLAWS.filter((_, k) => sev[k]! >= 0.5);
-  return { quality: Math.round((1 - Math.max(...sev)) * 100) / 100, ...(flaws.length ? { flaws } : {}) };
+  const heur = 1 - worst;
+  const combined = m.dover == null ? heur : worst >= 0.5 ? Math.min(heur, 0.65 * heur + 0.35 * m.dover) : 0.5 * heur + 0.5 * m.dover;
+  return { quality: Math.round(combined * 100) / 100, ...(flaws.length ? { flaws } : {}) };
 }
 
 /**

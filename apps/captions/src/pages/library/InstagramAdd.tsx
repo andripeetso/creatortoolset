@@ -30,10 +30,10 @@ export const ABOUT = [
   "Reads an own account with no Meta sign-in in the Content Analyzer: its posts and its Reels tab.",
   "With no Apify key, the Content Analyzer reads posts, comments, counts and other accounts through it too.",
   "Each read goes out as this account, one at a time, a few seconds apart.",
-  "Only the account's sign-in is kept on this Mac, never its password; Disconnect removes it.",
+  "Only the account's session cookie is kept on the server, never its password; Disconnect removes it.",
 ];
 export const RISK =
-  "Instagram's terms forbid automated reading: it may ask the account to confirm it is you, limit it or lock it, and other accounts used on this Mac can be affected too. The account signed in here carries that risk, so use a second account, never your main or business one.";
+  "Instagram's terms forbid automated reading: it may ask the account to confirm it is you, limit it or lock it, and other accounts used from the same connection can be affected too. The account signed in here carries that risk, so use a second account, never your main or business one.";
 /** Signed in: the risk stays on screen in one line. */
 export const RISK_SHORT = "Reads go out as this account; Instagram may limit or lock it.";
 
@@ -41,6 +41,8 @@ export const RISK_SHORT = "Reads go out as this account; Instagram may limit or 
 export function InstagramAdd({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const [login, setLogin] = useState<Login | null>(null);
   const [link, setLink] = useState("");
+  const [cookies, setCookies] = useState("");
+  const [useCookiePaste, setUseCookiePaste] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -57,12 +59,27 @@ export function InstagramAdd({ open, onOpenChange }: { open: boolean; onOpenChan
     };
   }, [open, login?.signingIn]);
 
+  const pastingCookie = !login?.chrome || useCookiePaste;
+
   const signIn = async () => {
-    // the second step: the risks once more, before Chrome opens
+    if (pastingCookie && !cookies.trim()) {
+      setError("Paste the Instagram sessionid cookie first");
+      return;
+    }
     const ok = await confirmDialog({ title: "Sign in to Instagram?", body: RISK, ok: "Sign in", danger: true });
-    if (ok) await start();
+    if (!ok) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const next = await call<Login>(LOGIN, "POST", pastingCookie ? { cookies: cookies.trim() } : undefined);
+      setLogin((was) => ({ ...was!, ...next }));
+      if (next.signedIn) setCookies("");
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
   };
-  const start = () => call<Login>(LOGIN, "POST").then((l) => setLogin((was) => ({ ...was!, ...l }))).catch((e: unknown) => setError((e as Error).message));
   const disconnect = () => call<Login>(LOGIN, "DELETE").then((l) => setLogin((was) => ({ ...was!, ...l }))).catch((e: unknown) => setError((e as Error).message));
 
   const add = async () => {
@@ -83,18 +100,18 @@ export function InstagramAdd({ open, onOpenChange }: { open: boolean; onOpenChan
     }
   };
 
-  const ready = !!login?.allowed && login.chrome;
+  const ready = !!login?.allowed && (login.signedIn || login.chrome || !!cookies.trim());
   return (
     <FormDialog
       open={open}
       onOpenChange={onOpenChange}
       title="Add from Instagram"
-      description="Reads the post with an Instagram account signed in on this Mac; a second account keeps the main one safe."
+      description="Reads the post with a connected Instagram account; use a second account to keep your main one safe."
       submitLabel={login?.signedIn ? "Add" : login?.signingIn ? "Signing in" : "Sign in"}
       onSubmit={add}
       busy={busy}
       submitDisabled={!ready || !!login?.signingIn}
-      error={error ?? login?.error ?? (login && !login.allowed ? "Only this Mac's owner can add from Instagram" : login && !login.chrome ? "Needs Google Chrome on this Mac" : null)}
+      error={error ?? login?.error ?? (login && !login.allowed ? "Sign in with a write-enabled account to add from Instagram" : null)}
     >
       <div className="flex items-center justify-between gap-2">
         <span className="text-sm">Instagram account</span>
@@ -117,6 +134,35 @@ export function InstagramAdd({ open, onOpenChange }: { open: boolean; onOpenChan
             ))}
           </ul>
           <p className="font-medium text-foreground">{RISK}</p>
+        </div>
+      )}
+      {!login?.signedIn && login?.allowed && (
+        <div className="space-y-2 text-sm">
+          {pastingCookie && (
+            <label className="block space-y-1">
+              <span className="block">Session cookie</span>
+              <input
+                className={`${inputCls} w-full font-mono text-xs`}
+                type="password"
+                placeholder="Paste sessionid, Cookie header, or exported JSON/cookies.txt"
+                value={cookies}
+                onChange={(e) => setCookies(e.target.value)}
+                autoComplete="off"
+              />
+            </label>
+          )}
+          {login.chrome && (
+            <button
+              type="button"
+              className="text-xs text-muted-foreground underline hover:text-foreground"
+              onClick={() => {
+                setUseCookiePaste((v) => !v);
+                setError(null);
+              }}
+            >
+              {useCookiePaste ? "Sign in with Chrome on this Mac instead" : "Paste a session cookie instead"}
+            </button>
+          )}
         </div>
       )}
       {login?.signedIn && <p className="text-xs text-amber-700 dark:text-amber-400">{RISK_SHORT}</p>}

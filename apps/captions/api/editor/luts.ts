@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile, mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Hono } from "hono";
-import { LUT_MAX_BYTES, readCube, type CameraLut } from "../../contracts/camera";
+import { convert, cube as makeCube, cubeFromTable, LUT_MAX_BYTES, PROFILES, readCube, type CameraLut, type Profile } from "../../contracts/camera";
 import type { AuthVars } from "../auth";
 import type { SessionUser } from "../users";
 import { env } from "../lib/env";
@@ -11,10 +11,9 @@ import { writeJsonAtomic } from "../library/media/run";
 
 /**
  * The LUTs added under Colour in Settings → Tools → AI Editor, per workspace (the one the request works in, as the
- * Editor's defaults; a person with none keeps their own): $DATA_DIR/edit-steps/luts/<workspace>/, each .cube as it was
- * added plus index.json. Mounted at /api/edit-steps/luts, so the AI Editor's switch and Read (boot.ts TOOL_GATES,
- * WRITE_GATES) hold here too: Read lists and downloads, never adds, renames or deletes. Workers download one by id
- * before a render. Nothing here applies a LUT.
+ * Editor's defaults; a person with none keeps their own): $DATA_DIR/edit-steps/luts/<workspace>/, each .cube normalized
+ * to a 3D .cube (baking any 1D vendor shaper so the player and worker evaluate it identically) plus index.json.
+ * Built-in camera conversion .cube files can also be downloaded or added to the workspace from /profiles/:profile.
  */
 const ID = /^lut_[0-9a-f]{12}$/;
 
@@ -32,9 +31,48 @@ const serial = <T>(fn: () => Promise<T>): Promise<T> => {
   return run;
 };
 
+async function storeCube(dir: string, rawBytes: Buffer, parsed: { size: number; values: Float32Array; title?: string; shaped?: boolean }, label: string): Promise<CameraLut[]> {
+  const stored = parsed.shaped ? Buffer.from(cubeFromTable(parsed.size, parsed.values, parsed.title), "utf8") : rawBytes;
+  const id = `lut_${createHash("sha256").update(stored).digest("hex").slice(0, 12)}`;
+  return serial(async () => {
+    const list = await listOf(dir);
+    if (list.some((l) => l.id === id)) return list; // the same file again
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, `${id}.cube`), stored);
+    const name = (label.trim() || parsed.title || "LUT").slice(0, 80);
+    const next = [...list, { id, name, size: parsed.size, bytes: stored.length, addedAt: Date.now() }];
+    await writeJsonAtomic(path.join(dir, "index.json"), next);
+    return next;
+  });
+}
+
 export const lutsApp = new Hono<{ Variables: AuthVars }>();
 
 lutsApp.get("/", async (c) => c.json(await listOf(await dirOf(c.get("user")))));
+
+/** Download any built-in camera profile as a standard 33-point .cube file. */
+lutsApp.get("/profiles/:profile", (c) => {
+  const key = c.req.param("profile").replace(/\.cube$/i, "") as Profile;
+  const prof = PROFILES[key];
+  if (!prof) return c.json({ error: "Not found" }, 404);
+  const text = makeCube(convert(key), 33, `${prof.label} to Rec.709`);
+  return c.body(text, 200, {
+    "content-type": "application/octet-stream",
+    "content-disposition": `attachment; filename="${key}-to-rec709.cube"`,
+  });
+});
+
+/** Add a built-in camera profile's 33-point .cube LUT into this workspace's LUT library. */
+lutsApp.post("/profiles/:profile", async (c) => {
+  const key = c.req.param("profile").replace(/\.cube$/i, "") as Profile;
+  const prof = PROFILES[key];
+  if (!prof) return c.json({ error: "Not found" }, 404);
+  const text = makeCube(convert(key), 33, `${prof.label} to Rec.709`);
+  const parsed = readCube(text);
+  if ("error" in parsed) return c.json({ error: parsed.error, code: "invalid" }, 400);
+  const dir = await dirOf(c.get("user"));
+  return c.json(await storeCube(dir, Buffer.from(text, "utf8"), parsed, `${prof.label} to Rec.709`));
+});
 
 lutsApp.post("/", async (c) => {
   const form = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>);
@@ -42,22 +80,10 @@ lutsApp.post("/", async (c) => {
   if (!(file instanceof File)) return c.json({ error: "Send a .cube file", code: "invalid" }, 400);
   if (file.size > LUT_MAX_BYTES) return c.json({ error: `The file is over ${LUT_MAX_BYTES >> 20} MB`, code: "invalid" }, 400);
   const bytes = Buffer.from(await file.arrayBuffer());
-  const cube = readCube(bytes.toString("utf8"));
-  if ("error" in cube) return c.json({ error: cube.error, code: "invalid" }, 400);
-  const id = `lut_${createHash("sha256").update(bytes).digest("hex").slice(0, 12)}`;
+  const parsed = readCube(bytes.toString("utf8"));
+  if ("error" in parsed) return c.json({ error: parsed.error, code: "invalid" }, 400);
   const dir = await dirOf(c.get("user"));
-  return c.json(
-    await serial(async () => {
-      const list = await listOf(dir);
-      if (list.some((l) => l.id === id)) return list; // the same file again
-      await mkdir(dir, { recursive: true });
-      await writeFile(path.join(dir, `${id}.cube`), bytes);
-      const name = (file.name.replace(/\.cube$/i, "").trim() || cube.title || "LUT").slice(0, 80);
-      const next = [...list, { id, name, size: cube.size, bytes: bytes.length, addedAt: Date.now() }];
-      await writeJsonAtomic(path.join(dir, "index.json"), next);
-      return next;
-    }),
-  );
+  return c.json(await storeCube(dir, bytes, parsed, file.name.replace(/\.cube$/i, "")));
 });
 
 lutsApp.put("/:id", async (c) => {
@@ -90,7 +116,7 @@ lutsApp.delete("/:id", async (c) => {
   return next ? c.json(next) : c.json({ error: "Not found" }, 404);
 });
 
-/** The file as it was added, for a worker to render with. */
+/** The file as stored (normalized 3D .cube), for the player or a worker to render with. */
 lutsApp.get("/:id", async (c) => {
   const id = c.req.param("id");
   const dir = await dirOf(c.get("user"));

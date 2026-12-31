@@ -1,14 +1,15 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { env, isCloud } from "../env";
+import { env, serverKind } from "../env";
 import type { SessionUser } from "../../users";
 import type { CatalogItem, Comment, CommentsStatus, PostInfo, PostInfoSlide, ProfileInfo } from "./types";
 import { canonicalPostUrl, shortcodeFromUrl, shortcodeToMediaId } from "./url";
 
-// The person's own Instagram account, signed in once in a Chrome window on their Mac (they type, never this code), so
-// the Media Library can add a post or reel by its link. Only its cookies are kept (0600); each read is one call to
-// Instagram's own web API with them, one at a time, on demand. Instagram's terms apply to that account.
+// The person's own Instagram account (a throwaway account signed in via Chrome on This Mac, or connected by pasting its
+// session cookie on any server), so the Media Library can add a post or reel by its link and the Content Analyzer can
+// read without an Apify key. Only its cookies are kept (0600); each read is one call to Instagram's own web API with
+// them, one at a time, on demand. Instagram's terms apply to that account.
 
 export const IG = {
   /** how long the sign-in window waits for the person */
@@ -17,24 +18,32 @@ export const IG = {
   appId: "936619743392459",
 };
 
-const home = (u: string) => path.join(env.dataDir, "instagram-login", u);
+const safeName = (u: string) => {
+  const clean = path.basename(u.trim());
+  if (!clean || clean === "." || clean === "..") throw new Error("Invalid username");
+  return clean;
+};
+const home = (u: string) => path.join(env.dataDir, "instagram-login", safeName(u));
 const profileOf = (u: string) => path.join(home(u), "chrome-profile");
 const cookieFile = (u: string) => path.join(home(u), "cookies.json");
 
-interface Cookies {
+export interface Cookies {
   sessionid: string;
   csrftoken: string;
   ds_user_id: string;
 }
 
-/** The person whose Mac this server runs on: the sign-in window opens on its screen. */
-export const mayUseInstagram = (u: SessionUser) => u.role === "admin" && !isCloud();
+/** Every signed-in account with write access may connect its own Instagram session (isolated per account). */
+export const mayUseInstagram = (u: SessionUser) => u.role !== "visitor" && !u.viewOnly;
 
 /** Google Chrome on this Mac, or null. */
 export function chromePath(): string | null {
   const app = "Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
   return [path.join("/", app), path.join(os.homedir(), app)].find((p) => existsSync(p)) ?? null;
 }
+
+/** Local Chrome sign-in opens a window on the server's own screen, so it is only offered to This Mac's admin. */
+export const canOpenChrome = (u?: Pick<SessionUser, "role">) => (!u || u.role === "admin") && serverKind() === "mac" && !!chromePath();
 
 function cookiesOf(u: string): Cookies | null {
   try {
@@ -60,12 +69,87 @@ export interface InstagramLoginState {
   error: string | null;
 }
 
-export const loginState = (u: string): InstagramLoginState => ({
-  chrome: !!chromePath(),
+export const loginState = (u: string, user?: Pick<SessionUser, "role">): InstagramLoginState => ({
+  chrome: canOpenChrome(user),
   signedIn: !!cookiesOf(u),
   signingIn: signingIn.has(u),
   error: lastError.get(u) ?? null,
 });
+
+const cleanCookieValue = (v: string) => v.trim().replace(/^"(.*)"$/, "$1").trim();
+const validCookieToken = (v: string) => v.length > 0 && v.length <= 512 && !/[\r\n\0;]/.test(v);
+
+/**
+ * Parses an Instagram session from a pasted `sessionid` value, a `Cookie:` header string, a Netscape `cookies.txt`
+ * export, or a JSON cookie array/object. Derives `ds_user_id` from `sessionid` (`<uid>%3A...`) when omitted.
+ */
+export function parseCookiesInput(raw: string): Cookies {
+  const text = raw.trim();
+  if (!text) throw new InstagramRefused("Needs an Instagram sessionid cookie");
+  const found: Record<string, string> = {};
+  const take = (k: string, v: unknown) => {
+    if (typeof v !== "string") return;
+    const key = k.trim().toLowerCase();
+    const val = cleanCookieValue(v);
+    if ((key === "sessionid" || key === "csrftoken" || key === "ds_user_id") && validCookieToken(val)) found[key] = val;
+  };
+  if (text.startsWith("[") || text.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed)
+          if (item && typeof item === "object" && "name" in item && "value" in item) take(String((item as { name: unknown }).name), (item as { value: unknown }).value);
+      } else if (parsed && typeof parsed === "object") {
+        for (const [k, v] of Object.entries(parsed)) take(k, v);
+      }
+    } catch {
+      /* fall through to line/header parsers */
+    }
+  }
+  if (!found.sessionid && text.includes("\t")) {
+    for (const line of text.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || (trimmed.startsWith("#") && !trimmed.startsWith("#HttpOnly_"))) continue;
+      const cols = trimmed.split("\t");
+      if (cols.length >= 7) take(cols[5]!, cols[6]!);
+    }
+  }
+  if (!found.sessionid) {
+    const body = text.replace(/^cookie\s*:\s*/i, "").trim();
+    if (body.includes("=") && (body.includes(";") || /^(sessionid|csrftoken|ds_user_id)\s*=/i.test(body))) {
+      for (const part of body.split(/[;\r\n]+/)) {
+        const eq = part.indexOf("=");
+        if (eq > 0) take(part.slice(0, eq), part.slice(eq + 1));
+      }
+    } else if (validCookieToken(cleanCookieValue(body)) && !/\s/.test(cleanCookieValue(body))) {
+      found.sessionid = cleanCookieValue(body);
+    }
+  }
+  const sessionid = found.sessionid;
+  if (!sessionid || sessionid.length < 8) throw new InstagramRefused("Needs a valid Instagram sessionid cookie");
+  let uid = found.ds_user_id ?? "";
+  if (!uid) {
+    const decoded = (() => {
+      try {
+        return decodeURIComponent(sessionid);
+      } catch {
+        return sessionid;
+      }
+    })();
+    const head = decoded.split(":")[0] ?? "";
+    if (/^\d+$/.test(head)) uid = head;
+  }
+  const csrftoken = found.csrftoken || "ctsession";
+  return { sessionid, csrftoken, ds_user_id: uid };
+}
+
+/** Saves a pasted session cookie for `u` (mode 0600, isolated per account). */
+export function signInWithCookies(u: string, raw: string): Cookies {
+  const c = parseCookiesInput(raw);
+  saveCookies(u, c);
+  lastError.delete(u);
+  return c;
+}
 
 /** A Chrome window on Instagram's sign-in page; it closes once Instagram has set the session cookie. */
 export function startSignIn(u: string): void {

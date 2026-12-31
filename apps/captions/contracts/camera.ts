@@ -1,11 +1,11 @@
 /**
  * Camera curves: log footage → normal video (Rec.709) with each camera maker's own published conversion, what a file's
- * own metadata says it is, and .cube 3D LUTs. Pure and browser-safe: the Colour step (editor-steps/colour) runs it on
- * the server with file reads, the page with byte-range reads of the file it plays. A camera conversion is never a grade:
- * nothing here measures a picture to pick a look.
+ * own metadata says it is, and .cube 3D LUTs (including vendor .cube files with 1D input shapers). Pure and browser-safe:
+ * the Colour step (editor-steps/colour) runs it on the server with file reads, the page with byte-range reads of the file
+ * it plays. A camera conversion is never a grade: nothing here measures a picture to pick a look.
  */
 
-export type Profile = "slog3" | "flog" | "flog2" | "applelog" | "vlog" | "clog2" | "clog3";
+export type Profile = "slog3" | "slog3_sgamut3" | "flog" | "flog2" | "applelog" | "vlog" | "clog" | "clog2" | "clog3" | "dlog";
 type Vec = [number, number, number];
 type Mat = [Vec, Vec, Vec];
 type XY = [number, number];
@@ -14,6 +14,8 @@ const D65: XY = [0.3127, 0.329];
 const REC709: XY[] = [[0.64, 0.33], [0.3, 0.6], [0.15, 0.06]];
 const REC2020: XY[] = [[0.708, 0.292], [0.17, 0.797], [0.131, 0.046]];
 const log10inv = (x: number) => 10 ** x;
+const slog3Decode = (v: number) =>
+  v >= 171.2102946929 / 1023 ? log10inv((v * 1023 - 420) / 261.5) * (0.18 + 0.01) - 0.01 : ((v * 1023 - 95) * 0.01125) / (171.2102946929 - 95);
 
 /**
  * Each profile: its curve from code value (0–1, the 10-bit code / 1023) to scene-linear reflection (0.18 = 18% grey),
@@ -23,8 +25,14 @@ export const PROFILES: Record<Profile, { label: string; decode: (v: number) => n
   slog3: {
     label: "S-Log3",
     // Sony, Technical Summary for S-Gamut3.Cine/S-Log3 and S-Gamut3/S-Log3, Appendix
-    decode: (v) => (v >= 171.2102946929 / 1023 ? log10inv((v * 1023 - 420) / 261.5) * (0.18 + 0.01) - 0.01 : ((v * 1023 - 95) * 0.01125) / (171.2102946929 - 95)),
+    decode: slog3Decode,
     primaries: [[0.766, 0.275], [0.225, 0.8], [0.089, -0.087]], // S-Gamut3.Cine
+  },
+  slog3_sgamut3: {
+    label: "S-Log3 (S-Gamut3)",
+    // Sony, Technical Summary for S-Gamut3.Cine/S-Log3 and S-Gamut3/S-Log3, Table 1 (S-Gamut3 primaries)
+    decode: slog3Decode,
+    primaries: [[0.73, 0.28], [0.14, 0.855], [0.1, -0.05]],
   },
   flog: {
     label: "F-Log",
@@ -54,6 +62,15 @@ export const PROFILES: Record<Profile, { label: string; decode: (v: number) => n
     decode: (v) => (v < 0.181 ? (v - 0.125) / 5.6 : log10inv((v - 0.598206) / 0.241514) - 0.00873),
     primaries: [[0.73, 0.28], [0.165, 0.84], [0.1, -0.03]], // V-Gamut
   },
+  clog: {
+    label: "C-Log",
+    // Canon, Canon Log Gamma Curves white paper (November 1st, 2018), Appendix [1][b]: IRE = (code - 64) / 876, reflection = x * 0.9
+    decode: (y) => {
+      const ire = (y * 1023 - 64) / 876;
+      return 0.9 * (ire < 0.0730597 ? -(log10inv((0.0730597 - ire) / 0.529136) - 1) / 10.1596 : (log10inv((ire - 0.0730597) / 0.529136) - 1) / 10.1596);
+    },
+    primaries: [[0.74, 0.27], [0.17, 1.14], [0.08, -0.1]], // Cinema Gamut
+  },
   clog2: {
     label: "C-Log2",
     // Canon, Canon Log Gamma Curves white paper (November 1st, 2018), Appendix [2][b]: x is scene linear, reflection = x * 0.9
@@ -71,6 +88,12 @@ export const PROFILES: Record<Profile, { label: string; decode: (v: number) => n
           ? (y - 0.12512219) / 1.9754798
           : (log10inv((y - 0.12240537) / 0.36726845) - 1) / 14.98325),
     primaries: [[0.74, 0.27], [0.17, 1.14], [0.08, -0.1]],
+  },
+  dlog: {
+    label: "DJI D-Log",
+    // DJI, D-Log/D-Gamut White Paper: 0% at code 95, 18% grey at code 408, 90% at code 586
+    decode: (v) => (v <= 0.14 ? (v - 0.0929) / 6.025 : (log10inv(3.89616 * v - 2.27752) - 0.0108) / 0.9892),
+    primaries: [[0.71, 0.31], [0.21, 0.71], [0.09, -0.08]], // D-Gamut
   },
 };
 
@@ -122,21 +145,41 @@ export function convert(p: Profile): (rgb: Vec) => Vec {
 }
 
 /** A .cube 3D LUT of `fn` (Adobe/Resolve layout: red changes fastest), as ffmpeg's lut3d reads it. */
-export function cube(fn: (rgb: Vec) => Vec, size = 33): string {
+export function cube(fn: (rgb: Vec) => Vec, size = 33, title?: string): string {
   const s = Math.max(2, Math.floor(size));
-  const lines = [`LUT_3D_SIZE ${s}`, "DOMAIN_MIN 0 0 0", "DOMAIN_MAX 1 1 1"];
+  const lines = [
+    ...(title ? [`TITLE "${title.replace(/"/g, "")}"`] : []),
+    `LUT_3D_SIZE ${s}`,
+    "DOMAIN_MIN 0 0 0",
+    "DOMAIN_MAX 1 1 1",
+  ];
   for (let b = 0; b < s; b++)
     for (let g = 0; g < s; g++)
       for (let r = 0; r < s; r++) lines.push(fn([r / (s - 1), g / (s - 1), b / (s - 1)]).map((v) => Math.min(1, Math.max(0, v)).toFixed(6)).join(" "));
   return lines.join("\n") + "\n";
 }
 
+/** Formats a parsed 3D LUT table back into standard .cube text (used to normalize 1D-shaper vendor LUTs for lut3d). */
+export function cubeFromTable(size: number, values: Float32Array, title?: string): string {
+  const lines = [
+    ...(title ? [`TITLE "${title.replace(/"/g, "")}"`] : []),
+    `LUT_3D_SIZE ${size}`,
+    "DOMAIN_MIN 0 0 0",
+    "DOMAIN_MAX 1 1 1",
+  ];
+  for (let i = 0; i + 2 < values.length; i += 3) {
+    lines.push(`${values[i]!.toFixed(6)} ${values[i + 1]!.toFixed(6)} ${values[i + 2]!.toFixed(6)}`);
+  }
+  return lines.join("\n") + "\n";
+}
+
 /**
- * A .cube file someone adds (a camera maker's, a colourist's): its 3D table, red changing fastest, or why it can't be used.
- * Only a 3D LUT: one with a 1D shaper (LUT_1D_SIZE) is refused, as the player and the engine apply the 3D table alone.
+ * A .cube file someone adds (a camera maker's official LUT, a Resolve export, or a colourist's): its 3D table on
+ * [0, 1]³ with red changing fastest, or why it can't be used. Supports pure 3D LUTs, 1D-shaper + 3D vendor LUTs
+ * (LUT_1D_SIZE + LUT_3D_SIZE), standalone 1D LUTs, and custom DOMAIN_MIN / DOMAIN_MAX / LUT_*_INPUT_RANGE headers.
  */
 export const LUT_MAX_BYTES = 48 << 20; // under the server's 50 MB request limit: a 65-point LUT is about 7 MB
-/** A LUT in a workspace's library (GET /api/edit-steps/luts): its file is kept as it was added, read by id. */
+/** A LUT in a workspace's library (GET /api/edit-steps/luts): its file is kept as a standard 3D .cube, read by id. */
 export interface CameraLut {
   /** `lut_` and the start of the file's sha256 */
   id: string;
@@ -146,38 +189,137 @@ export interface CameraLut {
   bytes: number;
   addedAt: number;
 }
-export function readCube(text: string): { size: number; values: Float32Array; title?: string } | { error: string } {
-  let size = 0;
+
+const clamp01 = (x: number) => (x <= 0 ? 0 : x >= 1 ? 1 : x);
+
+function sample1d(table: Float32Array, size: number, v: number, ch: number, lo: number, hi: number): number {
+  const u = clamp01((v - lo) / (hi - lo || 1)) * (size - 1);
+  const i = Math.min(size - 2, Math.floor(u));
+  const f = u - i;
+  return table[i * 3 + ch]! * (1 - f) + table[(i + 1) * 3 + ch]! * f;
+}
+
+/** Tetrahedral 3D LUT interpolation (matches Resolve and ffmpeg lut3d=interp=tetrahedral). */
+function sample3d(table: Float32Array, size: number, rIn: number, gIn: number, bIn: number, lo: Vec, hi: Vec): Vec {
+  const s = size - 1;
+  const rx = clamp01((rIn - lo[0]) / (hi[0] - lo[0] || 1)) * s;
+  const gx = clamp01((gIn - lo[1]) / (hi[1] - lo[1] || 1)) * s;
+  const bx = clamp01((bIn - lo[2]) / (hi[2] - lo[2] || 1)) * s;
+  const r0 = Math.min(s - 1, Math.floor(rx)), g0 = Math.min(s - 1, Math.floor(gx)), b0 = Math.min(s - 1, Math.floor(bx));
+  const dr = rx - r0, dg = gx - g0, db = bx - b0;
+  const at = (ri: number, gi: number, bi: number, c: number) => table[((bi * size + gi) * size + ri) * 3 + c]!;
+  const out: Vec = [0, 0, 0];
+  for (let c = 0; c < 3; c++) {
+    const c000 = at(r0, g0, b0, c), c111 = at(r0 + 1, g0 + 1, b0 + 1, c);
+    if (dr >= dg) {
+      if (dg >= db) out[c] = c000 + dr * (at(r0 + 1, g0, b0, c) - c000) + dg * (at(r0 + 1, g0 + 1, b0, c) - at(r0 + 1, g0, b0, c)) + db * (c111 - at(r0 + 1, g0 + 1, b0, c));
+      else if (dr >= db) out[c] = c000 + dr * (at(r0 + 1, g0, b0, c) - c000) + db * (at(r0 + 1, g0, b0 + 1, c) - at(r0 + 1, g0, b0, c)) + dg * (c111 - at(r0 + 1, g0, b0 + 1, c));
+      else out[c] = c000 + db * (at(r0, g0, b0 + 1, c) - c000) + dr * (at(r0 + 1, g0, b0 + 1, c) - at(r0, g0, b0 + 1, c)) + dg * (c111 - at(r0 + 1, g0, b0 + 1, c));
+    } else {
+      if (db > dg) out[c] = c000 + db * (at(r0, g0, b0 + 1, c) - c000) + dg * (at(r0, g0 + 1, b0 + 1, c) - at(r0, g0, b0 + 1, c)) + dr * (c111 - at(r0, g0 + 1, b0 + 1, c));
+      else if (db > dr) out[c] = c000 + dg * (at(r0, g0 + 1, b0, c) - c000) + db * (at(r0, g0 + 1, b0 + 1, c) - at(r0, g0 + 1, b0, c)) + dr * (c111 - at(r0, g0 + 1, b0 + 1, c));
+      else out[c] = c000 + dg * (at(r0, g0 + 1, b0, c) - c000) + dr * (at(r0 + 1, g0 + 1, b0, c) - at(r0, g0 + 1, b0, c)) + db * (c111 - at(r0 + 1, g0 + 1, b0, c));
+    }
+  }
+  return out;
+}
+
+export function readCube(text: string): { size: number; values: Float32Array; title?: string; shaped?: boolean } | { error: string } {
+  let size1d = 0;
+  let size3d = 0;
+  let seen1d = false;
+  let seen3d = false;
   let title: string | undefined;
-  let values: Float32Array | null = null;
-  let n = 0;
+  let domainMin: Vec = [0, 0, 0];
+  let domainMax: Vec = [1, 1, 1];
+  let range1d: [number, number] | null = null;
+  let range3d: [number, number] | null = null;
+  let customDomain = false;
+  const rows: number[] = [];
+
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
     if (/^[A-Z_]/.test(line)) {
+      if (rows.length > 0) return { error: `Unexpected header "${line.slice(0, 32)}" inside the LUT table` };
       const [key, ...rest] = line.split(/\s+/);
-      if (key === "LUT_1D_SIZE") return { error: "This .cube has a 1D shaper (LUT_1D_SIZE): export it as a 3D LUT only" };
       if (key === "TITLE") title = line.slice(5).trim().replace(/^"|"$/g, "");
-      if (key === "LUT_3D_SIZE") {
-        if (values) return { error: "It has more than one LUT_3D_SIZE line" };
-        size = Number(rest[0]);
-        if (!Number.isInteger(size) || size < 2 || size > 129) return { error: "Its LUT_3D_SIZE is not a size from 2 to 129" };
-        values = new Float32Array(size ** 3 * 3);
-        n = 0;
+      else if (key === "LUT_1D_SIZE") {
+        if (seen1d) return { error: "It has more than one LUT_1D_SIZE line" };
+        seen1d = true;
+        size1d = Number(rest[0]);
+        if (!Number.isInteger(size1d) || size1d < 2 || size1d > 65536) return { error: "Its LUT_1D_SIZE is not a size from 2 to 65536" };
+      } else if (key === "LUT_3D_SIZE") {
+        if (seen3d) return { error: "It has more than one LUT_3D_SIZE line" };
+        seen3d = true;
+        size3d = Number(rest[0]);
+        if (!Number.isInteger(size3d) || size3d < 2 || size3d > 129) return { error: "Its LUT_3D_SIZE is not a size from 2 to 129" };
+      } else if (key === "DOMAIN_MIN" || key === "DOMAIN_MAX") {
+        const nums = rest.map(Number);
+        if (nums.length !== 3 || nums.some((v) => !Number.isFinite(v))) return { error: `Invalid ${key} line` };
+        if (key === "DOMAIN_MIN") domainMin = nums as Vec;
+        else domainMax = nums as Vec;
+        if (domainMin.some((v) => v !== 0) || domainMax.some((v) => v !== 1)) customDomain = true;
+      } else if (key === "LUT_1D_INPUT_RANGE" || key === "LUT_3D_INPUT_RANGE") {
+        const nums = rest.map(Number);
+        if (nums.length !== 2 || nums.some((v) => !Number.isFinite(v)) || nums[0]! >= nums[1]!) return { error: `Invalid ${key} line` };
+        if (key === "LUT_1D_INPUT_RANGE") range1d = [nums[0]!, nums[1]!];
+        else range3d = [nums[0]!, nums[1]!];
+        if (nums[0] !== 0 || nums[1] !== 1) customDomain = true;
       }
-      continue; // DOMAIN_MIN, DOMAIN_MAX, LUT_3D_INPUT_RANGE and the like
+      continue;
     }
-    if (!values) return { error: "It has no LUT_3D_SIZE line before its table" };
+    if (!seen1d && !seen3d) return { error: "It has no LUT_3D_SIZE or LUT_1D_SIZE line before its table" };
     const row = line.split(/\s+/).map(Number);
     // 16: well over any LUT's overshoot, under a table written in 0–255 or 0–1023 codes
     if (row.length !== 3 || row.some((v) => !Number.isFinite(v) || Math.abs(v) > 16)) return { error: `Line "${line.slice(0, 40)}" is not three numbers` };
-    if (n >= values.length) return { error: `It has more than the ${size ** 3} rows a ${size}-point LUT has` };
-    values.set(row, n);
-    n += 3;
+    rows.push(row[0]!, row[1]!, row[2]!);
   }
-  if (!values) return { error: "It has no LUT_3D_SIZE line: only 3D LUTs can be added" };
-  if (n !== values.length) return { error: `It has ${n / 3} rows where a ${size}-point LUT has ${size ** 3}` };
-  return { size, values, title };
+  if (!seen1d && !seen3d) return { error: "It has no LUT_3D_SIZE or LUT_1D_SIZE line" };
+  if (domainMin.some((lo, c) => lo >= domainMax[c]!)) return { error: "DOMAIN_MIN must be below DOMAIN_MAX" };
+  const expectedRows = (seen1d ? size1d : 0) + (seen3d ? size3d ** 3 : 0);
+  const actualRows = rows.length / 3;
+  if (actualRows !== expectedRows) {
+    return {
+      error: seen1d && seen3d
+        ? `It has ${actualRows} rows where a ${size1d}-point 1D + ${size3d}-point 3D LUT has ${expectedRows}`
+        : seen3d
+          ? `It has ${actualRows} rows where a ${size3d}-point LUT has ${size3d ** 3}`
+          : `It has ${actualRows} rows where a ${size1d}-point 1D LUT has ${size1d}`,
+    };
+  }
+  if (!seen1d && !customDomain) {
+    return { size: size3d, values: new Float32Array(rows), title };
+  }
+
+  const table1d = seen1d ? new Float32Array(rows.slice(0, size1d * 3)) : null;
+  const table3d = seen3d ? new Float32Array(rows.slice(seen1d ? size1d * 3 : 0)) : null;
+  const outSize = seen3d ? Math.max(size3d, seen1d ? 33 : size3d) : 33;
+  const out = new Float32Array(outSize ** 3 * 3);
+  const lo1: Vec = range1d ? [range1d[0], range1d[0], range1d[0]] : domainMin;
+  const hi1: Vec = range1d ? [range1d[1], range1d[1], range1d[1]] : domainMax;
+  const lo3: Vec = range3d ? [range3d[0], range3d[0], range3d[0]] : seen1d ? [0, 0, 0] : domainMin;
+  const hi3: Vec = range3d ? [range3d[1], range3d[1], range3d[1]] : seen1d ? [1, 1, 1] : domainMax;
+  let at = 0;
+  for (let b = 0; b < outSize; b++) {
+    for (let g = 0; g < outSize; g++) {
+      for (let r = 0; r < outSize; r++) {
+        let rgb: Vec = [r / (outSize - 1), g / (outSize - 1), b / (outSize - 1)];
+        if (table1d) {
+          rgb = [
+            sample1d(table1d, size1d, rgb[0], 0, lo1[0], hi1[0]),
+            sample1d(table1d, size1d, rgb[1], 1, lo1[1], hi1[1]),
+            sample1d(table1d, size1d, rgb[2], 2, lo1[2], hi1[2]),
+          ];
+        }
+        if (table3d) rgb = sample3d(table3d, size3d, rgb[0], rgb[1], rgb[2], lo3, hi3);
+        out[at++] = rgb[0];
+        out[at++] = rgb[1];
+        out[at++] = rgb[2];
+      }
+    }
+  }
+  return { size: outSize, values: out, title, shaped: true };
 }
 
 /**
@@ -195,7 +337,8 @@ export function readTag(meta: Uint8Array): Tag {
   const gamma = item("CaptureGammaEquation");
   if (gamma) {
     const prim = item("CaptureColorPrimaries") ?? "";
-    if (gamma === "s-log3-cine" && prim === "s-gamut3-cine") return { log: "slog3" };
+    if ((gamma === "s-log3-cine" || gamma === "s-log3") && prim === "s-gamut3-cine") return { log: "slog3" };
+    if ((gamma === "s-log3-cine" || gamma === "s-log3") && prim === "s-gamut3") return { log: "slog3_sgamut3" };
     return gamma.startsWith("s-log") ? { other: `${gamma} with ${prim || "no"} colour primaries` } : { normal: true };
   }
   const at = text.indexOf("FUJIFILM\x0c\x00\x00\x00");

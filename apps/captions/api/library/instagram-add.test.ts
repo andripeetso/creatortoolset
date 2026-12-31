@@ -5,13 +5,13 @@ import { Hono } from "hono";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 // Add from Instagram: each downloaded file goes to the library as a dropped file does, and its temporary copy is
-// removed after, except while the save waits for a computer (that save still reads it).
+// removed after, except while the save waits for a computer (that save still reads it). Any write-enabled signed-in
+// account (including members and Cloud accounts) can connect via pasted session cookies.
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "ig-add-"));
 process.env.DATA_DIR = dir;
 const used = vi.hoisted(() => ({ waiting: false, names: [] as string[], kept: [] as string[] }));
 vi.mock("../lib/instagram/session", async (real) => ({
   ...(await real<typeof import("../lib/instagram/session")>()),
-  mayUseInstagram: (u: { role: string }) => u.role === "admin",
   readPost: async () => ({ username: "tinyacrobatics", code: "BA", files: [{ url: "https://cdn.test/v.mp4", kind: "video" }, { url: "https://cdn.test/p.jpg", kind: "picture" }] }),
 }));
 vi.mock("../assistant-files", () => ({
@@ -26,9 +26,14 @@ vi.mock("../assistant-files", () => ({
   },
 }));
 const { instagramAddApp } = await import("./instagram-add");
+const { parseCookiesInput } = await import("../lib/instagram/session");
 
-const app = (role: string) => new Hono<{ Variables: { user: { username: string; role: string } } }>().use(async (c, next) => (c.set("user", { username: "owner", role }), next())).route("/", instagramAddApp as never);
-const add = (role = "admin") => app(role).request("/instagram/add", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ link: "https://www.instagram.com/p/BA/" }) });
+const app = (role: string, viewOnly = false) =>
+  new Hono<{ Variables: { user: { username: string; role: string; viewOnly?: boolean } } }>()
+    .use(async (c, next) => (c.set("user", { username: `u-${role}`, role, ...(viewOnly ? { viewOnly } : {}) }), next()))
+    .route("/", instagramAddApp as never);
+const add = (role = "admin", viewOnly = false) =>
+  app(role, viewOnly).request("/instagram/add", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ link: "https://www.instagram.com/p/BA/" }) });
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -55,7 +60,22 @@ describe("Add from Instagram", () => {
     expect(used.kept).toEqual(used.names);
   });
 
-  it("refuses an account that isn't the owner", async () => {
-    expect((await add("member")).status).toBe(403);
+  it("allows members and pasted session cookies on any server, while refusing visitors and view-only sessions", async () => {
+    vi.stubGlobal("fetch", async () => new Response("bytes"));
+    expect((await add("user")).status).toBe(200);
+    const login = await app("user").request("/instagram/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cookies: "sessionid=987654321%3AsecretToken%3A12; csrftoken=tok123" }),
+    });
+    expect(login.status).toBe(200);
+    expect(await login.json()).toMatchObject({ signedIn: true, allowed: true });
+    expect(parseCookiesInput("987654321%3AsecretToken%3A12")).toEqual({
+      sessionid: "987654321%3AsecretToken%3A12",
+      csrftoken: "ctsession",
+      ds_user_id: "987654321",
+    });
+    expect((await add("visitor")).status).toBe(403);
+    expect((await add("admin", true)).status).toBe(403);
   });
 });

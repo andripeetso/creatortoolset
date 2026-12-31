@@ -163,6 +163,37 @@ describe("how a shot is taken", () => {
     expect(qualityOf(makeRead(pan), 0, n)).toEqual({ quality: 1 });
   });
 
+  it("blends DOVER-Mobile quality scores when present and runs end-to-end when DOVER_MODEL_PATH is configured", async () => {
+    const { doverScoreFrom } = await import("./cuts");
+    expect(doverScoreFrom(0.15, -0.02)).toBeGreaterThan(doverScoreFrom(0.05, -0.14));
+    const fps = 30;
+    const n = 90;
+    const base: PictureRead = {
+      fps,
+      step: new Float32Array(n),
+      cut: new Float32Array(n),
+      lag: new Float32Array(n),
+      hi: new Float32Array(n).fill(0.8),
+      blur: new Float32Array(6).fill(0.25),
+      shift: new Float32Array(n * 2),
+    };
+    const high = qualityOf({ ...base, dover: new Float32Array(12).fill(0.86) }, 0, n);
+    const low = qualityOf({ ...base, dover: new Float32Array(12).fill(0.28) }, 0, n);
+    expect(high.quality!).toBeGreaterThan(low.quality!);
+
+    if (process.env.DOVER_MODEL_PATH) {
+      const sharpFile = path.join(dir, "dover-sharp.mp4");
+      const softFile = path.join(dir, "dover-soft.mp4");
+      execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=2", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", sharpFile]);
+      execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=2", "-vf", "gblur=sigma=6", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", softFile]);
+      const [rSharp, rSoft] = [await readPicture(sharpFile, 25), await readPicture(softFile, 25)];
+      expect(rSharp.dover?.length).toBeGreaterThan(0);
+      expect(rSoft.dover?.length).toBeGreaterThan(0);
+      expect(measuresOf(rSharp, 0, rSharp.step.length)?.dover!).toBeGreaterThan(measuresOf(rSoft, 0, rSoft.step.length)?.dover!);
+      expect(qualityOf(rSharp, 0, rSharp.step.length).quality!).toBeGreaterThan(qualityOf(rSoft, 0, rSoft.step.length).quality!);
+    }
+  }, 60_000);
+
   it("is kept with the stretch, also under the person's own line", () => {
     const db = new DatabaseSync(path.join(dir, "l.db"));
     db.exec("PRAGMA foreign_keys = OFF");

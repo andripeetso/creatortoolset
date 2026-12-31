@@ -58,10 +58,28 @@ describe("the LUTs under Colour", () => {
     expect(await (await call("ana", "tiny-a", "GET", `/${id}`)).text()).toBe(GOOD);
   });
 
-  it("refuses a 1D shaper, a short table and a file that is not a LUT, with why", async () => {
-    const shaper = await upload("ana", "tiny-a", `LUT_1D_SIZE 4096\n${GOOD}`);
-    expect(shaper.status).toBe(400);
-    expect(((await shaper.json()) as { error: string }).error).toContain("1D shaper");
+  it("bakes a vendor .cube with a 1D shaper into a standard 3D .cube, and refuses truncated or non-LUT files", async () => {
+    const shaperRows = Array.from({ length: 4 }, (_, i) => {
+      const v = (i / 3).toFixed(6);
+      return `${v} ${v} ${v}`;
+    }).join("\n");
+    const identity3 = cube((rgb) => rgb, 3).replace(/^LUT_3D_SIZE 3\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 1 1\n/, "");
+    const vendor = `TITLE "Vendor 1D+3D"\nLUT_1D_SIZE 4\nLUT_3D_SIZE 3\n${shaperRows}\n${identity3}`;
+    const shaperRes = await upload("ana", "tiny-a", vendor, "SonyOfficial.cube");
+    expect(shaperRes.status).toBe(200);
+    const afterVendor = (await shaperRes.json()) as CameraLut[];
+    expect(afterVendor).toHaveLength(2);
+    const baked = afterVendor[1]!;
+    expect(baked).toMatchObject({ name: "SonyOfficial", size: 33 });
+    const storedText = await (await call("ana", "tiny-a", "GET", `/${baked.id}`)).text();
+    expect(storedText).not.toContain("LUT_1D_SIZE");
+    expect(storedText).toContain("LUT_3D_SIZE 33");
+    await call("ana", "tiny-a", "DELETE", `/${baked.id}`);
+
+    const dl = await call("ana", "tiny-a", "GET", "/profiles/slog3.cube");
+    expect(dl.status).toBe(200);
+    expect(await dl.text()).toContain("LUT_3D_SIZE 33");
+
     expect((await upload("ana", "tiny-a", GOOD.split("\n").slice(0, 100).join("\n"))).status).toBe(400);
     expect((await upload("ana", "tiny-a", "not a lut")).status).toBe(400);
     expect(await list("ana", "tiny-a")).toHaveLength(1);

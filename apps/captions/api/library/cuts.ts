@@ -1,6 +1,10 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import type { InferenceSession } from "onnxruntime-node";
 import { modelBytes } from "../editor/eyeline";
+import { modelsDir } from "../lib/device-transcribe";
 
 /**
  * Cuts found by a shot boundary model (TransNetV2, MIT) on a computer whose graphics card runs it, read in the same
@@ -125,6 +129,164 @@ export function modelWindows(session: InferenceSession) {
     async drain(): Promise<void> {
       stopped = true;
       frames.length = 0;
+      await chain.catch(() => {});
+    },
+  };
+}
+
+/**
+ * DOVER-Mobile (VQAssessment/DOVER v0.5.0, conv_femto dual-branch ONNX export; scripts/export-dover.py): scores each
+ * window's technical (7×7 native-scale 32×32 patches) and aesthetic (224×224 whole frame) quality in 0..1. Runs when
+ * dover-mobile.onnx is present in DOVER_MODEL_PATH, $DATA_DIR/models/dover/, or runtime/dover/ (CT_DOVER_MODEL=0 turns it off).
+ */
+export const DOVER_MOBILE_SHA256 = "e938f7a0c9d67ec217c5b9360cc79a8cc56bc784993a60ab88a70c6103d24bcf";
+export const DOVER_IN = 448;
+export const DW = 224;
+export const DH = 224;
+export const DOVER_CLIP = 32;
+export const DOVER_FPS = 4;
+const DOVER_MEAN = [123.675, 116.28, 103.53] as const;
+const DOVER_STD = [58.395, 57.12, 57.375] as const;
+
+let doverCannot = false;
+let verifiedDoverPath: string | null = null;
+
+function findDoverPath(): string | null {
+  const candidates = [
+    process.env.DOVER_MODEL_PATH,
+    path.join(modelsDir(), "dover", "dover-mobile.onnx"),
+    path.resolve("runtime/dover/dover-mobile.onnx"),
+  ].filter((p): p is string => !!p);
+  return candidates.find((p) => existsSync(p)) ?? null;
+}
+
+/** DOVER's official ITU 4-parameter sigmoid fusion of its technical (fragments) and aesthetic (resize) logits into 0..1. */
+export function doverScoreFrom(aesthetic: number, technical: number): number {
+  const x = ((aesthetic - 0.1107) / 0.07355) * 0.3896 + ((technical + 0.08285) / 0.03774) * 0.6104;
+  return 1 / (1 + Math.exp(-x));
+}
+
+export async function doverModel(): Promise<InferenceSession | null> {
+  if (doverCannot || process.env.CT_DOVER_MODEL === "0") return null;
+  const file = findDoverPath();
+  if (!file) return null;
+  try {
+    const bytes = await readFile(file);
+    if (verifiedDoverPath !== file) {
+      const digest = createHash("sha256").update(bytes).digest("hex");
+      if (digest !== DOVER_MOBILE_SHA256) throw new Error(`DOVER-Mobile checksum mismatch (${digest})`);
+      verifiedDoverPath = file;
+    }
+    const ort = await import("onnxruntime-node");
+    const providers = process.platform === "linux" && existsSync("/proc/driver/nvidia/version") ? ["cuda", "cpu"] : ["cpu"];
+    return await ort.InferenceSession.create(bytes, {
+      executionProviders: providers,
+      intraOpNumThreads: 2,
+      interOpNumThreads: 1,
+    });
+  } catch (e) {
+    doverCannot = true;
+    console.warn(`[library] DOVER quality model unavailable, using measured quality only: ${e instanceof Error ? e.message : e}`);
+    return null;
+  }
+}
+
+/** Extracts the 224×224 resized aesthetic view and 7×7×32×32 native-patch technical view from a 448×448 RGB24 frame. */
+function splitDoverViews(rgb448: Buffer): { aes: Uint8Array; tech: Uint8Array } {
+  const aes = new Uint8Array(DW * DH * 3);
+  for (let y = 0; y < DH; y++) {
+    const r0 = y * 2 * DOVER_IN * 3;
+    const r1 = (y * 2 + 1) * DOVER_IN * 3;
+    for (let x = 0; x < DW; x++) {
+      const c0 = x * 2 * 3;
+      const out = (y * DW + x) * 3;
+      for (let c = 0; c < 3; c++) {
+        aes[out + c] = (rgb448[r0 + c0 + c]! + rgb448[r0 + c0 + 3 + c]! + rgb448[r1 + c0 + c]! + rgb448[r1 + c0 + 3 + c]! + 2) >> 2;
+      }
+    }
+  }
+  const tech = new Uint8Array(DW * DH * 3);
+  for (let gy = 0; gy < 7; gy++) {
+    const y0 = Math.max(0, Math.min(DOVER_IN - 32, Math.floor(((gy + 0.5) * DOVER_IN) / 7 - 16)));
+    for (let gx = 0; gx < 7; gx++) {
+      const x0 = Math.max(0, Math.min(DOVER_IN - 32, Math.floor(((gx + 0.5) * DOVER_IN) / 7 - 16)));
+      for (let py = 0; py < 32; py++) {
+        const srcRow = ((y0 + py) * DOVER_IN + x0) * 3;
+        const dstRow = ((gy * 32 + py) * DW + gx * 32) * 3;
+        tech.set(rgb448.subarray(srcRow, srcRow + 32 * 3), dstRow);
+      }
+    }
+  }
+  return { aes, tech };
+}
+
+/** Streams 448×448 RGB24 frames at DOVER_FPS through DOVER-Mobile in 32-frame windows and returns per-frame scores (0..1). */
+export function doverWindows(session: InferenceSession) {
+  const aesFrames: Uint8Array[] = [];
+  const techFrames: Uint8Array[] = [];
+  const scores: number[] = [];
+  let total = 0;
+  let chain: Promise<void> = Promise.resolve();
+  let stopped = false;
+
+  const enqueueWindow = (batchAes: Uint8Array[], batchTech: Uint8Array[], count: number) => {
+    const pixels = DW * DH;
+    const plane = DOVER_CLIP * pixels;
+    const aesTensor = new Float32Array(3 * plane);
+    const techTensor = new Float32Array(3 * plane);
+    for (let t = 0; t < DOVER_CLIP; t++) {
+      const af = batchAes[t % batchAes.length]!;
+      const tf = batchTech[t % batchTech.length]!;
+      const tOff = t * pixels;
+      for (let p = 0; p < pixels; p++) {
+        const p3 = p * 3;
+        for (let c = 0; c < 3; c++) {
+          const idx = c * plane + tOff + p;
+          aesTensor[idx] = (af[p3 + c]! - DOVER_MEAN[c]!) / DOVER_STD[c]!;
+          techTensor[idx] = (tf[p3 + c]! - DOVER_MEAN[c]!) / DOVER_STD[c]!;
+        }
+      }
+    }
+    chain = chain.then(async () => {
+      if (stopped) return;
+      const ort = await import("onnxruntime-node");
+      if (stopped) return;
+      const out = await session.run({
+        aes_view: new ort.Tensor("float32", aesTensor, [1, 3, DOVER_CLIP, DH, DW]),
+        tech_view: new ort.Tensor("float32", techTensor, [1, 3, DOVER_CLIP, DH, DW]),
+      });
+      if (stopped) return;
+      const aesVal = Number((out.aesthetic?.data as Float32Array | undefined)?.[0] ?? 0);
+      const techVal = Number((out.technical?.data as Float32Array | undefined)?.[0] ?? 0);
+      const s = doverScoreFrom(aesVal, techVal);
+      for (let i = 0; i < count; i++) scores.push(s);
+    });
+    chain.catch(() => {});
+  };
+
+  return {
+    push(rgb448: Buffer) {
+      if (stopped) return;
+      const { aes, tech } = splitDoverViews(rgb448);
+      aesFrames.push(aes);
+      techFrames.push(tech);
+      total++;
+      if (aesFrames.length === DOVER_CLIP) {
+        enqueueWindow(aesFrames.splice(0, DOVER_CLIP), techFrames.splice(0, DOVER_CLIP), DOVER_CLIP);
+      }
+    },
+    async end(): Promise<Float32Array> {
+      if (!stopped && aesFrames.length > 0) {
+        const rem = aesFrames.length;
+        enqueueWindow(aesFrames.splice(0, rem), techFrames.splice(0, rem), rem);
+      }
+      await chain;
+      return Float32Array.from(scores.slice(0, total));
+    },
+    async drain(): Promise<void> {
+      stopped = true;
+      aesFrames.length = 0;
+      techFrames.length = 0;
       await chain.catch(() => {});
     },
   };

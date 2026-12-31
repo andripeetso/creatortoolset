@@ -49,7 +49,7 @@ ffmpeg's `lut3d` (tetrahedral) on 16-bit RGB:
 5. The copy is ProRes 422 HQ 10-bit, tagged BT.709. It keeps every frame (`-fps_mode passthrough`), the frame rate, the
    start timecode and the sound (copied). The Mac's own ProRes encoder is used when ffmpeg has it.
 
-No LUT file from a camera maker is shipped or downloaded. Their licences don't clearly allow it.
+Vendor `.cube` LUTs (including camera-maker and Resolve `.cube` files with `LUT_1D_SIZE` shapers or custom input domains) can be added directly under Settings → Editor → Colour, and any built-in camera profile can be downloaded or added as a 33-point `.cube` file from `/api/edit-steps/luts/profiles/<profile>.cube`.
 
 **Cache:** the copy's name is a hash of the file, its size and mtime, the profile, the range, the matrix, the LUT and
 `VERSION`, so a draft made again reuses its copy.

@@ -1,8 +1,8 @@
 // What the chat-mode wave sounds like (ChatWave.swift): light and silly, never a boom. While the button is held, a soft
 // round "oooo" made here sample by sample, rising as the screen is drawn in and wobbling a little as it goes wild (owner,
 // 11-15: "it sounds like it's literally me making the sound into the microphone"). When it pops, a soft "weee" that
-// slides down and fades out (wave-wee.wav: a voice made with a text-to-speech model from a written description, not a
-// recording of anyone): the oooo glides to the wee's first note and hands over to it within a tenth of a second, so the
+// slides down and fades out (wave-wee.wav: sampled from the reference ooh-wee clip and faded out):
+// the oooo glides to the wee's first note and hands over to it within a tenth of a second, so the
 // two sound like one voice. The longer the hold, the louder and longer the wee. A click draws nothing in and makes no
 // sound. It follows the wave's own switch (Settings → Appearance → Chat mode) and the Mac's volume.
 import AVFoundation
@@ -19,7 +19,7 @@ struct WaveSynth {
     var wee: [Float] = []
     var weeRate: Float = 24000
     /// The wee's first note (Hz): where the oooo glides to as it hands over.
-    static let weeStarts: Float = 521
+    static let weeStarts: Float = 444
 
     /// The tone's loudness and pitch follow what is held (the pitch only upward: let go, the tone fades where it is).
     private var h: Float = 0, pitch: Float = 0, w: Float = 0, t: Float = 0, tone: Float = 0
