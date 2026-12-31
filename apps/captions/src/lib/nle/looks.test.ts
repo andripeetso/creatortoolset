@@ -15,8 +15,10 @@ describe("the camera conversion's table", () => {
     expect(lutOf({ curve: "notacurve", on: true }, () => {})).toBeNull();
   });
 
-  it("fetches an added LUT once, draws again when it lands, and refuses one with a 1D shaper", async () => {
-    const get = vi.fn(async (url: string) => new Response(url.includes("lut_aaaaaaaaaaaa") ? CUBE_2 : "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n"));
+  it("fetches an added LUT once, draws again when it lands, bakes a 1D LUT, and refuses a malformed file", async () => {
+    const get = vi.fn(async (url: string) =>
+      new Response(url.includes("lut_aaaaaaaaaaaa") ? CUBE_2 : url.includes("lut_bbbbbbbbbbbb") ? "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n" : "not a lut"),
+    );
     const loaded = vi.fn();
     const good = { lut: "lut_aaaaaaaaaaaa", on: true };
     expect(lutOf(good, loaded, get as unknown as typeof fetch)).toBeNull();
@@ -25,11 +27,17 @@ describe("the camera conversion's table", () => {
     expect(get).toHaveBeenCalledTimes(1);
     expect(get.mock.calls[0][0]).toBe("/api/edit-steps/luts/lut_aaaaaaaaaaaa");
     expect(lutOf(good, loaded, get as unknown as typeof fetch)?.size).toBe(2);
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
     const shaper = { lut: "lut_bbbbbbbbbbbb", on: true };
     lutOf(shaper, loaded, get as unknown as typeof fetch);
     await vi.waitFor(() => expect(loaded).toHaveBeenCalledTimes(2));
-    expect(lutOf(shaper, loaded, get as unknown as typeof fetch)).toBeNull();
+    expect(lutOf(shaper, loaded, get as unknown as typeof fetch)?.size).toBe(33);
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const broken = { lut: "lut_cccccccccccc", on: true };
+    lutOf(broken, loaded, get as unknown as typeof fetch);
+    await vi.waitFor(() => expect(loaded).toHaveBeenCalledTimes(3));
+    expect(lutOf(broken, loaded, get as unknown as typeof fetch)).toBeNull();
     expect(warn).toHaveBeenCalled();
     warn.mockRestore();
   });

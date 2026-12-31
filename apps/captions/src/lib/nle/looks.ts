@@ -28,7 +28,7 @@ const tables = new Map<string, LutEntry>();
 function loadLut(id: string, loaded: () => void, get: typeof fetch, prevAttempts: number): void {
   const loading: LutEntry = { kind: "loading" };
   tables.set(id, loading);
-  // an added LUT, as the worker gets it (api/editor/luts.ts); one with a 1D shaper is refused by readCube
+  // an added LUT, as the worker gets it (api/editor/luts.ts)
   void get(`/api/edit-steps/luts/${encodeURIComponent(id)}`)
     .then((r) => (r.ok ? r.text() : Promise.reject(new Error(String(r.status)))))
     .then((text) => {

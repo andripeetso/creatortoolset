@@ -11,10 +11,16 @@ const h = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 1
 describe("the camera module gives what the Colour step gave before it moved", () => {
   // the Colour step's outputs on main 1ff453fba, before the move: each profile's 33-point .cube and conversions on a grid
   const BEFORE: Record<string, string> = {
-    "cube:slog3": "eea452f727727f19", "convert:slog3": "aacdd1dac81c26ae", "cube:flog": "49141f97db60db4c", "convert:flog": "f30cebdbccaaad3a",
+    "cube:slog3": "eea452f727727f19", "convert:slog3": "aacdd1dac81c26ae",
+    "cube:slog3_sgamut3": "c7a0fec43ff7ab2f", "convert:slog3_sgamut3": "e099f75550e57da6",
+    "cube:flog": "49141f97db60db4c", "convert:flog": "f30cebdbccaaad3a",
     "cube:flog2": "da93d74cb920d6e4", "convert:flog2": "82905844d54eaa20", "cube:applelog": "dbc25557c7f57a0b", "convert:applelog": "fefe0d701137d9fb",
-    "cube:vlog": "35174bc26b06009c", "convert:vlog": "73bb5d33d984c9ab", "cube:clog2": "ea463200c8c621df", "convert:clog2": "314b8e304b2ad32e",
-    "cube:clog3": "93878f6f2c0e3a85", "convert:clog3": "70235b8174d941e7", "cube:identity5": "8fc6334153f31d02",
+    "cube:vlog": "35174bc26b06009c", "convert:vlog": "73bb5d33d984c9ab",
+    "cube:clog": "232647254a39c65d", "convert:clog": "856f1a51e143a72b",
+    "cube:clog2": "ea463200c8c621df", "convert:clog2": "314b8e304b2ad32e",
+    "cube:clog3": "93878f6f2c0e3a85", "convert:clog3": "70235b8174d941e7",
+    "cube:dlog": "f4e9e599bc35a194", "convert:dlog": "6c221336f80eb01e",
+    "cube:identity5": "8fc6334153f31d02",
   };
   it("the same .cube text and conversions, byte for byte", () => {
     const now: Record<string, string> = {};
@@ -59,9 +65,10 @@ describe("what the file says, from a few reads", () => {
     expect(await detectCamera(read)).toEqual({ curve: "slog3", from: "file" });
     expect(Math.max(...asked.map(([, n]) => n))).toBeLessThan(1000);
   });
-  it("names no curve for normal video, another log, or a file with no metadata", async () => {
+  it("detects Sony S-Gamut3 and names no curve for normal video, an unsupported log, or a file with no metadata", async () => {
     expect(await detectCamera(reads(sony(XML.replace("s-log3-cine", "rec709"))).read)).toBeNull();
-    expect(await detectCamera(reads(sony(XML.replace("s-gamut3-cine", "s-gamut3"))).read)).toBeNull();
+    expect(await detectCamera(reads(sony(XML.replace("s-gamut3-cine", "s-gamut3"))).read)).toEqual({ curve: "slog3_sgamut3", from: "file" });
+    expect(await detectCamera(reads(sony(XML.replace("s-log3-cine", "s-log2"))).read)).toBeNull();
     expect(await detectCamera(reads(Buffer.concat([box("ftyp", Buffer.alloc(8)), box("mdat", Buffer.alloc(100))])).read)).toBeNull();
     expect(await detectCamera(reads(Buffer.alloc(0)).read)).toBeNull();
   });
@@ -84,15 +91,21 @@ describe("a .cube someone adds", () => {
     expect(r.values.length).toBe(33 ** 3 * 3);
     expect([r.values[3]!, r.values[4], r.values[33 * 3 + 4]!]).toEqual([expect.closeTo(1 / 32, 5), 0, expect.closeTo(1 / 32, 5)]);
   });
-  it("refuses a 1D shaper, a short table, a wrong row count, a bad size and numbers out of range", () => {
-    expect(readCube(`LUT_1D_SIZE 1024\n${good}`)).toEqual({ error: expect.stringContaining("1D shaper") });
+  it("composes a 1D shaper with a 3D LUT and refuses wrong row counts, bad sizes and numbers out of range", () => {
+    const shaper4 = ["0 0 0", "0.333333 0.333333 0.333333", "0.666667 0.666667 0.666667", "1 1 1"].join("\n");
+    const body3 = cube((rgb) => rgb, 3).split("\n").slice(3).join("\n");
+    const shaped = readCube(`LUT_1D_SIZE 4\nLUT_3D_SIZE 3\n${shaper4}\n${body3}`);
+    expect("error" in shaped).toBe(false);
+    if (!("error" in shaped)) expect(shaped.size).toBe(33);
+    expect(readCube(`LUT_1D_SIZE 1024\n${good}`)).toEqual({ error: expect.stringContaining("35937 rows where a 1024-point 1D + 33-point 3D LUT has 36961") });
     const rows = good.trim().split("\n");
     expect(readCube(rows.slice(0, -5).join("\n"))).toEqual({ error: expect.stringContaining("35932 rows where a 33-point LUT has 35937") });
-    expect(readCube([...rows, "0 0 0"].join("\n"))).toEqual({ error: expect.stringContaining("more than the 35937 rows") });
+    expect(readCube([...rows, "0 0 0"].join("\n"))).toEqual({ error: expect.stringContaining("35938 rows where a 33-point LUT has 35937") });
     expect(readCube("LUT_3D_SIZE 200\n0 0 0")).toEqual({ error: expect.stringContaining("2 to 129") });
     expect(readCube("LUT_3D_SIZE 2\n0 0 0\n255 255 255\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0")).toEqual({ error: expect.stringContaining("is not three numbers") });
     expect(readCube("0 0 0")).toEqual({ error: expect.stringContaining("no LUT_3D_SIZE") });
-    expect(readCube("LUT_3D_SIZE 2\n0 0 0\nLUT_3D_SIZE 2\n0 0 0")).toEqual({ error: expect.stringContaining("more than one LUT_3D_SIZE") });
+    expect(readCube("LUT_3D_SIZE 2\nLUT_3D_SIZE 2\n0 0 0")).toEqual({ error: expect.stringContaining("more than one LUT_3D_SIZE") });
+    expect(readCube("LUT_3D_SIZE 2\n0 0 0\nLUT_3D_SIZE 2\n0 0 0")).toEqual({ error: expect.stringContaining("Unexpected header") });
     const clamped = readCube(cube((rgb) => rgb, 1));
     expect("error" in clamped).toBe(false);
     if (!("error" in clamped)) expect(clamped.size).toBe(2);
