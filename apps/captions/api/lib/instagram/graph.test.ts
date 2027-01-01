@@ -715,15 +715,18 @@ it("checks crossposts independently of plays and preserves unknown results in a 
     return jsonRes(200, [
       { body: { data: [{ name: "crossposted_views", values: [{ value: 0 }] }] } },
       { body: { error: { message: "This media was not crossposted to Facebook." } } },
+      { body: { error: { message: "Fatal", code: -1, error_subcode: 2207086 } } },
+      { body: { error: { message: "Fatal", error_user_msg: "Reels which are not crossposted to Facebook" } } },
+      { body: { error: { message: "Fatal", code: -1 } } },
       { body: { error: { message: "Invalid metric" } } },
       { body: { data: [] } },
       { body: { data: [{ name: "facebook_views", values: [{ value: 12 }] }] } },
     ]);
   });
-  const ids = ["yes", "no", "failed", "empty", "recommended"];
+  const ids = ["yes", "no", "subcode", "description", "fatal", "failed", "empty", "recommended"];
   const result = await fetchMineInsights(ids, { facebook: "crosspost", fetchImpl: fetchImpl as unknown as typeof fetch });
   expect(requests).toEqual(ids.map(id => id + "/insights?metric=crossposted_views&period=lifetime"));
-  expect(ids.map(id => result.get(id)?.crossposted)).toEqual([true, false, undefined, undefined, undefined]);
+  expect(ids.map(id => result.get(id)?.crossposted)).toEqual([true, false, false, false, undefined, undefined, undefined, undefined]);
 });
 
 describe("fetchMineInsights refused reel metrics", () => {

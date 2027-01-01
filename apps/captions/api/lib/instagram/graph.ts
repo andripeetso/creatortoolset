@@ -431,11 +431,13 @@ export async function fetchMineInsights(
         })),
         opts,
       );
-      // Meta refuses a whole reel item when one reel-only metric (follows, profile_visits) is not valid for it.
-      // Retry only those items with the feed set, so their views and reach still come back.
-      // Preserve an explicit negative before retrying. Unsupported metrics and permission failures are unknown.
-      const notShared = rows.map(({ error }) => opts.facebook && isRec(error) &&
-        /\bnot (?:shared|cross[- ]?posted) (?:to|on) facebook\b/i.test(str(error.message)));
+      // Meta can send just "Fatal" as the message for an unshared Reel. Keep that specific
+      // subcode before retrying, and leave permission and unsupported-metric errors unknown.
+      const notShared = rows.map(({ error }) => opts.facebook && isRec(error) && (
+        error.error_subcode === 2207086 ||
+        /\bnot (?:shared|cross[- ]?posted) (?:to|on) facebook\b/i.test(str(error.error_user_msg) + " " + str(error.message))
+      ));
+      // A refused Reel metric can hide the entire result. Retry those items with the feed set.
       const refused = chunk.filter((id, index) => (opts.facebook === "withViews" || opts.reelIds?.has(id)) && !hasData(rows[index]));
       if (refused.length) {
         try {
