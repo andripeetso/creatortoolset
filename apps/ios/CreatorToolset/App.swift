@@ -376,8 +376,18 @@ enum Orientation {
 enum BackgroundRefresh {
     /// Matches BGTaskSchedulerPermittedIdentifiers in Info.plist.
     static let identifier = (Bundle.main.bundleIdentifier ?? "com.creatortoolset.ios") + ".refresh"
+    private static let preparation = (Bundle.main.bundleIdentifier ?? "com.creatortoolset.ios") + ".prepareUploads"
 
     static func register() {
+        // If iOS suspended a long Photos export, ask for another turn while the phone is idle.
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: preparation, using: .main) { task in
+            MainActor.assumeIsolated {
+                task.expirationHandler = run(done: task.setTaskCompleted(success:)) {
+                    await UploadEngine.shared.reconcile()
+                    await UploadEngine.shared.store.persist()
+                }
+            }
+        }
         // .main: with nil iOS calls this on a background queue, and assumeIsolated below stops the app there.
         BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: .main) { task in
             MainActor.assumeIsolated {
@@ -428,6 +438,22 @@ enum BackgroundRefresh {
         let due = UploadEngine.shared.store.items.lazy.filter(\.isWorking).compactMap(\.nextAttemptAt).filter { $0 > now }.min()
         request.earliestBeginDate = min(normal, due ?? normal)
         try? BGTaskScheduler.shared.submit(request)
+        schedulePreparation()
+    }
+
+    @MainActor static func schedulePreparation() {
+        let engine = UploadEngine.shared
+        let pending = engine.store.items.filter {
+            $0.isWorking && $0.state != .confirming && engine.transfers.onTheWay[$0.id] == nil
+        }
+        if !pending.isEmpty {
+            let prepare = BGProcessingTaskRequest(identifier: preparation)
+            prepare.requiresNetworkConnectivity = true
+            prepare.earliestBeginDate = pending.map { $0.nextAttemptAt ?? Date() }.min()
+            try? BGTaskScheduler.shared.submit(prepare)
+        } else {
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: preparation)
+        }
     }
 }
 

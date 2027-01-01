@@ -27,7 +27,11 @@ The app follows your phone’s light or dark appearance. The five tabs show what
   beside the camera lens as you film. To start an edit, choose **New edit**, pick clips from Photos in order and
   tap **Start**. Uploads continue in the background. The server starts editing when it has all the clips.
 - **Media** opens the Media Library. Tap **Upload** to pick clips from Photos. Transfers continue with the phone
-  locked. If your server uses a plug-in for the Media Library, your clips go there with the same sign-in.
+  locked. With Live Activities enabled, the Lock Screen shows the upload stage, files left and progress.
+  Each file counts equally, including files still in Photos. The last percent waits for server confirmation.
+  iOS 26 and later can give the app extra time to prepare clips while locked. If iOS suspends preparation,
+  the next background wake or opening the app resumes it. Swiping the app away stops background transfers
+  until you reopen it. If your server uses a plug-in for the Media Library, your clips go there with the same sign-in.
   A file the server holds for its blur says in Activity how far it is, as in a chat, until it is ready (read every 5
   seconds while it changes, up to a minute apart while it doesn't, and not at all once it failed, until Retry). A file to
   blur always goes up as it is, never as the phone's own 720p copy: the main computer needs the original.

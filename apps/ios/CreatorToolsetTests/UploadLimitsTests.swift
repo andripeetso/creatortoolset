@@ -164,6 +164,21 @@ final class UploadLimitsTests: XCTestCase {
         XCTAssertEqual(try saved(), store.items)
     }
 
+    func testInterruptedPhotoExportNeverPublishesAPartialOriginal() async throws {
+        let engine = engine()
+        let clip = clips(1)[0]
+        engine.store.add(clip)
+        engine.copyOut = { _, destination in
+            try Data("partial".utf8).write(to: destination)
+            XCTAssertFalse(self.hasCopy(clip.id))
+            throw URLError(.networkConnectionLost)
+        }
+        engine.uploadAll()
+        await engine.reconcile()
+        XCTAssertFalse(hasCopy(clip.id))
+        XCTAssertNotNil(engine.store.item(clip.id)?.nextAttemptAt)
+    }
+
     func testTenPickedClipsHoldThreeCopiesAndTheRestWaitInPhotos() async throws {
         let engine = engine()
         let picked = clips(10)

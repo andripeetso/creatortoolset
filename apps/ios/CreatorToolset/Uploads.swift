@@ -336,6 +336,13 @@ enum AppFiles {
     static let slices: URL = dir("slices")
 
     static func upload(_ id: UUID) -> URL { uploads.appendingPathComponent(id.uuidString) }
+
+    /// Copies can inherit the original's protection. Keep only our staged copy readable after locking.
+    static func allowBackgroundRead(_ file: URL) throws {
+        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                                              ofItemAtPath: file.path)
+    }
+
     /// A security-scoped URL from Files is valid only while we make our own copy.
     static func copySelection(_ source: URL, id: UUID) throws -> Int64 {
         let scoped = source.startAccessingSecurityScopedResource()
@@ -346,6 +353,7 @@ enum AppFiles {
         }
         do {
             try FileManager.default.copyItem(at: source, to: destination)
+            try allowBackgroundRead(destination)
             let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)
             guard let size = attributes[.size] as? NSNumber, size.int64Value > 0 else {
                 throw CocoaError(.fileReadCorruptFile)

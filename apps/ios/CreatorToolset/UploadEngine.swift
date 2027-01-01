@@ -12,7 +12,12 @@ import UIKit
 /// the server's own library, which starts the edit from their upload ids.
 @MainActor
 final class UploadEngine: ObservableObject {
-    static let shared = UploadEngine()
+    static let shared: UploadEngine = {
+        let engine = UploadEngine()
+        engine.display = UploadProgress(store: engine.store)
+        return engine
+    }()
+    private var display: UploadProgress?
 
     let store: UploadStore
     let transfers: Transfers
@@ -134,12 +139,12 @@ final class UploadEngine: ObservableObject {
     /// Upload everything picked, and everything that failed before (a New edit's clips go with their edit). `blur`
     /// (false: Blur faces turned off) applies only to picks in the workspace whose switch was on screen.
     func uploadAll(blur: Bool? = nil, server: String? = nil) {
-        if store.prepareUploads(blur: blur, server: server, workspace: server.flatMap(workspace(on:))) { kick() }
+        if store.prepareUploads(blur: blur, server: server, workspace: server.flatMap(workspace(on:))) { beginUploads() }
     }
 
     /// One clip again from the start of its way: the copy on the phone, then the server's own count.
     func retry(_ id: UUID) {
-        if store.move(id, to: .preparing, UploadStore.resetRetry) { kick() }
+        if store.move(id, to: .preparing, UploadStore.resetRetry) { beginUploads() }
     }
 
     /// The uploads taken off before they were in (Activity's Remove, Stop and remove), by id, persisted in a dedicated
@@ -230,6 +235,11 @@ final class UploadEngine: ObservableObject {
                 $0.note = nil
             }
         }
+        beginUploads()
+    }
+
+    private func beginUploads() {
+        display?.begin(userInitiated: true)
         kick()
     }
 
@@ -278,6 +288,7 @@ final class UploadEngine: ObservableObject {
         Task {
             for task in pending { await task.value }
             await store.persist()
+            await display?.flush()
             wakes.removeValue(forKey: token)?()
             endHandoffIfIdle()
         }
@@ -286,9 +297,12 @@ final class UploadEngine: ObservableObject {
     private func endHandoff() {
         guard handoff != .invalid else { return }
         store.flush()
-        if UIApplication.shared.applicationState == .background, self === Self.shared,
-           store.items.contains(where: { $0.isWorking && $0.nextAttemptAt != nil && transfers.onTheWay[$0.id] == nil }) {
-            BackgroundRefresh.schedule()
+        if UIApplication.shared.applicationState == .background, self === Self.shared {
+            if store.items.contains(where: { $0.isWorking && $0.nextAttemptAt != nil && transfers.onTheWay[$0.id] == nil }) {
+                BackgroundRefresh.schedule()
+            } else {
+                BackgroundRefresh.schedulePreparation()
+            }
         }
         UIApplication.shared.endBackgroundTask(handoff)
         handoff = .invalid
@@ -316,6 +330,7 @@ final class UploadEngine: ObservableObject {
         timer?.invalidate()
         timer = nil
         guard active else { return }
+        display?.begin(userInitiated: false)
         timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in
             MainActor.assumeIsolated { UploadEngine.shared.kick() }
         }
@@ -374,13 +389,15 @@ final class UploadEngine: ObservableObject {
                 note(id, "Getting it from Photos…")
                 exporting.insert(id)
                 defer { exporting.remove(id) }
-                guard let exported = try await copyOut(assetId, AppFiles.upload(id)) else {
+                // An interrupted iCloud download must never look like an upload-ready original on relaunch.
+                let partial = AppFiles.slices.appendingPathComponent("\(id.uuidString)-photos")
+                defer { try? FileManager.default.removeItem(at: partial) }
+                guard let exported = try await copyOut(assetId, partial) else {
                     return fail(id, "This clip is no longer in Photos")
                 }
-                guard store.item(id) != nil else {
-                    try? FileManager.default.removeItem(at: AppFiles.upload(id))
-                    return
-                }
+                guard store.item(id)?.state == .preparing else { return }
+                try AppFiles.allowBackgroundRead(partial)
+                try FileManager.default.moveItem(at: partial, to: AppFiles.upload(id))
                 store.update(id) {
                     $0.size = exported.size
                     $0.filename = exported.filename

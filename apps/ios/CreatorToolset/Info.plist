@@ -13,9 +13,12 @@
 			</array>
 		</dict>
 	</array>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>fetch</string>
+		<string>processing</string>
 		<string>audio</string>
 	</array>
 	<key>SentryDSN</key>
@@ -23,6 +26,8 @@
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER).refresh</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).prepareUploads</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).uploads.*</string>
 	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
