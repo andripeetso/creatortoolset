@@ -9,6 +9,7 @@ import { workspaceContext } from "../lib/workshop/context";
 import type { TrialDecision, TrialRanking } from "../../contracts/social";
 import { addToFinals, belowHd } from "./finals";
 import { probe } from "./media/probe";
+import { fetchMineInsights, withGraphCreds } from "../lib/instagram/graph";
 import { trialRanking } from "./trial-ranking";
 import { schedulerInsights } from "./insights";
 import { aiFor, completeWithFallback } from "../ai-complete";
@@ -858,25 +859,41 @@ socialApp.get("/calendar-history", async c => {
     throw new Invalid("Choose calendar dates.");
   const profiles = accounts(s).filter(a => a.platform === "instagram");
   const warnings: string[] = [];
+  // A Publisher trial stays identifiable after release, even before the first trial report.
+  const published = profiles.length ? calendar(s, await videos(s)).filter(p => p.trial && p.state === "done") : [];
   const groups = await Promise.all(profiles.map(async a => {
     try {
       const feed = await instagramGrid(a, { from, until, signal: c.req.raw.signal });
       const report = storedReport(s, a);
       const trials = new Map((report ? withDecisions(s, a, report).rows : []).map(r => [r.id, r]));
+      const originals = new Set(published.filter(p => p.account === a.key).map(p => p.mediaId));
       const phone = new Set(db().prepare("SELECT media FROM social_phone_posts WHERE " + profileWhere)
         .all(...trialKeys(s, a)).map(r => r.media));
-      return feed.map((m): CalendarPost => {
+      const posts = feed.map((m): CalendarPost => {
         const trial = trials.get(m.id);
-        const confirmed = trial && (!trial.inferred || trial.classification === "trial");
+        const confirmed = originals.has(m.id) || (trial && (!trial.inferred || trial.classification === "trial"));
+        const released = trial?.released || (typeof m.shared === "boolean" ? m.shared : undefined);
+        const likely = trial?.classification !== "regular" && m.shared === false;
         const kind = m.kind !== "Reel" ? m.kind ?? "Post"
-          : confirmed ? (m.shared || trial.released ? "Released trial" : "Trial")
-          : trial?.classification !== "regular" && m.shared === false ? "Likely trial" : "Reel";
+          : confirmed ? (released ? "Released trial" : "Trial")
+          : likely ? "Likely trial" : "Reel";
         return {
           id: "instagram/" + a.key + "/" + m.id, mediaId: m.id, account: a.key, handle: a.handle, platform: "instagram",
           itemId: "", versionId: "", title: m.title, label: m.title, caption: m.caption ?? "", at: m.at, finishedAt: m.at,
           url: m.url, state: "done", instagram: { cover: m.cover, kind }, mobile: phone.has(m.id) ? 1 : null,
+          trialStatus: m.kind === "Reel" && (confirmed || likely) ? { released, crossposted: trial?.crossposted || undefined } : undefined,
         };
       });
+      const candidates = posts.filter(p => p.trialStatus);
+      if (a.token && candidates.length) {
+        const stats = await withGraphCreds({ token: a.token, userId: a.platformId }, () =>
+          fetchMineInsights(candidates.map(p => p.mediaId!), { facebook: "crosspost", signal: c.req.raw.signal }));
+        for (const p of candidates) {
+          const crossposted = stats.get(p.mediaId!)?.crossposted;
+          if (crossposted !== undefined) p.trialStatus!.crossposted = crossposted;
+        }
+      }
+      return posts;
     } catch {
       warnings.push("Couldn’t load Instagram history for @" + a.handle + ".");
       return [];

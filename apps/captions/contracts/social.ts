@@ -40,9 +40,15 @@ export interface InstagramHistory {
   warnings: string[];
 }
 
+export interface TrialStatus {
+  released?: boolean;
+  crossposted?: boolean;
+}
+
 export interface CalendarPost extends Omit<Publication, "state"> {
   /** Verified Publisher mobile session, or a manual label on imported Instagram posts. */
   mobile?: number | null;
+  trialStatus?: TrialStatus;
   instagram?: { cover?: string; kind: "Trial" | "Likely trial" | "Released trial" | "Reel" | "Post" | "Carousel" };
   state: Publication["state"] | "scheduled" | "cancelled";
   title: string;
@@ -193,10 +199,9 @@ export interface TrialDecision {
   match?: "shared" | "different";
 }
 
-export interface RankedTrial extends TrialDecision {
+export interface RankedTrial extends TrialDecision, TrialStatus {
   lifetime?: number;
   observedAt?: number;
-  released?: boolean;
   facebookViews?: number;
   captionMatch?: string;
 

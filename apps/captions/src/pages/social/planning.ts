@@ -7,24 +7,39 @@ export const dayKey = (d: Date) => [d.getFullYear(), pad(d.getMonth() + 1), pad(
 export const thumb = (id: string) => "/api/library/media/" + encodeURIComponent(id) + "/thumb";
 export const calendarCover = (p: CalendarPost) => p.instagram ? p.instagram.cover : thumb(p.versionId);
 export const calendarKind = (p: CalendarPost) =>
-  p.instagram?.kind ?? (p.trial ? "Trial" : p.platform === "instagram" ? "Regular Reel" : "");
+  p.trialStatus?.released ? "Public" : p.instagram?.kind ?? (p.trial ? "Trial" : p.platform === "instagram" ? "Regular Reel" : "");
+
+const answer = (value?: boolean) => value === undefined ? "Unknown" : value ? "Yes" : "No";
+export const facebookStatus = (p: CalendarPost) =>
+  p.trialStatus ? "FB via IG · " + answer(p.trialStatus.crossposted) : "";
+export const trialDetails = (p: CalendarPost) => p.trialStatus ? [
+  "Public on Instagram · " + answer(p.trialStatus.released),
+  "Shared to Facebook through Instagram · " + answer(p.trialStatus.crossposted),
+] : [];
+
 export const calendarSource = (p: CalendarPost) =>
   p.instagram ? (p.mobile ? "Instagram · Phone" : "Instagram import") : p.mobile ? "Publisher · Mobile" : "Publisher";
 
 // The same Reel can arrive from both Publisher and the Instagram feed, or on overlapping pages.
 export function mergeHistory(local: CalendarPost[], imported: CalendarPost[]) {
-  const seen = new Set<string>();
+  const seen = new Map<string, CalendarPost>();
   const keys = (p: CalendarPost) => [p.mediaId, p.url?.split(/[?#]/)[0]?.replace(/\/$/, "")]
     .filter(Boolean).map(value => p.account + "/" + value);
-  for (const p of local) for (const key of keys(p)) seen.add(key);
   const extra = imported.filter(p => {
     if (!p.instagram) return false;
     const aliases = keys(p);
     if (aliases.some(k => seen.has(k))) return false;
-    for (const key of aliases) seen.add(key);
+    for (const key of aliases) seen.set(key, p);
     return true;
   });
-  return [...local, ...extra].sort((a, b) => a.at - b.at);
+  const matched = new Set<CalendarPost>();
+  const posts = local.map(p => {
+    const remote = keys(p).map(key => seen.get(key)).find(Boolean);
+    if (remote) matched.add(remote);
+    // Keep Publisher's file and schedule. A missing history entry leaves both answers unknown.
+    return p.trial && p.state === "done" ? { ...p, trialStatus: remote?.trialStatus ?? p.trialStatus ?? {} } : p;
+  });
+  return [...posts, ...extra.filter(p => !matched.has(p))].sort((a, b) => a.at - b.at);
 }
 
 export const status = {

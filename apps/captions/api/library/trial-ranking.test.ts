@@ -29,6 +29,7 @@ it("imports the complete account, merges local trials and checks older Page vide
       return { body: { data: [
         { name: "views", values: [{ value: id === "b" ? 120 : 0 }] },
         { name: "facebook_views", values: [{ value: id === "c" ? 50 : 0 }] },
+        ...(id === "c" ? [{ name: "crossposted_views", values: [{ value: 50 }] }] : []),
       ] } };
     }));
   });
@@ -36,10 +37,27 @@ it("imports the complete account, merges local trials and checks older Page vide
   expect(result.rows.map((r) => [r.id, r.views, r.facebook])).toEqual([
     ["b", 120, "unmatched"], ["a", 0, "unmatched"], ["c", 0, "shared"], ["d", 0, "review"], ["e", undefined, "review"],
   ]);
+  expect(result.rows[2]).toMatchObject({ crossposted: true, reason: "Shared through Instagram" });
   expect(result.rows[0]?.inferred).toBe(true);
   expect(result.rows[1]?.title).toBe("Cut A");
   expect(result.warnings.join()).toContain("no feed status");
   expect(result.warnings.join()).toContain("without a trial snapshot");
+});
+
+it("distinguishes Facebook recommendations and separate uploads from a crosspost through Instagram", async () => {
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (url.includes("/media?")) return Response.json({ data: [reel("a"), reel("b")] });
+    if (url.includes("/videos?")) return Response.json({ data: [] });
+    const batch = JSON.parse((init.body as URLSearchParams).get("batch")!) as { relative_url: string }[];
+    return Response.json(batch.map(() => ({ body: { data: [
+      { name: "views", values: [{ value: 100 }] },
+      { name: "facebook_views", values: [{ value: 12 }] },
+    ] } })));
+  });
+  const result = await trialRanking(ig, [page], [post, { ...post, account: "fb", platform: "facebook", trial: undefined }]);
+  expect(result.rows.find(r => r.id === "a")).toMatchObject({ facebook: "shared", reason: "Published on Facebook" });
+  expect(result.rows.find(r => r.id === "b")).toMatchObject({ facebook: "review", reason: "Facebook views may include recommendations" });
+  expect(result.rows.every(r => r.crossposted === undefined)).toBe(true);
 });
 
 it("keeps confirmed shares separate from failed, pending and unverified Facebook delivery", async () => {

@@ -707,6 +707,25 @@ describe("Business Discovery", () => {
   });
 });
 
+it("checks crossposts independently of plays and preserves unknown results in a partial batch", async () => {
+  const requests: string[] = [];
+  const fetchImpl = vi.fn(async (_input: string | URL, init?: RequestInit) => {
+    const batch = JSON.parse(new URLSearchParams(String(init?.body)).get("batch")!) as Array<{ relative_url: string }>;
+    requests.push(...batch.map(r => r.relative_url));
+    return jsonRes(200, [
+      { body: { data: [{ name: "crossposted_views", values: [{ value: 0 }] }] } },
+      { body: { error: { message: "This media was not crossposted to Facebook." } } },
+      { body: { error: { message: "Invalid metric" } } },
+      { body: { data: [] } },
+      { body: { data: [{ name: "facebook_views", values: [{ value: 12 }] }] } },
+    ]);
+  });
+  const ids = ["yes", "no", "failed", "empty", "recommended"];
+  const result = await fetchMineInsights(ids, { facebook: "crosspost", fetchImpl: fetchImpl as unknown as typeof fetch });
+  expect(requests).toEqual(ids.map(id => id + "/insights?metric=crossposted_views&period=lifetime"));
+  expect(ids.map(id => result.get(id)?.crossposted)).toEqual([true, false, undefined, undefined, undefined]);
+});
+
 describe("fetchMineInsights refused reel metrics", () => {
   it("retries a reel Meta refuses for its reel-only metrics with the feed set, so its views and reach still come back", async () => {
     const batches: Array<Array<{ relative_url: string }>> = [];

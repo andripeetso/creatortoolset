@@ -565,15 +565,21 @@ it("merges Instagram history with local trials and keeps imported events read-on
   const done = { ...post, state: "done", at, mediaId: "111", label: "Finished", mobile: 1 };
   const remote = { ...done, instagram: { kind: "Reel" }, itemId: "", versionId: "", trial: undefined, mobile: null };
   await show(url => url.includes("/calendar-history?") ? { warnings: [], posts: [
-    { ...remote, id: "duplicate", label: "Duplicate" },
+    { ...remote, id: "duplicate", label: "Duplicate", trialStatus: { released: true, crossposted: true } },
     { ...remote, id: "external", mediaId: "222", label: "From Instagram", url: "https://www.instagram.com/reel/sample/" },
   ] } : { ...home, posts: [done] }, "/scheduler/calendar?account=ig2&day=" + at);
   expect(document.querySelector('button[title*="Duplicate"]')).toBeNull();
   const local = document.querySelector<HTMLButtonElement>('button[title*="Finished"]')!;
-  expect(local.textContent).toContain("Trial");
+  expect(local.textContent).toContain("Public");
+  expect(local.textContent).toContain("FB via IG · Yes");
   expect(local.textContent).toContain("Publisher · Mobile");
   await click(local);
-  expect(button("Release or repost")).toBeTruthy();
+  expect(document.body.textContent).toContain("Shared to Facebook through Instagram · Yes");
+  expect(document.body.textContent).toContain("Public on Instagram · Yes");
+  await press("Release or repost");
+  expect(document.body.textContent).toContain("Visible in the Instagram feed");
+  expect(document.body.textContent).not.toContain("Release original");
+  await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
   await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
   await click(document.querySelector<HTMLButtonElement>('button[title*="From Instagram"]')!);
   const dialog = document.querySelector('[role="dialog"]')!;

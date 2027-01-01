@@ -116,6 +116,9 @@ export function FacebookTrials(props: Panel) {
                     <p className="text-xs text-muted-foreground">
                       {row.classification === "regular" ? "Regular" : row.inferred && !row.classification ? "Likely trial" : "Trial"}{row.released && " · Public"}{row.at ? " · " + date.format(row.at) : ""}
                     </p>
+                    {row.crossposted !== undefined && row.reason !== "Shared through Instagram" && (
+                      <p className="text-xs">{row.crossposted ? "Shared through Instagram" : "Not shared through Instagram"}</p>
+                    )}
                     {row.reason && <p className="text-xs">{row.facebookUrl ?
                       <a href={row.facebookUrl} target="_blank" rel="noreferrer" className="underline">{row.reason}</a> : row.reason}</p>}
                   </div>

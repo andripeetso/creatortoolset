@@ -232,6 +232,7 @@ export interface CatalogItem {
     shares?: number;
     views?: number;
     facebookViews?: number;
+    crossposted?: boolean;
     interactions?: number;
     avgWatchMs?: number;
     /** Reels only. */

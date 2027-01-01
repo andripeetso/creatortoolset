@@ -140,10 +140,13 @@ export function insightsFromGraph(raw: unknown): CatalogItem["insights"] {
     if (!isRec(row)) continue;
     const name = str(row.name);
     const values = Array.isArray(row.values) ? row.values[0] : null;
-    const value = isRec(values) ? optCount(values.value) : optCount(row.value);
+    const count = isRec(values) ? values.value : row.value;
+    const value = optCount(count);
     if (value === undefined) continue;
     if (name === "views" || name === "plays") out.views = value;
     else if (name === "facebook_views") out.facebookViews = value;
+    // Only a crosspost returns this metric, even at zero plays. Facebook views also include recommendations.
+    else if (name === "crossposted_views" && value >= 0 && String(count).trim()) out.crossposted = true;
     else if (name === "reach") out.reach = value;
     else if (name === "saved") out.saved = value;
     else if (name === "shares") out.shares = value;
@@ -410,11 +413,12 @@ export async function fetchMineSharedToFeed(
 /** Lifetime insights per media. Ids in `reelIds` get the reel metric set; every other id gets the feed set. */
 export async function fetchMineInsights(
   graphIds: string[],
-  opts: { signal?: AbortSignal; fetchImpl?: typeof fetch; reelIds?: ReadonlySet<string>; includeFacebookViews?: boolean } = {},
+  opts: { signal?: AbortSignal; fetchImpl?: typeof fetch; reelIds?: ReadonlySet<string>; facebook?: "crosspost" | "withViews" } = {},
 ): Promise<Map<string, NonNullable<CatalogItem["insights"]>>> {
   const out = new Map<string, NonNullable<CatalogItem["insights"]>>();
   const ids = [...new Set(graphIds.filter(Boolean))];
   const insightUrl = (id: string, metrics: readonly string[]) => `${id}/insights?metric=${metrics.join(",")}&period=lifetime`;
+  const facebookMetrics = opts.facebook === "withViews" ? ["views", "facebook_views", "crossposted_views"] : ["crossposted_views"];
   const hasData = (row: Rec | undefined) => !!row && Array.isArray(row.data);
   for (let i = 0; i < ids.length; i += 20) {
     opts.signal?.throwIfAborted();
@@ -423,13 +427,16 @@ export async function fetchMineInsights(
       const rows = await graphBatch(
         chunk.map((id) => ({
           method: "GET",
-          relative_url: insightUrl(id, opts.includeFacebookViews ? ["views", "facebook_views"] : opts.reelIds?.has(id) ? REEL_INSIGHT_METRICS : FEED_INSIGHT_METRICS),
+          relative_url: insightUrl(id, opts.facebook ? facebookMetrics : opts.reelIds?.has(id) ? REEL_INSIGHT_METRICS : FEED_INSIGHT_METRICS),
         })),
         opts,
       );
       // Meta refuses a whole reel item when one reel-only metric (follows, profile_visits) is not valid for it.
       // Retry only those items with the feed set, so their views and reach still come back.
-      const refused = chunk.filter((id, index) => (opts.includeFacebookViews || opts.reelIds?.has(id)) && !hasData(rows[index]));
+      // Preserve an explicit negative before retrying. Unsupported metrics and permission failures are unknown.
+      const notShared = rows.map(({ error }) => opts.facebook && isRec(error) &&
+        /\bnot (?:shared|cross[- ]?posted) (?:to|on) facebook\b/i.test(str(error.message)));
+      const refused = chunk.filter((id, index) => (opts.facebook === "withViews" || opts.reelIds?.has(id)) && !hasData(rows[index]));
       if (refused.length) {
         try {
           const retry = await graphBatch(
@@ -445,7 +452,8 @@ export async function fetchMineInsights(
       }
       chunk.forEach((id, index) => {
         const insights = insightsFromGraph(rows[index]);
-        if (insights) out.set(id, insights);
+        if (notShared[index]) out.set(id, { ...insights, crossposted: false });
+        else if (insights) out.set(id, insights);
       });
     } catch {
       /* nested insights on /media already tried */

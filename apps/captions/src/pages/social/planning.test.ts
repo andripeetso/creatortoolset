@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import type { CalendarPost } from "@contracts/social";
-import { fillSlots, trialRates, usualTimes } from "./planning";
+import { calendarKind, facebookStatus, fillSlots, mergeHistory, trialDetails, trialRates, usualTimes } from "./planning";
 
 const at = (day: string) => +new Date("2032-" + day);
 const post = (day: string, account = "ig", state: CalendarPost["state"] = "scheduled"): CalendarPost => ({
@@ -58,4 +58,16 @@ it("interprets daily slots in the chosen zone across midnight and skips a missin
   expect(fillSlots("2026-03-08", ["02:30"], 1, [], "ig", Date.parse("2026-03-08T05:00Z"), "America/New_York")).toEqual([
     Date.parse("2026-03-09T06:30Z"),
   ]);
+});
+
+it("only enriches published trials from the same account and keeps missing checks unknown", () => {
+  const trial = { ...post("01-30T08:00", "ig", "done"), trial: "auto" as const, mediaId: "42" };
+  const imported = { ...trial, account: "other", instagram: { kind: "Released trial" as const },
+    trialStatus: { released: true, crossposted: false } };
+  const [local] = mergeHistory([trial], [imported]);
+  expect(trialDetails(local!)).toEqual(["Public on Instagram · Unknown", "Shared to Facebook through Instagram · Unknown"]);
+  const [released] = mergeHistory([trial], [{ ...imported, account: "ig" }]);
+  expect(calendarKind(released!)).toBe("Public");
+  expect(facebookStatus(released!)).toBe("FB via IG · No");
+  expect(mergeHistory([{ ...trial, state: "scheduled" }], [])[0]?.trialStatus).toBeUndefined();
 });

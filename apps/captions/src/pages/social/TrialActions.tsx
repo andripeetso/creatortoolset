@@ -42,6 +42,7 @@ function TrialOptions({ home, account, title, cover, url, mediaId, post, caption
   const source = useAction();
   const [checking, setChecking] = useState(false);
   const [visible, setVisible] = useState<boolean>();
+  const released = visible || row?.released || post?.trialStatus?.released;
   useEffect(() => {
     if (!checking || !mediaId) return;
     const controller = new AbortController();
@@ -111,7 +112,7 @@ function TrialOptions({ home, account, title, cover, url, mediaId, post, caption
           </div>
         </div>
         <section className="space-y-2">
-          {visible || row?.released || row?.classification === "regular" ? <p role="status">{visible || row?.released ? "Visible in the Instagram feed" : "Marked as a regular Reel"}</p>
+          {released || row?.classification === "regular" ? <p role="status">{released ? "Visible in the Instagram feed" : "Marked as a regular Reel"}</p>
           : row?.inferred && !row.classification ? <p className={muted}>Check this Reel in Instagram and confirm it’s a trial before releasing it.</p> : <>
           <h3 className="font-semibold">Release original</h3>
           <p className={muted}>Keep the views and comments. For an active trial, open <strong>View insights</strong> in Instagram and tap <strong>Share to everyone</strong>.</p>
@@ -119,8 +120,8 @@ function TrialOptions({ home, account, title, cover, url, mediaId, post, caption
           {visible === false && <p role="status" className="text-sm">Release not confirmed. Check Instagram.</p>}
           {url ? (
             <Button asChild variant="outline" className="min-h-11 w-full">
-              <a href={url} target="_blank" rel="noreferrer" onClick={() => { if (!visible && !row?.released && mediaId) setChecking(true); }}>
-                {row?.released || row?.classification === "regular" || (row?.inferred && !row.classification) || visible ? "View in Instagram" : "Release in Instagram"} <ExternalLink aria-hidden /></a>
+              <a href={url} target="_blank" rel="noreferrer" onClick={() => { if (!released && mediaId) setChecking(true); }}>
+                {released || row?.classification === "regular" || (row?.inferred && !row.classification) ? "View in Instagram" : "Release in Instagram"} <ExternalLink aria-hidden /></a>
             </Button>
           ) : <p className={muted}>Instagram didn’t return a link. Open this trial from your Reels tab.</p>}
         </section>

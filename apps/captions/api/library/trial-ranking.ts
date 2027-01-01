@@ -82,7 +82,7 @@ export async function trialRanking(ig: StoredAccount, pages: StoredAccount[], po
   const [[metrics, flags], histories] = await Promise.all([
     withGraphCreds({ token: ig.token, userId: ig.platformId }, () =>
       Promise.all([
-        fetchMineInsights(ids, { includeFacebookViews: true, signal }),
+        fetchMineInsights(ids, { facebook: "withViews", signal }),
         fetchMineSharedToFeed(older, { signal }),
       ])),
     Promise.allSettled(pages.map((page) => facebookVideos(page, signal, since))),
@@ -105,6 +105,7 @@ export async function trialRanking(ig: StoredAccount, pages: StoredAccount[], po
     const stats = metrics.get(row.id);
     const feed = observed.get(row.id) ?? flags.get(row.id);
     row.released = row.released || publicIds.has(row.id) || feed === true;
+    row.crossposted = stats?.crossposted ?? row.crossposted;
     if (row.released && !row.observedAt) row.views = undefined;
     row.lifetime = stats?.views ?? row.lifetime;
     if (!row.released && feed === false && stats?.views !== undefined) {
@@ -116,14 +117,17 @@ export async function trialRanking(ig: StoredAccount, pages: StoredAccount[], po
     if (key && matches.has(key)) row.captionMatch = matches.get(key) ?? "";
     else if (!since && !incomplete) row.captionMatch = undefined;
     if (row.facebook === "shared") continue;
-    if (row.facebookViews) {
+    if (row.crossposted) {
       row.facebook = "shared";
-      row.reason = "Facebook views recorded";
+      row.reason = "Shared through Instagram";
+    } else if (row.facebookViews) {
+      row.facebook = "review";
+      row.reason = "Facebook views may include recommendations";
     } else if (row.captionMatch !== undefined && row.facebook === "unmatched") {
       row.facebook = "review";
       row.reason = "Same caption on Facebook";
       row.facebookUrl = row.captionMatch || undefined;
-    } else if (row.facebook === "unmatched" && (incomplete || !key || row.facebookViews === undefined)) {
+    } else if (row.facebook === "unmatched" && (incomplete || !key || (row.crossposted === undefined && row.facebookViews === undefined))) {
       row.facebook = "review";
       row.reason = incomplete ? "Incomplete Page history" : !key ? "No caption to compare" : "Facebook views unavailable";
     }

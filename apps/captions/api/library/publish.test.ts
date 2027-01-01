@@ -982,7 +982,7 @@ it("loads paginated Instagram history within calendar boundaries and persists ma
     { data: [item("100", until), item("101", until - 1)], paging: { next: "ignore", cursors: { after: "next" } } });
   const read = async () => (await (await call("/api/library/social/calendar-history?from=" + from + "&until=" + until)).json()) as SocialHome;
   const history = await read();
-  expect(seen).toHaveLength(2);
+  expect(seen).toHaveLength(3);
   expect(history.posts.map(p => [p.mediaId, p.instagram?.kind, p.mobile])).toEqual([
     ["101", "Reel", null], ["103", "Likely trial", null],
   ]);
@@ -994,6 +994,30 @@ it("loads paginated Instagram history within calendar boundaries and persists ma
   expect((await read()).posts[1]?.mobile).toBe(1);
   await call(route, { ...body, phone: false });
   expect((await read()).posts[1]?.mobile).toBeNull();
+});
+
+it("checks a published trial on the calendar before any trial report, keeping release and crossposting independent", async () => {
+  process.env.PUBLIC_ORIGIN = "https://studio.example.com";
+  const f = await final();
+  meta();
+  await f.send({ accounts: ["instagram:ig1"], trial: "auto" });
+  expect(await settled(f.at)).toMatchObject([{ state: "done" }]);
+  const at = Date.now();
+  const read = async (shared: boolean, body: unknown) => {
+    meta(url => url.includes("/media?") ? { data: [{
+      id: "post1", media_product_type: "REELS", media_type: "VIDEO", is_shared_to_feed: shared,
+      permalink: "https://www.instagram.com/reel/TINY1/", timestamp: new Date(at).toISOString(),
+    }] } : [{ body }]);
+    const res = await call("/api/library/social/calendar-history?from=" + (at - 10000) + "&until=" + (at + 10000));
+    return ((await res.json()) as SocialHome).posts[0];
+  };
+  expect(await read(false, { data: [{ name: "crossposted_views", values: [{ value: 0 }] }] })).toMatchObject({
+    instagram: { kind: "Trial" }, trialStatus: { released: false, crossposted: true },
+  });
+  expect(await read(true, { error: { message: "Media is not shared to Facebook" } })).toMatchObject({
+    instagram: { kind: "Released trial" }, trialStatus: { released: true, crossposted: false },
+  });
+  expect((await read(true, { error: { message: "Permission denied" } }))?.trialStatus).toEqual({ released: true });
 });
 
 it("records mobile Publisher sessions for immediate and scheduled regular Reels", async () => {

@@ -7,7 +7,7 @@ import { occupiedMinutes, slotsBetween, type PostingTimes } from "@contracts/pos
 import { destinationName, type CalendarPost } from "@contracts/social";
 import type { PublishAccount } from "@contracts/publish";
 import { Button } from "@/components/ui/button";
-import { dayKey, needsAttention, postsByDay, status, calendarKind, calendarSource } from "./planning";
+import { dayKey, needsAttention, postsByDay, status, calendarKind, calendarSource, facebookStatus, trialDetails } from "./planning";
 import { muted } from "./shared";
 
 export const network = (name: string) => (name === "instagram" ? "IG" : name === "facebook" ? "FB" : "YT");
@@ -214,7 +214,7 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
                     key={row.id}
                     draggable={movable}
                     disabled={disabled}
-                    aria-label={[row.label, when(row.at), destinationName(row), calendarKind(row), calendarSource(row), status[row.state]]
+                    aria-label={[row.label, when(row.at), destinationName(row), calendarKind(row), ...trialDetails(row), calendarSource(row), status[row.state]]
                       .filter(Boolean)
                       .join(" · ")}
                     onDragStart={(e) => {
@@ -249,6 +249,7 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
                       <span className="line-clamp-2 break-words font-semibold">
                         {row.label.replace(/\.(mp4|mov|m4v)$/i, "") || row.title}
                       </span>
+                      {row.trialStatus && <span className="block truncate">{facebookStatus(row)}</span>}
                       <span className="block truncate text-muted-foreground">
                         {network(row.platform)} · @{row.handle}
                       </span>

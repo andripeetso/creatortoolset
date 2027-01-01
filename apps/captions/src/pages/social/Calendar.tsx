@@ -19,7 +19,7 @@ import { Alert, base, input, social, useAction, useReport, type Panel } from "./
 
 import { Queue } from "./Queue";
 import { Series } from "./Series";
-import { dayKey, status, thumb, calendarKind, calendarSource, mergeHistory, postsByDay, needsAttention } from "./planning";
+import { dayKey, status, thumb, calendarKind, calendarSource, facebookStatus, trialDetails, mergeHistory, postsByDay, needsAttention } from "./planning";
 
 const planOf = (p: CalendarPost): Plan => ({
   at: p.at,
@@ -227,11 +227,12 @@ export function Calendar(
               {status[p.state]} · {when(p.finishedAt ?? p.at)}
             </p>
             <p className="text-xs text-muted-foreground">{zone}</p>
+            {trialDetails(p).map(line => <p key={line} className="mt-1 text-sm">{line}</p>)}
             {!!p.lateMinutes && <p className="text-xs text-muted-foreground">Skip after {p.lateMinutes} minutes</p>}
             {p.state === "scheduled" && p.at < Date.now() && <p className="text-amber-400">Past the scheduled time</p>}
           </div>
           <div className="flex flex-wrap gap-2">
-            {p.state === "done" && (p.trial || p.instagram?.kind === "Trial") && (
+            {p.state === "done" && (p.trial || p.instagram?.kind === "Trial" || p.instagram?.kind === "Released trial") && (
               <TrialActions home={home} account={p.account} editable={editable} refresh={refresh}
                 title={p.label || p.title} post={p} url={p.url} mediaId={p.mediaId} cover={p.instagram?.cover}
                 onRelease={props.refreshHistory} />
@@ -514,7 +515,7 @@ function Month({
   const upcoming = posts.filter((p) => p.state === "scheduled" && p.at > timestamp).sort((a, b) => a.at - b.at)[0];
   const label = (p: CalendarPost) => (p.label || p.title).replace(/\.(mp4|mov|m4v|webm)$/i, "");
   const describe = (p: CalendarPost) =>
-    [clock.time(p.at), destinationName(p), label(p), calendarKind(p), status[p.state], calendarSource(p)].filter(Boolean).join(" · ");
+    [clock.time(p.at), destinationName(p), label(p), calendarKind(p), ...trialDetails(p), status[p.state], calendarSource(p)].filter(Boolean).join(" · ");
   return (
     <section className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -642,6 +643,7 @@ function Month({
                       </span>
                       <span className="block truncate">{label(p)}</span>
                       <span className="block truncate text-[11px] lg:hidden">{check ? "Check" : calendarKind(p) || status[p.state]}</span>
+                      {p.trialStatus && <span className="block truncate text-[11px]">{facebookStatus(p)}</span>}
                       {(p.instagram || !!p.mobile) && <span className="hidden truncate text-[11px] opacity-80 lg:block">{calendarSource(p)}</span>}
                     </span>
                   </button>
@@ -692,6 +694,7 @@ function Month({
                   <span className="block text-xs text-muted-foreground">
                     {calendarKind(p) && calendarKind(p) + " · "}{status[p.state]}
                     {(p.instagram || !!p.mobile) && " · " + (p.mobile ? p.instagram ? "Phone" : "Mobile" : "Imported")}
+                    {p.trialStatus && <span className="block">{facebookStatus(p)}</span>}
                   </span>
                 </span>
               </button>
