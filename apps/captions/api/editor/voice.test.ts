@@ -60,13 +60,13 @@ const elevenLabs = vi.fn(async (input: string | URL | Request, init?: RequestIni
     return Response.json({
       has_more: new URL(url).searchParams.get("page") === "0",
       voices: [
-        { voice_id: "vTXE4HycltDRUu5VX8bb", public_owner_id: "owner_mateo", name: "Mateo", preview_url: "https://example.com/mateo.mp3", accent: "polish" },
+        { voice_id: "vTXE4HycltDRUu5VX8bb", public_owner_id: "owner_mateo", name: "Mateo", category: "professional", fine_tuning: { state: { eleven_v4: "queued", eleven_multilingual_v2: "fine_tuned" } }, preview_url: "https://example.com/mateo.mp3", accent: "polish" },
       ],
     });
   }
   if (url.includes("/v1/voices/vTXE4HycltDRUu5VX8bb")) {
     if (lookupStatus !== 200) return Response.json({ detail: { message: "refused" } }, { status: lookupStatus });
-    return Response.json({ voice_id: professionalVoice, name: "Mateo", category: "professional", labels: { accent: "polish" } });
+    return Response.json({ voice_id: professionalVoice, name: "Mateo", category: "professional", fine_tuning: { state: { eleven_v4: "fine_tuned" } }, labels: { accent: "polish" } });
   }
   if (url.includes("/v1/voices/")) {
     return Response.json({ detail: { status: "voice_not_found", message: "Voice not found" } }, { status: 404 });
@@ -111,8 +111,8 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     expect(status).toBe(200);
     expect(body).toEqual({
       voices: [
-        { id: "v_mine", name: "Jordan", own: true, link: "https://elevenlabs.io/app/voice-library?voiceId=v_mine" },
-        { id: "v_stock", name: "Sam", own: false, preview: "https://example.com/sam.mp3", accent: "british", link: "https://elevenlabs.io/app/voice-library?voiceId=v_stock" },
+        { id: "v_mine", name: "Jordan", own: true, category: "cloned", link: "https://elevenlabs.io/app/voice-library?voiceId=v_mine" },
+        { id: "v_stock", name: "Sam", own: false, category: "premade", preview: "https://example.com/sam.mp3", accent: "british", link: "https://elevenlabs.io/app/voice-library?voiceId=v_stock" },
       ],
       last: null,
       libraryUrl: "https://elevenlabs.io/app/voice-library",
@@ -355,15 +355,15 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     expect(listed.value).toMatchObject({
       library_url: "https://elevenlabs.io/app/voice-library",
       voices: [
-        { id: "v_mine", name: "Jordan", own: true, link: "https://elevenlabs.io/app/voice-library?voiceId=v_mine" },
-        { id: "v_stock", name: "Sam", own: false, preview: "https://example.com/sam.mp3", accent: "british", link: "https://elevenlabs.io/app/voice-library?voiceId=v_stock" },
+        { id: "v_mine", name: "Jordan", own: true, category: "cloned", link: "https://elevenlabs.io/app/voice-library?voiceId=v_mine" },
+        { id: "v_stock", name: "Sam", own: false, category: "premade", preview: "https://example.com/sam.mp3", accent: "british", link: "https://elevenlabs.io/app/voice-library?voiceId=v_stock" },
       ],
     });
     const shared = await tool("voice_list", { accent: "polish", gender: "male" });
     expect(shared.error).toBe(false);
     expect(shared.value).toMatchObject({
       next_page: 1,
-      voices: [{ id: "vTXE4HycltDRUu5VX8bb", name: "Mateo", accent: "polish", preview: "https://example.com/mateo.mp3", link: "https://elevenlabs.io/app/voice-lab/share/owner_mateo/vTXE4HycltDRUu5VX8bb" }],
+      voices: [{ id: "vTXE4HycltDRUu5VX8bb", name: "Mateo", category: "professional", v4Training: "queued", accent: "polish", preview: "https://example.com/mateo.mp3", link: "https://elevenlabs.io/app/voice-lab/share/owner_mateo/vTXE4HycltDRUu5VX8bb" }],
     });
     expect(calls.some((c) => c.url.includes("/v1/shared-voices?") && c.url.includes("accent=polish") && c.url.includes("gender=male"))).toBe(true);
     expect(calls.at(-1)!.url).not.toContain("language=");
@@ -404,7 +404,7 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     expect(repeat.value).toMatchObject({ voice: "Mateo", voice_id: "vTXE4HycltDRUu5VX8bb" });
     const picker = await read<VoicesView>(call("robin", "GET", "/api/editor/voice"));
     expect(picker.body.last).toBe("vTXE4HycltDRUu5VX8bb");
-    expect(picker.body.voices).toContainEqual(expect.objectContaining({ id: picker.body.last, name: "Mateo" }));
+    expect(picker.body.voices).toContainEqual(expect.objectContaining({ id: picker.body.last, name: "Mateo", category: "professional", v4Training: "fine_tuned" }));
     lookupStatus = 429;
     const unavailable = await read<VoicesView>(call("robin", "GET", "/api/editor/voice"));
     expect(unavailable.body.notice).toContain("ElevenLabs is busy");

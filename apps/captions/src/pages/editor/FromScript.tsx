@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router";
-import type { VoicesView } from "@contracts/editor";
+import type { Voice, VoicesView } from "@contracts/editor";
 import type { Collection } from "@contracts/library";
 import { spokenCopy, voiceWarnings } from "@contracts/voice-direction";
 import { Button } from "@/components/ui/button";
@@ -12,6 +12,15 @@ import { VoiceFavorites } from "./VoiceFavorites";
 import { listVoices } from "@/lib/editor";
 
 const SELECT = "h-9 w-fit max-w-full rounded-md border border-zinc-500/30 bg-transparent px-2 text-sm";
+
+function cloneStrengthNote(voice: Voice) {
+  if (voice.category && voice.category !== "professional") return "This voice doesn’t support clone strength. Choose a professional clone trained on v4 to use it.";
+  if (voice.v4Training === "fine_tuned" && voice.category === "professional")
+    return "This voice supports clone strength. Higher strength follows the original recordings more closely.";
+  if (voice.category === "professional" && voice.v4Training)
+    return "This professional clone needs to finish v4 training before clone strength applies.";
+  return "ElevenLabs hasn’t confirmed clone strength support for this voice.";
+}
 
 /**
  * New edit with nothing filmed: the script, the voice that says it (one of the person's ElevenLabs voices, their own
@@ -156,7 +165,7 @@ export function FromScript({
             </label>
             <label className="flex items-center gap-2 text-sm">
               Clone strength
-              <select id="voice-clone-strength" className={SELECT} value={direction.clone_strength ?? ""} onChange={e => setDirection({ ...direction, clone_strength: e.target.value ? Number(e.target.value) : undefined })}>
+              <select id="voice-clone-strength" aria-describedby={selected ? "clone-strength-note" : undefined} className={SELECT} value={direction.clone_strength ?? ""} onChange={e => setDirection({ ...direction, clone_strength: e.target.value ? Number(e.target.value) : undefined })}>
                 <option value="">Voice default</option>
                 {direction.clone_strength != null && ![0, 0.25, 0.5, 0.75, 1].includes(direction.clone_strength) &&
                   <option value={direction.clone_strength}>{direction.clone_strength * 100}%</option>}
@@ -164,7 +173,7 @@ export function FromScript({
               </select>
             </label>
           </div>
-          <p className="text-sm text-muted-foreground">For a professional voice clone, higher strength follows the original recordings more closely.</p>
+          {selected && <p className="text-sm text-muted-foreground" id="clone-strength-note">{cloneStrengthNote(selected)}</p>}
           <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" checked={narration.documentary} onChange={e => narration.setDocumentary(e.target.checked)} />
             Documentary pacing

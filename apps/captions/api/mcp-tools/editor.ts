@@ -19,7 +19,7 @@ const jobsOf = (e: Args) => (e.jobs as Args[] | undefined) ?? [];
 const going = (j: Args) => j.state === "queued" || j.state === "running";
 const failed = (j: Args) => j.state === "failed" || j.state === "needs_key";
 const linkOf = (ctx: ToolContext, e: Args) => `${ctx.origin}/editor/${String(e.id)}`;
-const cloneStrength = { type: "number", minimum: 0, maximum: 1, description: "For v4 Professional Voice Clones. Higher follows the training samples more closely, independently of stability." };
+const cloneStrength = { type: "number", minimum: 0, maximum: 1, description: "For professional clones trained on v4. In voice_list, category professional and v4Training fine_tuned confirm support. Missing training status is unknown. Higher follows the training samples more closely, independently of stability." };
 const edit = { type: "string", description: "the edit's id" };
 
 /** What an edit on the timeline may hold, as the tool names it (copy_of is the route's copyOf). */

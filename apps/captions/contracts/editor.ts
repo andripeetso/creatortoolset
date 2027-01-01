@@ -738,6 +738,9 @@ export interface Voice {
   id: string;
   name: string;
   own: boolean;
+  /** Omitted for offline bookmarks and providers that do not report training. */
+  category?: string;
+  v4Training?: string;
   /** a short sample to listen to, when the voice has one */
   preview?: string;
   /** accent label when ElevenLabs provides one (e.g. british, polish) */

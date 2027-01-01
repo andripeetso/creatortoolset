@@ -115,6 +115,7 @@ type AccountVoice = {
   voice_id: string;
   name?: string;
   category?: string;
+  fine_tuning?: { state?: Record<string, string> } | null;
   preview_url?: string | null;
   labels?: { accent?: string };
 };
@@ -123,6 +124,8 @@ const accountVoice = (v: AccountVoice): Voice => ({
   id: v.voice_id,
   name: v.name || v.voice_id,
   own: OWN.has(v.category ?? ""),
+  category: v.category,
+  v4Training: v.fine_tuning?.state?.[VOICE_MODEL],
   ...(v.preview_url ? { preview: v.preview_url } : {}),
   ...(v.labels?.accent ? { accent: v.labels.accent } : {}),
   link: voiceLink(v.voice_id),

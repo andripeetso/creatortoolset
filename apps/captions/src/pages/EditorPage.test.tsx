@@ -357,6 +357,24 @@ describe("New edit: a script, nothing filmed", () => {
     expect(voices?.favorites).toEqual([expect.objectContaining({ name: "Series narrator", stability: 0.35 })]);
   });
 
+  it("distinguishes trained professional clones from untrained, stock and unknown voices", async () => {
+    voices!.voices.push(
+      { id: "ready", name: "Ready", own: true, category: "professional", v4Training: "fine_tuned" },
+      { id: "pending", name: "Pending", own: true, category: "professional", v4Training: "queued" },
+      { id: "stock", name: "Stock", own: false, category: "premade" },
+    );
+    await scriptMode();
+    const note = () => document.getElementById("clone-strength-note")?.textContent;
+    await choose("edit-voice", "ready");
+    expect(note()).toContain("supports clone strength");
+    await choose("edit-voice", "pending");
+    expect(note()).toContain("finish v4 training");
+    await choose("edit-voice", "stock");
+    expect(note()).toContain("doesn’t support clone strength");
+    await choose("edit-voice", "v_mine");
+    expect(note()).toContain("hasn’t confirmed");
+  });
+
   it("keeps a personal voice with its delivery settings without ordering a recording", async () => {
     await scriptMode();
     await choose("edit-voice", "v_stock");
