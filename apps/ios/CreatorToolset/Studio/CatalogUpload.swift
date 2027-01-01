@@ -520,23 +520,13 @@ extension UploadEngine {
     func startRelayPatch(_ id: UUID, from offset: Int64) {
         guard let step = newStep(id, .relayPatch, offset: offset) else { return }
         guard let item = store.item(id), let relay = item.catalog?.relay else { return catalogStartOver(id) }
-        // the whole rest in one request: iOS sends it without waking the app in between
-        var body = AppFiles.upload(id)
-        if offset > 0 {
-            body = AppFiles.slice(step)
-            do {
-                try AppFiles.copy(AppFiles.upload(id), from: offset, length: item.size - offset, to: body)
-            } catch {
-                return catalogRetryLater(id, "Couldn't read the copy on the phone")
-            }
-        }
         var request = URLRequest(url: relay.uploadURL)
         request.httpMethod = "PATCH"
         for (key, value) in CatalogAPI.tusHeaders(relay) { request.setValue(value, forHTTPHeaderField: key) }
         request.setValue("application/offset+octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue(String(offset), forHTTPHeaderField: "Upload-Offset")
         request.allowsCellularAccess = !UserDefaults.standard.bool(forKey: "wifiOnly")
-        start(request, file: body, step: step, as: .sending) { $0.sent = offset }
+        sendBytes(request, item: item, step: step)
     }
 
     func startRelayComplete(_ id: UUID) {
@@ -580,21 +570,26 @@ extension UploadEngine {
 
     // MARK: Answers
 
-    func catalogFinished(_ step: TransferStep, response: HTTPURLResponse?, body: Data, error: Error?) {
-        try? FileManager.default.removeItem(at: AppFiles.slice(step))
+    func catalogFinished(_ step: TransferStep, response: HTTPURLResponse?, body: Data, error: Error?, request: URLRequest? = nil) {
         store.liveBytes[step.itemId] = nil
         guard let item = store.item(step.itemId), item.isWorking else { return }
         if let error = error as NSError?, error.code == NSURLErrorCancelled { return }
-        let action = CatalogRules.after(step.kind, status: response?.statusCode ?? 0,
+        let status = response?.statusCode ?? 0
+        let action = CatalogRules.after(step.kind, status: request?.httpMethod == "HEAD" && status == 200 ? 204 : status,
                                         uploadOffset: response?.value(forHTTPHeaderField: "Upload-Offset").flatMap { Int64($0) },
                                         size: item.size, body: body, networkError: error != nil || response == nil)
         let id = step.itemId
         let relay = step.kind == .relayPatch || step.kind == .relayComplete
         switch action {
+        case .retryLater: break  // a completion retry reuses its body file
+        default: try? FileManager.default.removeItem(at: AppFiles.slice(step))
+        }
+        switch action {
         case .send(let from):
             store.update(id) {
+                if from != $0.sent { $0.attempts = 0 }
                 $0.sent = from
-                $0.attempts = 0
+                $0.nextAttemptAt = nil
                 $0.note = nil
             }
             relay ? startRelayPatch(id, from: from) : startCatalogPatch(id, from: from)
@@ -618,6 +613,7 @@ extension UploadEngine {
             sendDirectly(id, why)
         case .retryLater(let why):
             catalogRetryLater(id, why)
+            scheduleRetry(step, request: request)
         case .signedOut:
             perform(.signedOut, id)
         case .failed(let why):

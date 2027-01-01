@@ -92,6 +92,26 @@ describe("recordVersion search indexing", () => {
 });
 
 describe("library uploads", () => {
+  it("keeps a single long upload visible before the request ends and records the final byte count", async () => {
+    const data = clip(2000);
+    const { id } = await read(create("owner-a", data.length));
+    const row = () => libraryDb().prepare("SELECT received, expires_at FROM uploads WHERE id = ?").get(id) as { received: number; expires_at: number };
+    const started = row().expires_at;
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } });
+    const result = patch("owner-a", id, 0, body, data.length);
+    stream.enqueue(data.subarray(0, 800));
+    try {
+      await vi.waitFor(() => expect(row().received).toBe(800), { timeout: 4000 });
+      expect(row().expires_at).toBeGreaterThan(started);
+    } finally {
+      stream.enqueue(data.subarray(800));
+      stream.close();
+    }
+    expect((await result).status).toBe(204);
+    expect(row().received).toBe(data.length);
+  });
+
   it("resumes after a cut connection: the stored bytes give the offset, and the retry from it succeeds", async () => {
     const data = clip(3000, 1);
     const init = await read(create("owner-a", data.length));

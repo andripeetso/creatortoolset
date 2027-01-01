@@ -420,9 +420,13 @@ enum BackgroundRefresh {
         }
     }
 
-    static func schedule() {
+    @MainActor static func schedule() {
         let request = BGAppRefreshTaskRequest(identifier: identifier)
-        request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+        // Preparation and ticket requests need the app. Ask for a chance to retry when due.
+        let now = Date()
+        let normal = now.addingTimeInterval(15 * 60)
+        let due = UploadEngine.shared.store.items.lazy.filter(\.isWorking).compactMap(\.nextAttemptAt).filter { $0 > now }.min()
+        request.earliestBeginDate = min(normal, due ?? normal)
         try? BGTaskScheduler.shared.submit(request)
     }
 }

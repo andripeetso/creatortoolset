@@ -11,6 +11,7 @@ private final class LibraryServer: URLProtocol {
         let workspace: String?
         let origin: String?
         var body: [String: Any] = [:]
+        var bytes = Data()
         static func == (a: Asked, b: Asked) -> Bool {
             (a.method, a.path, a.query, a.workspace, a.origin) == (b.method, b.path, b.query, b.workspace, b.origin)
         }
@@ -28,9 +29,11 @@ private final class LibraryServer: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let url = request.url!
+        let bytes = Self.bytes(request)
         Self.asked.append(Asked(method: request.httpMethod ?? "GET", host: url.host, path: url.path, query: url.query,
                                 workspace: request.value(forHTTPHeaderField: WorkspacePick.header),
-                                origin: request.value(forHTTPHeaderField: "x-ct-origin"), body: Self.json(request)))
+                                origin: request.value(forHTTPHeaderField: "x-ct-origin"), body: (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any] ?? [:],
+                                bytes: bytes))
         let (status, headers, body) = Self.answer(request)
         var all = headers
         all["Content-Type"] = "application/json"
@@ -41,8 +44,8 @@ private final class LibraryServer: URLProtocol {
     }
     override func stopLoading() {}
 
-    /// A JSON body as sent: the loading system hands it over as a stream.
-    private static func json(_ request: URLRequest) -> [String: Any] {
+    /// A body as sent: the loading system hands it over as a stream.
+    private static func bytes(_ request: URLRequest) -> Data {
         var data = request.httpBody ?? Data()
         if data.isEmpty, let stream = request.httpBodyStream {
             stream.open()
@@ -54,7 +57,7 @@ private final class LibraryServer: URLProtocol {
                 data.append(buffer, count: n)
             }
         }
-        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        return data
     }
 }
 
@@ -134,7 +137,7 @@ final class LibraryHereUploadTests: XCTestCase {
         XCTAssertTrue(done(), what)
     }
 
-    func testBackgroundWakeJoinsPhotoPreparation() async throws {
+    func testBackgroundWakeDoesNotWaitForAnUnrelatedPhoto() async throws {
         let engine = engine()
         var item = UploadItem(asset: "A/L0/1", filename: "clip.mov", isVideo: true, capturedAt: nil, server: server.id)
         item.route = .library
@@ -154,12 +157,23 @@ final class LibraryHereUploadTests: XCTestCase {
             stateAtCompletion = engine.store.item(item.id)?.state
         }
         engine.transfers.urlSessionDidFinishEvents(forBackgroundURLSession: engine.transfers.session)
-        await Task.yield()
-        resumeCopy?.resume()
         try await wait("background wake handled") { stateAtCompletion != nil }
-        XCTAssertTrue([UploadItem.State.sending, .finishing, .done].contains(try XCTUnwrap(stateAtCompletion)))
+        XCTAssertEqual(stateAtCompletion, .preparing)
+        resumeCopy?.resume()
         try await wait("clip landed") { engine.store.item(item.id)?.state == .done }
         XCTAssertEqual(LibraryServer.asked.filter { $0.method == "PATCH" }.count, 1)
+    }
+
+    private func sending(_ engine: UploadEngine) throws -> UUID {
+        let id = UUID()
+        made.append(id)
+        try Data("tinyacrobatics".utf8).write(to: AppFiles.upload(id))
+        var item = UploadItem(id: id, filename: "clip.mov", size: 14, server: server.id, state: .sending)
+        item.uploadId = "u1"
+        item.chunkSize = 5
+        engine.store.add(item)
+        engine.setActive(false)
+        return id
     }
 
     func testWholeFileAndChunkFallbackWhileInactive() async throws {
@@ -176,20 +190,93 @@ final class LibraryHereUploadTests: XCTestCase {
                 return (204, ["Upload-Offset": String(next)], "")
             }
             let engine = engine()
-            let id = UUID()
-            made.append(id)
-            try Data("tinyacrobatics".utf8).write(to: AppFiles.upload(id))
-            var item = UploadItem(id: id, filename: "clip.mov", size: 14, server: server.id, state: .sending)
-            item.uploadId = "u1"
-            item.chunkSize = 5
-            engine.store.add(item)
-            engine.setActive(false)
+            let id = try sending(engine)
+            LibraryServer.asked = []
             engine.startPatch(id, from: 0)
             XCTAssertFalse(FileManager.default.fileExists(atPath: AppFiles.slice(TransferStep(itemId: id, kind: .patch)).path))
             try await wait("finished without a foreground timer") { engine.store.item(id)?.state == .done }
             XCTAssertEqual(offsets, limit ? [0, 0, 5, 10] : [0])
             XCTAssertEqual(engine.store.item(id)?.chunked == true, limit)
+            let bodies = LibraryServer.asked.filter { $0.method == "PATCH" }.map { String(decoding: $0.bytes, as: UTF8.self) }
+            XCTAssertEqual(bodies, limit ? ["tinyacrobatics", "tinya", "croba", "tics"] : ["tinyacrobatics"])
         }
+    }
+
+    func testInterruptedUploadAsksForOffsetAndSendsOnlyTheRemainingBytes() async throws {
+        let engine = engine()
+        let id = try sending(engine)
+        let previous = LibraryServer.answer
+        defer { LibraryServer.answer = previous }
+        LibraryServer.answer = { request in
+            if request.httpMethod == "GET" { return (200, ["Upload-Offset": "4"], "") }
+            return previous(request)
+        }
+        var request = URLRequest(url: server.url.appendingPathComponent("api/library/uploads/u1"))
+        request.httpMethod = "PATCH"
+        request.allowsCellularAccess = false
+        engine.transferFinished(TransferStep(itemId: id, kind: .patch), response: nil, body: Data(),
+                                error: URLError(.networkConnectionLost), request: request)
+        let retry = try XCTUnwrap(engine.transfers.onTheWay[id])
+        XCTAssertTrue(retry is URLSessionDownloadTask)
+        XCTAssertEqual(retry.originalRequest?.httpMethod, "GET")
+        XCTAssertEqual(retry.originalRequest?.allowsCellularAccess, false)
+        XCTAssertEqual(retry.earliestBeginDate, engine.store.item(id)?.nextAttemptAt)
+        try await wait("resumed while inactive") { engine.store.item(id)?.state == .done }
+        XCTAssertEqual(LibraryServer.asked.map(\.method), ["GET", "PATCH", "POST"])
+        XCTAssertEqual(LibraryServer.asked.filter { $0.method == "PATCH" }.map(\.bytes), [Data("acrobatics".utf8)])
+    }
+
+    func testOffsetCheckWithoutProgressKeepsTheRetryCount() async throws {
+        let engine = engine()
+        let id = try sending(engine)
+        engine.store.update(id) { $0.attempts = 2 }
+        engine.perform(.send(from: 0), id)
+        XCTAssertEqual(engine.store.item(id)?.attempts, 2)
+        try await wait("upload finished") { engine.store.item(id)?.state == .done }
+    }
+
+    func testLowSpaceUsesSmallSlicesAndKeepsTheOriginalUntilFinished() async throws {
+        let engine = engine()
+        let id = try sending(engine)
+        engine.availableBytes = { 500_000_010 }
+        let previous = LibraryServer.answer
+        defer { LibraryServer.answer = previous }
+        LibraryServer.answer = { request in
+            if request.httpMethod == "PATCH" {
+                let offset = Int(request.value(forHTTPHeaderField: "Upload-Offset") ?? "") ?? -1
+                return (204, ["Upload-Offset": String(min(14, offset + 5))], "")
+            }
+            return previous(request)
+        }
+        engine.startPatch(id, from: 0)
+        XCTAssertEqual(try Data(contentsOf: AppFiles.upload(id)), Data("tinyacrobatics".utf8))
+        try await wait("sent in small pieces") { engine.store.item(id)?.state == .done }
+        let patches = LibraryServer.asked.filter { $0.method == "PATCH" }.map(\.bytes)
+        XCTAssertEqual(patches.map(\.count), [5, 5, 4])
+        XCTAssertEqual(patches.reduce(Data(), +), Data("tinyacrobatics".utf8))
+        XCTAssertNil(engine.store.item(id)?.chunked, "temporary storage pressure must not permanently limit the upload")
+    }
+
+    func testExpiredTicketIsReplacedWithoutWaitingForForeground() async throws {
+        let entry = try XCTUnwrap(Connections.shared.entry(key: server.id))
+        let route = try XCTUnwrap(entry.activeRoute)
+        XCTAssertTrue(ServerRegistry.setCredential(entry.serverId, routeId: route.id, Credential(kind: .dpop, token: "cts_test")))
+        let engine = engine()
+        let id = try sending(engine)
+        let previous = LibraryServer.answer
+        defer { LibraryServer.answer = previous }
+        var tickets = 0
+        LibraryServer.answer = { request in
+            if request.url?.path == "/api/auth/media-ticket/upload" {
+                tickets += 1
+                return (200, [:], #"{"ticket":"ctm_\#(tickets)"}"#)
+            }
+            if request.value(forHTTPHeaderField: "X-CT-Ticket") == "ctm_1" { return (401, [:], "") }
+            return previous(request)
+        }
+        engine.startPatch(id, from: 0)
+        try await wait("new ticket and finish") { engine.store.item(id)?.state == .done }
+        XCTAssertEqual(tickets, 3)
     }
 
     /// The last PATCH completed while locked. iOS must not get its callback until the finish has a ticket,
@@ -199,12 +286,7 @@ final class LibraryHereUploadTests: XCTestCase {
         let route = try XCTUnwrap(entry.activeRoute)
         XCTAssertTrue(ServerRegistry.setCredential(entry.serverId, routeId: route.id, Credential(kind: .dpop, token: "cts_test")))
         let engine = engine()
-        let id = UUID()
-        made.append(id)
-        try Data("tinyacrobatics".utf8).write(to: AppFiles.upload(id))
-        var item = UploadItem(id: id, filename: "clip.mov", size: 14, server: server.id, state: .sending)
-        item.uploadId = "u1"
-        engine.store.add(item)
+        let id = try sending(engine)
         let previous = LibraryServer.answer
         let ticket = DispatchSemaphore(value: 0)
         let finish = DispatchSemaphore(value: 0)
@@ -219,8 +301,14 @@ final class LibraryHereUploadTests: XCTestCase {
         }
         engine.startFinish(id)
         var completed = false
-        engine.transfers.backgroundCompletion = { completed = true }
-        engine.transfers.urlSessionDidFinishEvents(forBackgroundURLSession: engine.transfers.session)
+        engine.finishEvents(for: [id]) { completed = true }
+        var expired = 0
+        engine.finishEvents(for: [id]) { expired += 1 }
+        engine.expireHandoff()
+        XCTAssertTrue(completed)
+        XCTAssertEqual(expired, 1)
+        completed = false
+        engine.finishEvents(for: [id]) { completed = true }
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertFalse(completed)
         ticket.signal()
@@ -230,6 +318,7 @@ final class LibraryHereUploadTests: XCTestCase {
         XCTAssertEqual(UploadStore(file: file).item(id)?.state, .finishing)
         finish.signal()
         try await wait("finish accepted") { engine.store.item(id)?.state == .done }
+        XCTAssertEqual(expired, 1)
     }
 
     private func assertAllInA(_ ids: [UUID], _ engine: UploadEngine) throws {

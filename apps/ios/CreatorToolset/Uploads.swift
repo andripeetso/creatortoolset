@@ -388,6 +388,7 @@ enum AppFiles {
         try input.seek(toOffset: UInt64(offset))
         var remaining = length
         while remaining > 0 {
+            try Task.checkCancellation()
             guard let data = try input.read(upToCount: Int(min(remaining, 8 << 20))), !data.isEmpty else { break }
             try output.write(contentsOf: data)
             remaining -= Int64(data.count)

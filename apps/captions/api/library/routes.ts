@@ -1131,18 +1131,36 @@ libraryApp.patch("/uploads/:uploadId", async (c) => {
     const reserve = reserveProgressive({ diskKey: stagingDir(), bytes: length, freeBytes: await freeBytes(stagingDir()) });
     if (!reserve.ok) return c.json({ error: "Not enough free disk space for this upload", code: "disk_reserve" }, 507);
     release = reserve.release;
+    // One phone request may run for minutes. Report bytes already on disk to Home and the menu bar.
+    const record = db().prepare("UPDATE uploads SET received = ?, expires_at = ? WHERE id = ? AND state = 'open'");
+    let reported = current;
+    let streaming = true;
+    const report = async () => {
+      const bytes = await stagedBytes(row.staging_path);
+      if (streaming && bytes > reported) {
+        record.run(bytes, Date.now() + STAGE_DAYS * 86_400_000, row.id);
+        reported = bytes;
+      }
+    };
+    const progress = setInterval(() => void report().catch((error) => console.warn("[library] Upload progress:", error)), 2000);
     try {
       await appendBody(c, row.staging_path, { expectedBytes: length, maxBytes: length, onChunk: reserve.onChunk });
     } catch (e) {
+      streaming = false;
+      const received = await stagedBytes(row.staging_path);
+      if (received >= 0) record.run(received, Date.now() + STAGE_DAYS * 86_400_000, row.id);
       const err = e as { status?: 400 | 413; code?: string; message?: string };
       if (err?.status === 413 || err?.status === 400) {
         return c.json({ error: err.message || "Invalid body length", code: err.code || "invalid" }, err.status);
       }
       // the connection dropped mid-chunk: keep what arrived, the client resumes from the file's size
-      return c.json({ error: "Upload interrupted", code: "conflict", offset: await stagedBytes(row.staging_path) }, 409);
+      return c.json({ error: "Upload interrupted", code: "conflict", offset: received }, 409);
+    } finally {
+      streaming = false;
+      clearInterval(progress);
     }
     const now = await stagedBytes(row.staging_path);
-    db().prepare("UPDATE uploads SET received = ?, expires_at = ? WHERE id = ?").run(now, Date.now() + STAGE_DAYS * 86_400_000, row.id);
+    record.run(now, Date.now() + STAGE_DAYS * 86_400_000, row.id);
     c.header("Upload-Offset", String(now));
     return c.body(null, 204);
   } finally {

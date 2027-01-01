@@ -30,14 +30,19 @@ final class UploadEngine: ObservableObject {
     private var reconciling: Task<Void, Never>?
     private var reconcileAgain = false
     private var handoff: UIBackgroundTaskIdentifier = .invalid
+    private var wakes: [UUID: () -> Void] = [:]
     private var timer: Timer?
-    /// Chunk size for resuming or for a proxy that refused a whole file.
+    /// A smaller request when the proxy or available storage limits the upload.
     private let maxChunk: Int64 = 32 << 20
+    var availableBytes: () -> Int64? = {
+        try? AppFiles.uploads.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
+    }
+    private var reserved: [UUID: Int64] = [:]
     /// The session of the requests the app makes itself (start, where the server's copy ends); a test gives its own.
     var session = API.session
     /// Where each workspace's uploads go, as its server said this run (`route`), per server and workspace.
     private var targets: [String: UploadItem.Route] = [:]
-    /// In-flight background ticket signing tasks, keyed by upload id, so reconcile/newStep cannot overlap on slice files.
+    /// In-flight file preparation and ticket requests, keyed by clip to avoid overlapping writes.
     private var signing: [UUID: Task<Void, Never>] = [:]
     private var signingTokens: [UUID: UInt64] = [:]
     private var nextSigningToken: UInt64 = 0
@@ -250,19 +255,47 @@ final class UploadEngine: ObservableObject {
     private func beginHandoff() {
         guard handoff == .invalid else { return }
         handoff = UIApplication.shared.beginBackgroundTask(withName: "Prepare uploads") { [weak self] in
-            self?.endHandoff()
+            self?.expireHandoff()
+        }
+    }
+
+    func expireHandoff() {
+        let pending = wakes
+        wakes.removeAll()
+        store.flush()
+        for done in pending.values { done() }
+        endHandoff()
+    }
+
+    /// Only wait for work triggered by these answers. An unrelated iCloud export can take minutes.
+    func finishEvents(for ids: Set<UUID>, completion: @escaping () -> Void) {
+        let token = UUID()
+        wakes[token] = completion
+        beginHandoff()
+        guard handoff != .invalid else { return expireHandoff() }
+        let pending = ids.compactMap { signing[$0] }
+        kick()
+        Task {
+            for task in pending { await task.value }
+            await store.persist()
+            wakes.removeValue(forKey: token)?()
+            endHandoffIfIdle()
         }
     }
 
     private func endHandoff() {
         guard handoff != .invalid else { return }
         store.flush()
+        if UIApplication.shared.applicationState == .background, self === Self.shared,
+           store.items.contains(where: { $0.isWorking && $0.nextAttemptAt != nil && transfers.onTheWay[$0.id] == nil }) {
+            BackgroundRefresh.schedule()
+        }
         UIApplication.shared.endBackgroundTask(handoff)
         handoff = .invalid
     }
 
     private func endHandoffIfIdle() {
-        if reconciling == nil && signing.isEmpty { endHandoff() }
+        if reconciling == nil && signing.isEmpty && wakes.isEmpty { endHandoff() }
     }
 
     func kick() {
@@ -289,8 +322,7 @@ final class UploadEngine: ObservableObject {
         kick()
     }
 
-    /// A background wake can arrive during a queue pass. Join that pass and wait for the resulting ticket
-    /// requests before telling iOS it may suspend us. The transfers themselves can outlive the app.
+    /// Pull to refresh and periodic app refresh join the current queue pass.
     func reconcile() async {
         kick()
         while let work = reconciling ?? signing.values.first { await work.value }
@@ -654,23 +686,35 @@ final class UploadEngine: ObservableObject {
     func startPatch(_ id: UUID, from offset: Int64) {
         guard let step = newStep(id, .patch, offset: offset) else { return }
         guard let item = store.item(id), let uploadId = item.uploadId, let api = api(for: item) else { return }
-        // The library streams up to the declared size. A single file avoids an increasingly delayed
-        // background wake for each chunk. Keep the original for retries until finish succeeds.
-        var body = AppFiles.upload(id)
-        if offset > 0 || item.chunked == true {
-            body = AppFiles.slice(step)
-            let length = min(item.size - offset, min(item.chunkSize ?? maxChunk, maxChunk))
-            do {
-                try AppFiles.copy(AppFiles.upload(id), from: offset, length: length, to: body)
-            } catch {
-                return perform(.retryLater("Couldn't read the copy on the phone"), id)
-            }
-        }
         var request = api.request("/api/library/uploads/\(uploadId)", method: "PATCH")
         request.setValue("application/offset+octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue(String(offset), forHTTPHeaderField: "Upload-Offset")
         request.allowsCellularAccess = !UserDefaults.standard.bool(forKey: "wifiOnly")
-        signed(request, api, uploadId: uploadId, step: step) { self.start($0, file: body, step: step, as: .sending) { $0.sent = offset } }
+        sendBytes(request, item: item, step: step, api: api, uploadId: uploadId)
+    }
+
+    /// iOS stages its own copy. A suffix also needs a file here. Switch to chunks near the same
+    /// free-space threshold as chat uploads, accounting for other clips still being staged.
+    func sendBytes(_ request: URLRequest, item: UploadItem, step: TransferStep, api: API? = nil, uploadId: String? = nil) {
+        let id = item.id
+        let offset = step.offset
+        guard offset >= 0, offset < item.size else { return fail(id, "Invalid upload position") }
+        let remaining = item.size - offset
+        let chunk = step.catalog ? CatalogRules.maxPiece : min(item.chunkSize ?? maxChunk, maxChunk)
+        let free = availableBytes().map { max(0, $0 - reserved.values.reduce(0, +)) }
+        let fits = free.map { remaining <= max(0, $0 - 500_000_000) / (offset == 0 ? 1 : 2) } ?? true
+        let limited = !fits || (!step.catalog && item.chunked == true)
+        let length = limited ? min(remaining, chunk, (free ?? Int64.max) / 2) : remaining
+        guard length > 0 else {
+            let reason = "Free up space on the phone to continue uploading"
+            return step.catalog ? catalogRetryLater(id, reason) : perform(.retryLater(reason), id)
+        }
+        let slice = offset > 0 || length < item.size
+        reserved[id] = slice ? min(length, Int64.max / 2) * 2 : length
+        let file = slice ? AppFiles.slice(step) : AppFiles.upload(id)
+        signed(request, api, uploadId: uploadId, step: step, slice: slice ? length : nil) {
+            self.start($0, file: file, step: step, as: .sending) { $0.sent = offset }
+        }
     }
 
     /// A part straight to the bucket's signed URL: no cookie and no other header goes with it.
@@ -708,55 +752,63 @@ final class UploadEngine: ObservableObject {
     }
 
     private func cancelSigning(_ id: UUID) {
+        reserved[id] = nil
         signingTokens.removeValue(forKey: id)
         signing.removeValue(forKey: id)?.cancel()
         endHandoffIfIdle()
     }
 
-    private func removeUnusedSlice(for step: TransferStep, token: UInt64) {
-        if signingTokens[step.itemId] == token || (signingTokens[step.itemId] == nil && transfers.onTheWay[step.itemId] == nil) {
-            try? FileManager.default.removeItem(at: AppFiles.slice(step))
+    /// Create large suffix files off the main thread, then obtain a fresh upload ticket just before
+    /// dispatch. A cancelled copy never writes into a replacement transfer's file.
+    private func signed(_ request: URLRequest, _ api: API?, uploadId: String?, step: TransferStep,
+                        slice: Int64? = nil, then: @escaping (URLRequest) -> Void) {
+        let id = step.itemId
+        guard slice != nil || api?.needsTicket == true else {
+            then(request)
+            return
         }
-    }
-
-    /// The request as the background transfer service may send it later: a DPoP session's carries a write ticket for
-    /// its upload's path in place of the proof (`MediaTicket`), which iOS may send after the proof's minutes are up.
-    /// No ticket (no connection): the step waits and is tried again. A session in its last minute is renewed first.
-    private func signed(_ request: URLRequest, _ api: API, uploadId: String, step: TransferStep, then: @escaping (URLRequest) -> Void) {
-        guard api.needsTicket else { return then(request) }
         beginHandoff()
         nextSigningToken &+= 1
         let token = nextSigningToken
-        signing.removeValue(forKey: step.itemId)?.cancel()
-        signingTokens[step.itemId] = token
-        signing[step.itemId] = Task { @MainActor [weak self, session] in
+        signingTokens[id] = token
+        signing[id] = Task { @MainActor in
             defer {
-                if let self, self.signingTokens[step.itemId] == token {
-                    self.signingTokens.removeValue(forKey: step.itemId)
-                    self.signing.removeValue(forKey: step.itemId)
-                    self.endHandoffIfIdle()
+                if signingTokens[id] == token {
+                    signingTokens[id] = nil
+                    signing[id] = nil
+                    if transfers.onTheWay[id] == nil { reserved[id] = nil }
+                    endHandoffIfIdle()
+                }
+            }
+            if let slice {
+                let temp = AppFiles.slices.appendingPathComponent("\(id.uuidString)-\(UUID().uuidString)")
+                defer { try? FileManager.default.removeItem(at: temp) }
+                do {
+                    let copy = Task.detached(priority: .utility) {
+                        try AppFiles.copy(AppFiles.upload(id), from: step.offset, length: slice, to: temp)
+                    }
+                    try await withTaskCancellationHandler { try await copy.value } onCancel: { copy.cancel() }
+                    guard !Task.isCancelled, signingTokens[id] == token else { return }
+                    try? FileManager.default.removeItem(at: AppFiles.slice(step))
+                    try FileManager.default.moveItem(at: temp, to: AppFiles.slice(step))
+                } catch {
+                    guard !Task.isCancelled, signingTokens[id] == token else { return }
+                    let reason = "Couldn't prepare the copy on the phone"
+                    return step.catalog ? catalogRetryLater(id, reason) : perform(.retryLater(reason), id)
                 }
             }
             do {
-                let api = await Connections.shared.renewedIfEnding(api)
-                let ready = try await api.background(request, prefix: "/api/library/uploads/\(uploadId)", session: session)
-                guard let self else {
-                    try? FileManager.default.removeItem(at: AppFiles.slice(step))
-                    return
+                var ready = request
+                if let api, api.needsTicket, let uploadId {
+                    let renewed = await Connections.shared.renewedIfEnding(api)
+                    ready = try await renewed.background(request, prefix: "/api/library/uploads/\(uploadId)", session: session)
                 }
-                guard !Task.isCancelled, self.signingTokens[step.itemId] == token else {
-                    self.removeUnusedSlice(for: step, token: token)
-                    return
-                }
+                guard !Task.isCancelled, signingTokens[id] == token, store.item(id)?.isWorking == true else { return }
                 then(ready)
             } catch {
-                guard let self else {
-                    try? FileManager.default.removeItem(at: AppFiles.slice(step))
-                    return
-                }
-                self.removeUnusedSlice(for: step, token: token)
-                guard !Task.isCancelled, self.signingTokens[step.itemId] == token else { return }
-                self.perform(.retryLater("No connection to the server"), step.itemId)
+                guard !Task.isCancelled, signingTokens[id] == token else { return }
+                try? FileManager.default.removeItem(at: AppFiles.slice(step))
+                perform(.retryLater("No connection to the server"), id)
             }
         }
     }
@@ -770,12 +822,13 @@ final class UploadEngine: ObservableObject {
             try? FileManager.default.removeItem(at: AppFiles.slice(step))
             return
         }
-        transfers.start(request, file: file, step: step)
+        transfers.start(request, file: file, step: step, after: store.item(step.itemId)?.nextAttemptAt)
     }
 
     // MARK: Answers
 
     func progress(_ step: TransferStep, sent: Int64) {
+        reserved[step.itemId] = nil
         guard let item = store.item(step.itemId) else { return }
         switch step.kind {
         case .patch: store.liveBytes[step.itemId] = step.offset + sent
@@ -785,23 +838,50 @@ final class UploadEngine: ObservableObject {
         }
     }
 
-    func transferFinished(_ step: TransferStep, response: HTTPURLResponse?, body: Data, error: Error?) {
-        if step.catalog { return catalogFinished(step, response: response, body: body, error: error) }
-        try? FileManager.default.removeItem(at: AppFiles.slice(step))
+    /// Queue the retry with iOS while the app still has time. A dropped PATCH may have partly landed,
+    /// so ask for the offset first. The original upload ticket covers this read even while offline.
+    func scheduleRetry(_ step: TransferStep, request: URLRequest?) {
+        guard var request, let item = store.item(step.itemId), item.isWorking,
+              let date = item.nextAttemptAt, request.value(forHTTPHeaderField: "DPoP") == nil else { return }
+        let check = [.patch, .relayPatch, .catalogPatch].contains(step.kind)
+        if check {
+            request.httpBody = nil
+            request.httpMethod = step.catalog ? "HEAD" : "GET"
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            for header in ["Upload-Offset", "Content-Length", "Content-Type"] { request.setValue(nil, forHTTPHeaderField: header) }
+            try? FileManager.default.removeItem(at: AppFiles.slice(step))
+        }
+        transfers.start(request, file: check ? nil : AppFiles.slice(step), step: step, after: date)
+    }
+
+    func transferFinished(_ step: TransferStep, response: HTTPURLResponse?, body: Data, error: Error?, request: URLRequest? = nil) {
+        reserved[step.itemId] = nil
+        if step.catalog { return catalogFinished(step, response: response, body: body, error: error, request: request) }
         store.liveBytes[step.itemId] = nil
         guard let item = store.item(step.itemId), item.isWorking else { return }
         if let error = error as NSError?, error.code == NSURLErrorCancelled { return }
         // Some reverse proxies cap the request body. Retry once at the advertised chunk size. A second
         // refusal still goes through the usual error handling.
-        if step.kind == .patch, step.offset == 0, item.chunked != true,
-           item.size > min(item.chunkSize ?? maxChunk, maxChunk), response?.statusCode == 413 {
+        if step.kind == .patch, item.chunked != true, step.offset >= 0,
+           item.size - step.offset > min(item.chunkSize ?? maxChunk, maxChunk), response?.statusCode == 413 {
+            try? FileManager.default.removeItem(at: AppFiles.slice(step))
             store.update(item.id) { $0.chunked = true }
-            return startPatch(item.id, from: 0)
+            return startPatch(item.id, from: step.offset)
         }
-        // a ticket that ran out with its session: the next try asks for a new one
-        if response?.statusCode == 401, let api = api(for: item), api.needsTicket {
-            Task { _ = await Connections.shared.renewedIfEnding(api) }
-            return perform(.retryLater("Signing in again"), step.itemId)
+        // A delayed request can outlive its ticket. Renew once immediately, then respect backoff.
+        if response?.statusCode == 401, step.kind != .part, let api = api(for: item), api.needsTicket,
+           let uploadId = item.uploadId {
+            try? FileManager.default.removeItem(at: AppFiles.slice(step))
+            perform(.retryLater("Signing in again"), item.id)
+            if item.attempts == 0 { store.update(item.id) { $0.nextAttemptAt = nil } }
+            if step.kind == .finish { return startFinish(item.id) }
+            if request?.httpMethod != "GET" { return startPatch(item.id, from: step.offset) }
+            var read = api.request("/api/library/uploads/\(uploadId)")
+            read.cachePolicy = .reloadIgnoringLocalCacheData
+            read.allowsCellularAccess = !UserDefaults.standard.bool(forKey: "wifiOnly")
+            return signed(read, api, uploadId: uploadId, step: step) {
+                self.transfers.start($0, file: nil, step: step, after: self.store.item(item.id)?.nextAttemptAt)
+            }
         }
         // a file the server holds for its blur: Activity reads how far it is from the library's intake
         if step.kind == .finish, let held = Intake.Held(finish: body) { store.update(step.itemId) { $0.intake = held } }
@@ -809,6 +889,11 @@ final class UploadEngine: ObservableObject {
                                  uploadOffset: response?.value(forHTTPHeaderField: "Upload-Offset").flatMap { Int64($0) },
                                  etag: response?.value(forHTTPHeaderField: "ETag"),
                                  size: item.size, body: body, networkError: error != nil || response == nil)
+        if case .retryLater = action {
+            perform(action, step.itemId)
+            return scheduleRetry(step, request: request)
+        }
+        try? FileManager.default.removeItem(at: AppFiles.slice(step))
         perform(action, step.itemId)
     }
 
@@ -816,7 +901,9 @@ final class UploadEngine: ObservableObject {
         switch action {
         case .send(let from):
             store.update(id) {
-                $0.attempts = 0
+                // An offset check can succeed even while every PATCH is failing.
+                if from != $0.sent { $0.attempts = 0 }
+                $0.nextAttemptAt = nil
                 $0.note = nil
             }
             startPatch(id, from: from)
@@ -893,13 +980,14 @@ final class UploadEngine: ObservableObject {
 
 /// The background URLSession. iOS runs these uploads itself and relaunches the app in the background when one ends,
 /// so the next chunk can be queued. It keeps no cookies: the server's requests carry the sign-in header themselves.
-final class Transfers: NSObject, URLSessionDataDelegate {
+final class Transfers: NSObject, URLSessionDataDelegate, URLSessionDownloadDelegate {
     static let identifier = (Bundle.main.bundleIdentifier ?? "com.creatortoolset.ios") + ".transfers"
     static let shared = Transfers()
 
     private(set) var session: URLSession!
     /// From the app delegate when iOS relaunched the app for finished transfers; called once they are handled.
-    var backgroundCompletion: (() -> Void)?
+    @MainActor var backgroundCompletion: (() -> Void)?
+    @MainActor private var completedClips: Set<UUID> = []
     weak var engine: UploadEngine?
     private var bodies: [Int: Data] = [:]
     /// The clips with a transfer on its way, each with the task that carries it. The app's own record, changed in
@@ -948,9 +1036,12 @@ final class Transfers: NSObject, URLSessionDataDelegate {
 
     /// The one place a transfer is made, and the record with it. False, with nothing made, for a clip that has one.
     @MainActor @discardableResult
-    func start(_ request: URLRequest, file: URL, step: TransferStep) -> Bool {
+    func start(_ request: URLRequest, file: URL?, step: TransferStep, after date: Date? = nil) -> Bool {
         if refuses(step) { return false }
-        let task = session.uploadTask(with: request, fromFile: file)
+        let task: URLSessionTask
+        if let file { task = session.uploadTask(with: request, fromFile: file) }
+        else { task = session.downloadTask(with: request) }
+        if let date, date > Date() { task.earliestBeginDate = date }
         task.taskDescription = step.encoded
         onTheWay[step.itemId] = task
         task.resume()
@@ -973,6 +1064,9 @@ final class Transfers: NSObject, URLSessionDataDelegate {
         bodies[dataTask.taskIdentifier, default: Data()].append(data)
     }
 
+    // Offset reads need only the headers, delivered in didCompleteWithError.
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
                     totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
         guard let step = TransferStep(encoded: task.taskDescription) else { return }
@@ -986,21 +1080,19 @@ final class Transfers: NSObject, URLSessionDataDelegate {
         MainActor.assumeIsolated {
             // off the record before its answer is read: the answer starts the clip's next request
             ended(task, of: step.itemId)
-            engine?.transferFinished(step, response: response, body: body, error: error)
+            guard onTheWay[step.itemId] == nil, (error as? URLError)?.code != .cancelled else { return }
+            if backgroundCompletion != nil { completedClips.insert(step.itemId) }
+            engine?.transferFinished(step, response: response, body: body, error: error, request: task.originalRequest)
         }
     }
 
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
-        let completion = backgroundCompletion
-        backgroundCompletion = nil
-        _ = MainActor.assumeIsolated {
-            Task {
-                if let engine {
-                    await engine.reconcile()
-                    await engine.store.persist()
-                }
-                completion?()
-            }
+        MainActor.assumeIsolated {
+            guard let completion = backgroundCompletion else { return }
+            backgroundCompletion = nil
+            defer { completedClips.removeAll() }
+            guard let engine else { return completion() }
+            engine.finishEvents(for: completedClips, completion: completion)
         }
     }
 }
