@@ -72,6 +72,7 @@ const DECODERS: Record<string, string> = {
   // not video work: AI programs, tools, the app itself
   "api/ffmpeg-runtime.ts": "finds the ffmpeg build",
   "api/lib/helper-check.ts": "the helper's own check",
+  "api/lib/codex-sound.ts": "Codex Sound on This Mac or the account owner's own computer (chatgpt-sfx task)",
   "api/lib/local-ai.ts": "AI programs on the person's own computer",
   "api/lib/local-claude.ts": "AI programs on the person's own computer",
   "api/lib/antigravity.ts": "an AI program on the person's own computer",
@@ -81,7 +82,7 @@ const DECODERS: Record<string, string> = {
   "api/boot.ts": "names the runtime; unverified",
 };
 /** The count at the start (local-first plan P0): it may only go down. */
-const DECODERS_AT_START = 60; // 68 at P0; P3 moved twelve to computers; +1 the Instagram sign-in's Chrome window (lib/instagram/session.ts); +1 audio-bus.ts helper extracted from preview.ts and plan-render.ts, +1 documentary computer task, +1 Designer guidance naming ffprobe (mcp-tools/designs.ts, text only)
+const DECODERS_AT_START = 61; // +1 Codex Sound, 68 at P0; P3 moved twelve to computers; +1 the Instagram sign-in's Chrome window (lib/instagram/session.ts); +1 audio-bus.ts helper extracted from preview.ts and plan-render.ts, +1 documentary computer task, +1 Designer guidance naming ffprobe (mcp-tools/designs.ts, text only)
 const DECODE = /spawn\(|spawnSync|spawnKillable|execFile\(|execFileSync|execSync|ffmpeg|ffprobe|chromium|playwright|onnx/;
 
 /** T8: every remaining deletion by age under api/, with why it stays. Library and export files have none (decision 8). */

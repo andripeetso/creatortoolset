@@ -47,6 +47,27 @@ The server does not install files on another computer or import private instruct
 - Use `editor_coverage` with `previous` and `voice` to compare original ranges. Include input times for moving graphics. Supply `captions`, `labels` and `fps` to check intersections over the supplied intervals. For app edits, `editor_delivery` reports reuse against filed cuts and `editor_pack` and `render_check` flag speech trims against available source words.
 - Use `get_review` with `frame_offset` to continue through timed comments. Its optional `checks` list counts unique comment ids per output and names missing ones. These are reported checks. Listen across joins and inspect the actual exported transitions.
 
+## Sound effects in connected editors
+
+Assistant and external MCP clients can ask Codex on the account owner's computer to generate a custom effect and place it on a draft. Use a signed-in Codex installation with ChatGPT Sound enabled. A remote server needs an online computer running a version of Creator Toolset that supports Sound. The server never uses a teammate's subscription.
+
+For example, call `sfx_add` with this request to stage a sound at 4.2 seconds.
+
+```json
+{
+  "edit": "<edit id>",
+  "version": "v1",
+  "sounds": [
+    { "at": 4.2, "provider": "chatgpt", "prompt": "One brass coin landing on wood, close and dry", "seconds": 1.8 }
+  ],
+  "render": false
+}
+```
+
+The WAV goes into the workspace's Sound effects folder. Identical prompts and durations reuse the same take for that account and library. Repeat only the cues returned in `pending` to finish placing them. Short effects align to their measured onset by default. For ambience use `align: "start"`. Check the mix before calling `editor_render`.
+
+A client with its own ChatGPT Sound tool can also generate the WAV itself. Import it with `use_file` using `to: "library"` and `sound: "effect"`. For a remote server, outside clients send the file with `upload_file` first. Pass the returned audio `version_id` and `at` in a sound entry to place that exact recording. Neither this path nor an explicit ChatGPT request calls ElevenLabs. A prompt without a provider keeps the existing library, free catalog and ElevenLabs lookup order.
+
 ## Personal skills in Assistant
 
 Ask Assistant to save a reusable method, for example “Save this as a skill for how I open a film.”

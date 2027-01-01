@@ -278,6 +278,7 @@ beforeAll(async () => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   vi.mocked(completeVisionWithFallback).mockReset();
 });
 
@@ -439,6 +440,49 @@ describe.skipIf(rootReplaced)("Editor V2 + Agent Core E2E Suite", () => {
     expect(rendered.queued).toBe(true);
     expect(jobsOf(id2).map((j) => [j.kind, j.variant, j.state])).toEqual([["post", "v1", "queued"]]);
     await call("POST", `/api/editor/${id2}/stop`);
+  });
+
+  it("places the exact ChatGPT effect after a computer finishes it, without a second generation", async () => {
+    const { WORK_V } = await import("../../contracts/work");
+    const { pairDevice, saveReport, setDeviceWork, touchDevice } = await import("../lib/devices");
+    const { claimTask, runTaskJob } = await import("../work/tasks");
+    const { client } = await import("../work/computer");
+    const sound = await import("../lib/codex-sound");
+    const generate = vi.spyOn(sound, "codexSound").mockResolvedValue(Buffer.from(makeWavBuffer(1.8, 320)));
+    const id = await createEditApi(["ver_talk1"]);
+    const tl = makeTimeline({ clips: 3, clipLen: 30 });
+    await saveDraft(id, "v1", { timeline: tl, notes: [] });
+    await fileInReviewFixture(id, "v1", tl);
+    const request = { prompt: "Single brass coin on a wooden table, dry close Foley, no music or speech", provider: "chatgpt", seconds: 1.8 };
+    const route = `/api/editor/${id}/sfx`;
+    const pc = pairDevice("maker", "Studio");
+    const other = pairDevice("other", "Elsewhere");
+    for (const { device } of [other, pc]) {
+      saveReport(device.id, { at: Date.now(), drivers: [{ driver: "codex", installed: true, signedIn: device.id === other.device.id }], homes: [] });
+      setDeviceWork(device.id, { v: WORK_V, steps: [], tasks: ["chatgpt-sfx"] });
+      touchDevice(device.id);
+    }
+    expect((await json(await call("POST", route, request))).error).toContain("use_file");
+    saveReport(pc.device.id, { at: Date.now(), drivers: [{ driver: "codex", installed: true, signedIn: true }], homes: [] });
+    expect(await json(await call("POST", route, { ...request, timeout_ms: 1 }))).toEqual({ pending: true });
+    expect(claimTask(other.device)).toBeNull();
+    const task = claimTask(pc.device);
+    expect(task?.task.kind).toBe("chatgpt-sfx");
+    const c = client({ server: "http://server.test", token: pc.token, fetch: (url, init) => Promise.resolve(app.request(url, init)) });
+    expect(await runTaskJob(task!, c, {})).toBe("done");
+    const { versionId } = await json(await call("POST", route, request));
+    expect(versionId).toBeTruthy();
+    const place = editorAgentTools.handlers.sfx_add!;
+    const out = await place({ edit: id, version: "v1", render: false, sounds: [
+      { ...request, at: 1 }, { version_id: versionId, at: 1.1, align: "start", gain: -18 },
+    ] }, realToolCtx()) as Args;
+    expect(out.staged).toBe(true);
+    expect(out.sources).toEqual([expect.objectContaining({ key: versionId })]);
+    const { tracks, sources } = readDraft(id, "v1")!.timeline;
+    expect(sources[versionId]?.soundKind).toBe("effect");
+    expect(tracks.A3.items[0]?.src).toBe(versionId);
+    expect(tracks.A4?.items[0]).toMatchObject({ src: versionId, rec: 33, gainDb: -18 });
+    expect(generate).toHaveBeenCalledTimes(1);
   });
 
   it("3. SFX generation is immediately ready/playable/placeable; sfx_add clamps near cut end and reports HTTP 500 without losing sibling SFX", async () => {

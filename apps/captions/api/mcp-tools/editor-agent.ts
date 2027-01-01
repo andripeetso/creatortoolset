@@ -1,5 +1,6 @@
 import { cleanEdits, cleanKeys, diagnoseEditField, isEdgeCrop, type ItemEdit, type TimelineItem, type TimelineView } from "../../contracts/edit-timeline";
 import { trackIdsOf, type Draft, type DraftHistoryEntry, type Edit, type EditFeedback, type Item, type LineTakes, type Timeline } from "../../contracts/editor";
+import { soundSeconds } from "../../contracts/sfx";
 import { decodeSoundMap, fetchSoundMap, formatAudioClipTag, summarizeTimelineSound } from "../editor/audio-view";
 import { captionStyleSchema, validStyle } from "../editor/word-captions";
 import { prepareShort, shortSchema } from "./short";
@@ -18,6 +19,27 @@ import { clock, pick, str, ToolError, when, type Args, type ToolContext, type To
 
 /** The time one sfx_add call may spend making its sounds, inside the MCP call's ~55 s limit; a sound not made by then comes back whole. */
 const SFX_BUDGET_MS = 40_000;
+
+export const soundPlacements = {
+  type: "array",
+  items: {
+    type: "object",
+    properties: {
+      at: { type: "number" },
+      prompt: { type: "string", description: "Describe the effect and perspective. Omit when placing version_id." },
+      provider: { type: "string", enum: ["chatgpt"], description: "Generate with ChatGPT Sound on your own computer. Defaults to library, free effects, then ElevenLabs." },
+      version_id: { type: "string", description: "Exact audio version from use_file or media_search. Skips generation and matching." },
+      seconds: { type: "number", description: "ChatGPT takes 0.1–180 in tenths (default 2). Otherwise 0.5–30." },
+      gain: { type: "number", minimum: -40, maximum: 30, description: "Gain in dB (-40 to 30, default -12; clamped to -40..6 dB unless raw_gain is true)" },
+      align: { type: "string", enum: ["onset", "start"], description: "Align sound onset (default) or clip start to `at`" },
+      normalize: { type: "boolean", description: "Force RMS/peak normalization even when explicit gain is supplied" },
+      raw_gain: { type: "boolean", description: "Bypass automatic RMS/peak normalization and apply gain directly (-40..30 dB)" },
+    },
+    required: ["at"],
+  },
+};
+
+export const soundGuide = "Use provider: 'chatgpt' with prompt and seconds for custom effects through Codex. Or import your client's WAV with use_file (to: library, sound: effect) and place its version_id.";
 
 const edit = { type: "string", description: "the edit's id" };
 const stageArg = { type: "boolean", description: "When rendering, true requests AI critique and a possible revision before Review. False cancels pending critique. Omit to keep the existing choice." };
@@ -768,29 +790,13 @@ export const editorAgentTools: ToolModule = {
     },
     {
       name: "sfx_add",
-      description:
-        "Add sound effects to a version at times on the cut: each {at (seconds on the cut), prompt, seconds?, gain? (dB, -40 to 30, default -12; clamped to -40..6 dB unless raw_gain is true), align? ('onset' default | 'start'), normalize? (boolean), raw_gain? (boolean)}. Uses the Media Library's own sound for the words when there is one, else a free sound the app ships for them (a plain name such as whoosh, pop or click finds one), else makes a new one on the person's ElevenLabs key. Optional render (default true; pass false to stage before editor_render).",
+      description: "Place sound effects at times in seconds on a cut. " + soundGuide + " Use render: false to stage.",
       inputSchema: {
         type: "object",
         properties: {
           edit,
           version,
-          sounds: {
-            type: "array",
-            items: {
-              type: "object",
-              properties: {
-                at: { type: "number" },
-                prompt: str,
-                seconds: { type: "number" },
-                gain: { type: "number", minimum: -40, maximum: 30, description: "Gain in dB (-40 to 30, default -12; clamped to -40..6 dB unless raw_gain is true)" },
-                align: { type: "string", enum: ["onset", "start"], description: "Align sound onset (default) or clip start to `at`" },
-                normalize: { type: "boolean", description: "Force RMS/peak normalization even when explicit gain is supplied" },
-                raw_gain: { type: "boolean", description: "Bypass automatic RMS/peak normalization and apply gain directly (-40..30 dB)" },
-              },
-              required: ["at", "prompt"],
-            },
-          },
+          sounds: soundPlacements,
           render: renderOpt,
         },
         required: ["edit", "version", "sounds"],
@@ -1484,11 +1490,19 @@ export const editorAgentTools: ToolModule = {
         if (s.at < 0 || s.at >= cutS || Math.round(s.at * view.fps) >= cutEndFrames) {
           throw new ToolError(`${n}: at ${s.at} s is not on the cut, which runs from 0 to ${cutS.toFixed(2)} s.`);
         }
-        if (typeof s.prompt !== "string" || !s.prompt.trim()) throw new ToolError(`${n} needs a prompt: what the sound is.`);
+        if (s.provider !== undefined && s.provider !== "chatgpt") throw new ToolError(`${n}: unknown sound provider.`);
+        if (s.version_id !== undefined) {
+          if (typeof s.version_id !== "string" || !s.version_id.trim() || /^\.{1,2}$/.test(s.version_id.trim()))
+            throw new ToolError(`${n} needs an audio version_id.`);
+          if (s.provider !== undefined || s.seconds !== undefined) throw new ToolError(`${n}: omit provider and seconds when placing an existing version.`);
+        } else if (typeof s.prompt !== "string" || !s.prompt.trim()) throw new ToolError(`${n} needs a prompt or an audio version_id.`);
         if (s.gain != null && (typeof s.gain !== "number" || !Number.isFinite(s.gain) || !(s.gain >= -40 && s.gain <= 30))) {
           throw new ToolError(`${n}: gain is in dB, from -40 to 30 (clamped to -40..6 dB unless raw_gain is true; -12 is the house level).`);
         }
-        if (s.seconds != null && (typeof s.seconds !== "number" || !Number.isFinite(s.seconds) || !(s.seconds >= 0.5 && s.seconds <= 30))) {
+        if (s.provider === "chatgpt") {
+          if (soundSeconds(s.seconds) === null)
+            throw new ToolError(`${n}: ChatGPT Sound takes 0.1 to 180 seconds in tenths of a second.`);
+        } else if (s.seconds != null && (typeof s.seconds !== "number" || !Number.isFinite(s.seconds) || !(s.seconds >= 0.5 && s.seconds <= 30))) {
           throw new ToolError(`${n}: seconds must be between 0.5 and 30.`);
         }
       });
@@ -1496,7 +1510,7 @@ export const editorAgentTools: ToolModule = {
       type SfxResult =
         | { ok: true; waiting: string }
         | { ok: true; id: string; clip: { source: { fps: number; dur: number } }; title: string }
-        | { ok: false; timedOut: true }
+        | { ok: false; timedOut: true; pending?: true }
         | { ok: false; timedOut: false; error: unknown; message: string };
       const deadline = Date.now() + SFX_BUDGET_MS;
       const SFX_CONCURRENCY = 2;
@@ -1504,35 +1518,48 @@ export const editorAgentTools: ToolModule = {
       let nextIdx = 0;
       const fatalRef: { current: { error: unknown; message: string } | null } = { current: null };
       const runSfxWorker = async () => {
-        while (!fatalRef.current) {
+        while (nextIdx < sounds.length) {
           const i = nextIdx++;
-          if (i >= sounds.length) return;
           const s = sounds[i]!;
-          const prompt = String(s.prompt).trim();
-          const timeoutMs = Math.max(1, deadline - Date.now());
+          if (fatalRef.current && !s.provider && !s.version_id) continue;
+          const prompt = String(s.prompt ?? "").trim();
+          const timeoutMs = deadline - Date.now();
           try {
-            const sfx = await ctx.json<Args>(`${path}/sfx`, "POST", {
-              prompt,
-              ...(typeof s.seconds === "number" ? { seconds: s.seconds } : {}),
-              timeout_ms: timeoutMs,
-            });
+            if (timeoutMs <= 0) {
+              made[i] = { ok: false, timedOut: true };
+              continue;
+            }
+            const sfx: Args = s.version_id
+              ? { versionId: String(s.version_id).trim() }
+              : await ctx.json<Args>(`${path}/sfx`, "POST", {
+                  ...(s.provider ? { provider: s.provider } : {}),
+                  prompt,
+                  ...(typeof s.seconds === "number" ? { seconds: s.seconds } : {}),
+                  timeout_ms: timeoutMs,
+                });
+            if (sfx.pending) {
+              made[i] = { ok: false, timedOut: true, pending: true };
+              continue;
+            }
             // a sound that waits for a computer is saved once it is back: the cut goes on without it
             if (sfx.waiting) {
               made[i] = { ok: true, waiting: prompt };
               continue;
             }
             const id = String(sfx.versionId);
-            const clip = await ctx.json<{ source: { fps: number; dur: number }; onsetS?: number; activeRmsDbfs?: number; peakDbfs?: number }>(`${path}/clips/${encodeURIComponent(id)}`);
-            made[i] = { ok: true, id, clip, title: String(sfx.title ?? prompt) };
+            const clip = await ctx.json<{ sound: boolean; source: { fps: number; dur: number; name: string; w: number; h: number }; onsetS?: number; activeRmsDbfs?: number; peakDbfs?: number }>(`${path}/clips/${encodeURIComponent(id)}`);
+            if (s.version_id && (!clip.sound || clip.source.w || clip.source.h)) throw new ToolError("Choose an audio file for the sound effect.");
+            made[i] = { ok: true, id, clip, title: String(sfx.title ?? clip.source.name ?? prompt) };
           } catch (err) {
-            if (isSfxTimeout(err)) {
+            if (s.version_id && err instanceof Error && err.message.includes("not ready yet")) {
+              made[i] = { ok: false, timedOut: true, pending: true };
+            } else if (isSfxTimeout(err)) {
               made[i] = { ok: false, timedOut: true };
             } else {
               const message = err instanceof Error ? err.message : String(err);
               made[i] = { ok: false, timedOut: false, error: err, message };
-              if (isSfxNonRetryable(err)) {
+              if (!s.provider && !s.version_id && isSfxNonRetryable(err)) {
                 fatalRef.current ??= { error: err, message };
-                return;
               }
             }
           }
@@ -1567,6 +1594,7 @@ export const editorAgentTools: ToolModule = {
       const waiting: string[] = [];
       const titles: string[] = [];
       const skipped: Args[] = [];
+      const pending: Args[] = [];
       const failedList: { at: number; prompt: string; error: string }[] = [];
       let firstError: unknown;
       made.forEach((r, i) => {
@@ -1574,10 +1602,10 @@ export const editorAgentTools: ToolModule = {
         const s = sounds[i]!;
         if (!r.ok) {
           if (r.timedOut) {
-            skipped.push(s);
+            (r.pending ? pending : skipped).push(s);
           } else {
             firstError ??= r.error;
-            failedList.push({ at: s.at as number, prompt: String(s.prompt).trim(), error: r.message });
+            failedList.push({ at: s.at as number, prompt: String(s.prompt ?? s.version_id).trim(), error: r.message });
           }
           return;
         }
@@ -1600,7 +1628,7 @@ export const editorAgentTools: ToolModule = {
         const len = Math.min(availSrcLen, maxSrcLen);
         const recLen = Math.floor((len * view.fps) / srcFps);
         if (len < 1 || recLen < 1) {
-          failedList.push({ at: s.at as number, prompt: String(s.prompt).trim(), error: `Sound at ${s.at} s does not fit before the end of the cut.` });
+          failedList.push({ at: s.at as number, prompt: String(s.prompt ?? s.version_id).trim(), error: `Sound at ${s.at} s does not fit before the end of the cut.` });
           return;
         }
         const track = pickSfxTrack(rec, recLen);
@@ -1620,18 +1648,21 @@ export const editorAgentTools: ToolModule = {
         if (!sources.includes(id)) sources.push(id);
         titles.push(title);
       });
-      const late = skipped.length ? { not_started: skipped, not_started_note: "These sounds ran out of time before they were made: call sfx_add again with them (the ones made are reused)." } : {};
+      const late = {
+        ...(skipped.length ? { not_started: skipped, not_started_note: "Call sfx_add again with only the sounds that did not start." } : {}),
+        ...(pending.length ? { pending, pending_note: "These recordings are still being prepared. Call sfx_add again with only these cues unchanged to place them without generating again." } : {}),
+      };
       const failedOut = failedList.length ? { failed: failedList } : {};
       const fatalNote = fatalRef.current ? sfxActionNote(fatalRef.current.message, shortCircuited) : undefined;
       if (!edits.length) {
-        if (!waiting.length && fatalNote) throw new ToolError(fatalNote);
-        if (!waiting.length && firstError) throw firstError;
-        if (!waiting.length && !skipped.length && failedList.length) throw new ToolError(failedList.map((f) => f.error).join("; "));
+        if (!waiting.length && !pending.length && fatalNote) throw new ToolError(fatalNote);
+        if (!waiting.length && !pending.length && firstError) throw firstError;
+        if (!waiting.length && !pending.length && !skipped.length && failedList.length) throw new ToolError(failedList.map((f) => f.error).join("; "));
         return {
           waiting,
           ...late,
           ...failedOut,
-          note: fatalNote ?? "No sound was added: each one waits for a computer to save it, ran out of time, or failed. Say so to the person.",
+          note: fatalNote ?? late.pending_note ?? "No sound was added: each one waits for a computer to save it, ran out of time, or failed. Say so to the person.",
         };
       }
       const out = await patch(ctx, path, e, draft, edits, sources, { beforeDraft, stagedSource, render: a.render !== false });

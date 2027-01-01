@@ -169,7 +169,7 @@ script from each goes in a new Workshop project: workshop_new_session, then work
 Editing paths (use whichever makes the best video):
 1. Direct local build/render on the Mac: inspect pre-work via editor_pack / media_inspect (real local file paths, word timestamps, LUFS, beats, shot descriptions), build/render in the edit's working folder (FFmpeg, Remotion, frame-rendered Playwright/Canvas, ct-designer animate, Animator via tools_enable("animator") + anim_build, Python, EffectCraft), use render_check according to this server’s instructions and confirm the actual Review version.
 2. Isolated bespoke motion or hybrid composites (when no local shell is available): use render_sandbox (stage_only=true to inspect _images and Audio QC, fix if needed, then file_to_review=true for a Closed-First symbolic Review version).
-3. Structured footage & fast intent edits: use plan and high-level intent tools (timeline_compose, timeline_reframe, timeline_audio_mix, timeline_arrange), or surgical editor_patch, sfx_add, card_make, and nle_run tweaks. Use library or original procedural effects as appropriate. Keep original footage intact.`;
+3. Structured footage & fast intent edits: use plan and high-level intent tools (timeline_compose, timeline_reframe, timeline_audio_mix, timeline_arrange), or surgical editor_patch, sfx_add, card_make, and nle_run tweaks. Keep original footage intact.`;
 
 const INSTRUCTIONS = `Creator Toolset, as the signed-in user's account.
 Write replies in plain, everyday language for content creators: never mention internal tool names, parameter or field names, flag keys, raw setting values, IDs, or timeline track codes, and do not wrap ordinary words, settings, numbers, or aspect ratios in backticks.

@@ -4,6 +4,7 @@
  */
 import "./tasks/caption-studio";
 import "./tasks/clips";
+import "./tasks/chatgpt-sfx";
 import "./tasks/design-pages";
 import "./tasks/enhance";
 import "./tasks/export";

@@ -1082,4 +1082,10 @@ export const MIGRATIONS: string[] = [
      version_id TEXT PRIMARY KEY REFERENCES asset_versions(id) ON DELETE CASCADE,
      fps REAL NOT NULL, changes BLOB NOT NULL
    );`,
+  `CREATE TABLE sound_receipts (
+     digest TEXT PRIMARY KEY,
+     library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+     version_id TEXT REFERENCES asset_versions(id) ON DELETE CASCADE,
+     save_ref TEXT
+   );`,
 ];

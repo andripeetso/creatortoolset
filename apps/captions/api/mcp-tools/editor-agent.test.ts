@@ -203,6 +203,24 @@ describe("the sound effects, the cut's card, the new clips", () => {
     expect(calls.some((c) => c.path.endsWith("/sfx"))).toBe(false);
   });
 
+  it("validates custom effects before generation and returns only pending cues for resumption", async () => {
+    const { ctx, calls } = cutOf((path) => {
+      if (path.endsWith("/sfx")) return { pending: true };
+      if (path.includes("/clips/")) return { sound: true, source: { w: 1920, h: 1080, fps, dur: 300 } };
+      return {};
+    });
+    const add = (sound: Args) => handler("sfx_add")({ edit: EDIT, version: "v1", sounds: [sound] }, ctx);
+    const cue = { at: 2, prompt: "Warm paper slide", provider: "chatgpt", seconds: 1.1 };
+    await expect(add({ ...cue, seconds: 0.15 })).rejects.toThrow(/tenths/);
+    await expect(add({ ...cue, provider: "unknown" })).rejects.toThrow(/unknown sound provider/);
+    await expect(add({ ...cue, version_id: "ver_a" })).rejects.toThrow(/omit provider/);
+    await expect(add({ at: 2, version_id: "ver_video" })).rejects.toThrow(/audio file/);
+    expect(calls.some(c => c.path.endsWith("/sfx"))).toBe(false);
+    await expect(add(cue)).resolves.toMatchObject({ pending: [cue] });
+    expect(calls.find(c => c.path.endsWith("/sfx"))?.body).toMatchObject({ prompt: cue.prompt, provider: "chatgpt", seconds: 1.1 });
+    expect(calls.some(c => c.path.endsWith("/cut"))).toBe(false);
+  });
+
   it("names a cut's work card by its version, cut:<edit>:<version>, from editor_patch and from editor_cut alike", () => {
     const r = { id: EDIT, name: "Tiny", draft: "v1", from_version: 2, link: "http://test/review/ast_cut" };
     expect(editorAgentTools.work!("editor_patch", {}, r)?.card.id).toBe(`cut:${EDIT}:v1`);

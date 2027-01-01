@@ -28,7 +28,7 @@ import { fileIntoProjects } from "./projects";
 import { emptyTracks, NATURAL_CUT, sourceOf } from "./timeline";
 import { lineTakes } from "./takes";
 import { mayHaveAudio, checkRender, probe as probeMedia, type ProbeSummary } from "../library/media/probe";
-import { ensureLibrary, homeOf } from "../library/access";
+import { ensureLibrary, homeOf, mainSourceFor } from "../library/access";
 import { buildAssetQuery, knownOf } from "../library/query";
 import { stretchesOf } from "../library/stretches";
 import { readerOf } from "../library/reader";
@@ -62,6 +62,7 @@ import { branchTimeline, type BranchRange, type BranchReframeMode } from "./bran
 import { applyCommentEdits, AUTHOR, canonicalReviseHash, compileSymbolicDeltas, formatSymbolicDeltasPrompt, mergeEditLists, openComments, openHandEdits, readReviewTimelineView, remapPendingComments, reviseComment, reviseImages, reviseReqPath, symbolicRevisePrompt, wordsFor, type SymbolicCommentInput, type SymbolicReviseRequest } from "./revise";
 import { writeJsonAtomic } from "../lib/write-json";
 import { lookAt, LOOK_MAX, currentPreview } from "./look";
+import { soundSeconds } from "../../contracts/sfx";
 import { makeSfx, SfxError } from "./sfx-make";
 import { soundSql } from "./sfx";
 import { BROLL_POOL_MAX, brollRows, buildBrollRanker, filterVisible, loadBrollCandidates, loadBrollQuality, rowsWorkspace } from "./broll";
@@ -2164,9 +2165,19 @@ editorApp.post("/:id/sfx", async (c) => {
   if (!mayChange(safeUser(c.get("user")), "media", r.perms)) return c.json({ error: "Media Library is read-only for your account", code: "READ_ONLY" }, 403);
   const b = await body(c);
   if (typeof b.prompt !== "string" || !b.prompt.trim()) return c.json({ error: "Describe the sound effect.", code: "invalid" }, 400);
+  if (b.provider !== undefined && b.provider !== "chatgpt") return c.json({ error: "Unknown sound provider.", code: "invalid" }, 400);
   // timeout_ms: the caller's time left (sfx_add runs its sounds under the tool's limit); past it the sound is not waited for
   const ms = typeof b.timeout_ms === "number" && b.timeout_ms > 0 ? Math.min(b.timeout_ms, 5 * 60_000) : undefined;
   try {
+    if (b.provider === "chatgpt") {
+      const { chatGptSfx } = await import("./chatgpt-sfx");
+      const seconds = soundSeconds(b.seconds);
+      if (seconds === null) throw new SfxError("ChatGPT Sound takes 0.1 to 180 seconds in tenths of a second.");
+      const user = c.get("user");
+      const lib = await ensureLibrary(user.username, r.e.projectId);
+      if (!lib || await mainSourceFor(user.username, r.e.projectId)) throw new SfxError("Needs a Media Library this account can add to");
+      return c.json(await chatGptSfx(user, { lib, prompt: b.prompt.trim(), seconds }, ms ?? 40_000));
+    }
     return c.json(await makeSfx(c.get("user"), { prompt: b.prompt, ...(typeof b.seconds === "number" ? { seconds: b.seconds } : {}), ...(r.e.projectId ? { projectId: r.e.projectId } : {}), ...(ms ? { signal: AbortSignal.timeout(ms) } : {}) }));
   } catch (e) {
     if (e instanceof SfxError) return c.json({ error: e.message, code: "invalid" }, e.status);

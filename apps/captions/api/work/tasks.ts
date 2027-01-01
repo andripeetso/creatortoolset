@@ -67,6 +67,8 @@ export interface TaskRow {
 export interface TaskKind<I = unknown, R = unknown> {
   /** it decodes video or sound (default): mayRunHere keeps it off the server unless video work is on */
   reads?: boolean;
+  /** False for an external request whose result may already exist after a lost connection. */
+  retry?: boolean;
   /** it writes on the asker's computer: never run on the server (its video work on or not), it waits for a computer */
   onComputer?: boolean;
   /** how long it may wait for a computer: queued longer, it fails for good with TASK_EXPIRED (its `failed` tells); a
@@ -299,7 +301,7 @@ const WAIT_MS = 5 * 60_000;
 
 /** A failed try: queued again after a backoff, or failed for good after three (or at once: `final`), the tool told. */
 function fail(t: TaskRow, error: string, final = false): void {
-  const last = final || t.attempts >= MAX_ATTEMPTS;
+  const last = final || kinds.get(t.kind)?.retry === false || t.attempts >= MAX_ATTEMPTS;
   const changed = db()
     .prepare(
       `UPDATE computer_tasks SET state = ?, error = ?, lease_until = NULL, held_by = NULL, claim_id = NULL, run_after = ?

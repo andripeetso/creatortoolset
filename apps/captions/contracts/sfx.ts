@@ -23,3 +23,9 @@ export interface SfxManifest {
   packs: { name: string; source: string; license: string; licenseFile: string }[];
   sounds: SfxSound[];
 }
+
+export const SOUND_TASK = "chatgpt-sfx";
+export const soundSeconds = (seconds: unknown): number | null => {
+  if (seconds === undefined) return 2;
+  return typeof seconds === "number" && Number.isInteger(seconds * 10) && seconds >= 0.1 && seconds <= 180 ? seconds : null;
+};
