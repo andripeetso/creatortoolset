@@ -1,4 +1,4 @@
-import { readdirSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { readdirSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -986,6 +986,8 @@ it("loads paginated Instagram history within calendar boundaries and persists ma
   expect(history.posts.map(p => [p.mediaId, p.instagram?.kind, p.mobile])).toEqual([
     ["101", "Reel", null], ["103", "Likely trial", null],
   ]);
+  expect(history.posts[1]?.trialStatus).toBeDefined();
+  expect(history.posts[1]?.trialStatus?.released).toBeUndefined();
   expect(JSON.stringify(history)).not.toContain("private");
   const body = { account: "instagram:ig1", mediaId: "103", phone: true };
   const route = "/api/library/social/calendar-phone";
@@ -1018,6 +1020,49 @@ it("checks a published trial on the calendar before any trial report, keeping re
     instagram: { kind: "Released trial" }, trialStatus: { released: true, crossposted: false },
   });
   expect((await read(true, { error: { message: "Permission denied" } }))?.trialStatus).toEqual({ released: true });
+});
+
+it("uses a public grid sighting even when Instagram says a Reel is outside the main feed", async () => {
+  await final(); // Unrelated Finals items should not trigger access checks for these imports.
+  const { accountDir, accountMetaPath } = await import("../lib/instagram/accounts");
+  const id = "grid-test";
+  const at = Date.now();
+  mkdirSync(accountDir(id), { recursive: true });
+  writeFileSync(accountMetaPath(id), JSON.stringify({ id, owner: "ana", igUserId: "ig1", username: "tinyacrobatics" }));
+  writeFileSync(path.join(accountDir(id), "catalog.json"), JSON.stringify([
+    { shortcode: "public1", visibility: "public", visibilityBasis: "grid" },
+  ]));
+  const posts = ["public1", "other1"].map(code => ({
+    id: code, timestamp: new Date(at).toISOString(), media_product_type: "REELS", media_type: "VIDEO",
+    permalink: "https://www.instagram.com/reel/" + code + "/", is_shared_to_feed: false,
+  }));
+  meta(url => url.includes("/media?") ? { data: posts } : []);
+  const access = await import("./access");
+  const checks = vi.spyOn(access, "mayWrite");
+  try {
+    const res = await call("/api/library/social/calendar-history?from=" + (at - 10000) + "&until=" + (at + 10000));
+    const history = (await res.json() as SocialHome).posts;
+    expect(history.map(p => p.instagram?.kind)).toEqual(["Reel", "Likely trial"]);
+    expect(history[0]?.trialStatus).toBeUndefined();
+    expect(history[1]?.trialStatus?.released).toBeUndefined();
+    expect(checks).not.toHaveBeenCalled();
+    const grid = await call("/api/library/social/grid?account=instagram:ig1");
+    expect(await grid.json()).toMatchObject([{ shared: true }, { shared: false }]);
+  } finally {
+    checks.mockRestore();
+    rmSync(accountDir(id), { recursive: true });
+  }
+});
+
+it("checks release status for Compare trials even when the results have no views", async () => {
+  process.env.PUBLIC_ORIGIN = "https://studio.example.com";
+  const f = await final();
+  meta();
+  await f.send({ accounts: ["instagram:ig1"], trial: "manual" });
+  expect(await settled(f.at)).toMatchObject([{ state: "done" }]);
+  meta(url => url.includes("/insights?") ? { data: [] } : [{ body: { id: "post1", is_shared_to_feed: true } }]);
+  const result = await call("/api/library/social/trials?account=instagram:ig1&piece=" + f.piece.id);
+  expect(await result.json()).toMatchObject([{ id: "post1", released: true }]);
 });
 
 it("records mobile Publisher sessions for immediate and scheduled regular Reels", async () => {

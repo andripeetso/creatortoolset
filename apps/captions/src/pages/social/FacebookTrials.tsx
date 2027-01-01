@@ -85,7 +85,7 @@ export function FacebookTrials(props: Panel) {
             </select></label>
             <details className="group max-w-full open:w-full">
               <summary className="flex cursor-pointer list-none items-center gap-1">How we match <ChevronDown className="size-3 group-open:rotate-180" /></summary>
-              <p className="mt-2 max-w-2xl text-sm">A Publisher post or Facebook views count as a share. Matching captions, pending posts and missing data need review. A separate upload with a different caption can go undetected.</p>
+              <p className="mt-2 max-w-2xl text-sm">A confirmed Instagram crosspost or a completed Facebook upload counts as shared. Facebook views alone can come from recommendations. Matching captions, pending posts and missing data need review. A separate upload with a different caption can go undetected.</p>
               <p className="mt-2 max-w-2xl text-sm">Likely trials are Reels outside the Instagram feed. They can include regular Reels. Trial views are the last count observed before release. A likely trial may include regular views. Recent trials are checked every 30 minutes and older history daily.</p>
             </details>
           </div>

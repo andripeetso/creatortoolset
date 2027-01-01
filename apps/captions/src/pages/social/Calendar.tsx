@@ -19,7 +19,7 @@ import { Alert, base, input, social, useAction, useReport, type Panel } from "./
 
 import { Queue } from "./Queue";
 import { Series } from "./Series";
-import { dayKey, status, thumb, calendarKind, calendarSource, facebookStatus, trialDetails, mergeHistory, postsByDay, needsAttention } from "./planning";
+import { dayKey, status, thumb, calendarKind, calendarSource, facebookStatus, trialDetails, withRelease, mergeHistory, postsByDay, needsAttention } from "./planning";
 
 const planOf = (p: CalendarPost): Plan => ({
   at: p.at,
@@ -56,7 +56,7 @@ export function Calendar(
   const [query, setQuery] = useSearchParams();
   const requestedView = query.get("view");
   const view = requestedView === "week" || requestedView === "grid" ? requestedView : "month";
-  const [preview, setPreview] = useState("");
+  const [preview, setPreview] = useState<Pick<CalendarPost, "id" | "trialStatus">>();
   const [localDay, setLocalDay] = useState(() => clock.day(Date.now()));
   const day = props.day ?? localDay;
   const setDay = props.setDay ?? setLocalDay;
@@ -110,12 +110,14 @@ export function Calendar(
       const date = clock.key(p.at);
       return date >= from && date < until;
     });
-  const selected = visible.find((p) => p.id === preview);
+  const current = visible.find((p) => p.id === preview?.id);
+  // Grid tiles have their own Instagram read. Keep the live calendar row for edits and refreshes.
+  const selected = current && view === "grid" ? withRelease(current, preview?.trialStatus?.released) : current;
   const destinations = home.accounts.filter((a) => (!props.platform || props.platform === a.platform) && (!account || a.key === account));
   function reschedule(post: CalendarPost, at: number | null) {
     if (!editable || disabled || !post.revision || post.state !== "scheduled") return;
     if (at === post.at) {
-      setPreview("");
+      setPreview(undefined);
       return;
     }
     const change = { id: post.id, revision: post.revision, at: at ?? 0 };
@@ -131,7 +133,7 @@ export function Calendar(
       ({ revision }) => {
         setProposal({ ...change, confirmed: revision });
         if (preview && !props.queue) setDay(clock.day(change.at));
-        setPreview("");
+        setPreview(undefined);
         refresh();
         undoRevision("Post moved", change.revision, revision, async (expected) => {
           const restored = await social<{ revision: string }>("/move", { id: post.id, revision: expected, at: post.at });
@@ -143,7 +145,7 @@ export function Calendar(
   }
   function close(at?: number, _view?: unknown, accounts?: string[]) {
     setAction(null);
-    setPreview("");
+    setPreview(undefined);
     const clear = at && (account || props.platform) && accounts?.some((key) => !destinations.some((a) => a.key === key));
     if (query.has("item") || clear) {
       const next = new URLSearchParams(query);
@@ -166,7 +168,7 @@ export function Calendar(
       () => social("/cancel", identify(post)),
       () => {
         refresh();
-        setPreview("");
+        setPreview(undefined);
         undoable("Schedule cancelled", () => social("/schedule", { plans: [planOf(post)] }).then(refresh));
       },
     );
@@ -332,7 +334,7 @@ export function Calendar(
         <Dialog
           open
           onOpenChange={(open) => {
-            if (!open) setPreview("");
+            if (!open) setPreview(undefined);
           }}
         >
           <DialogContent className="max-h-[92dvh] overflow-y-auto p-4 sm:max-w-4xl sm:p-6">
@@ -410,7 +412,7 @@ export function Calendar(
             <Month
               {...{ day, setDay, posts: visible, actions, disabled }}
               previewing={!!selected || !!action}
-              onSelect={(p) => setPreview(p.id)}
+              onSelect={setPreview}
               onNew={editable ? (day) => setAction({ kind: "new", day }) : undefined}
             />
           ) : view === "grid" ? (
@@ -419,14 +421,14 @@ export function Calendar(
               accounts={destinations}
               actions={actions}
               loading={history.busy}
-              onSelect={(post) => setPreview(post.id)}
+              onSelect={setPreview}
             />
           ) : (
             <Week
               {...{ day, setDay, posts: visible, editable, disabled, actions }}
               schedules={props.schedules ?? []}
               accounts={destinations}
-              onSelect={(post) => setPreview(post.id)}
+              onSelect={setPreview}
               onMove={reschedule}
               onNew={(day, slot) => setAction({ kind: "new", day, account: slot?.account.key, at: slot?.at })}
             />

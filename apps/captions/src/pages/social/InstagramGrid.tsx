@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import type { PublishAccount } from "@contracts/publish";
 import type { CalendarPost, GridPost } from "@contracts/social";
 import { Button } from "@/components/ui/button";
-import { status, thumb } from "./planning";
+import { status, thumb, withRelease } from "./planning";
 import { muted, useReport } from "./shared";
 import { useClock } from "./PublisherClock";
 
@@ -57,9 +57,11 @@ function Profile({ account, posts, loading, onSelect }: Pick<Props, "posts" | "l
   const known = new Map(posts.filter((p) => p.mediaId).map((p) => [p.mediaId, p]));
   const byId = new Map(recent.map((p) => [p.id, p]));
   // A trial shared later can appear in both its original trial history and the public feed.
+  const shared = (p: CalendarPost) => p.mediaId ? byId.get(p.mediaId)?.shared : undefined;
+  const tile = (p: CalendarPost) => localTile(withRelease(p, shared(p)));
   const published = posts
-    .filter((p) => p.state === "done" && ((p.mediaId ? byId.get(p.mediaId)?.shared : undefined) ?? !p.trial))
-    .map(localTile);
+    .filter((p) => p.state === "done" && (shared(p) ?? !p.trial))
+    .map(tile);
   const live: Tile[] = [...published, ...recent.filter((p) => p.shared && !known.has(p.id))].sort((a, b) => b.at - a.at);
   const trials = posts
     .filter((p) => p.trial && (p.state === "scheduled" || p.state === "running" || p.state === "done"))
@@ -67,7 +69,7 @@ function Profile({ account, posts, loading, onSelect }: Pick<Props, "posts" | "l
   const upcoming = posts.filter((p) => !p.trial && p.state === "scheduled").sort((a, b) => a.at - b.at);
   const trial = choice ?? (!live.length && !upcoming.length && !!trials.length && (!!report.data || !!report.error));
   const count = Math.min(step ?? upcoming.length, upcoming.length);
-  const tiles = trial ? trials.map(localTile) : [...upcoming.slice(0, count).reverse().map(localTile), ...live];
+  const tiles = trial ? trials.map(tile) : [...upcoming.slice(0, count).reverse().map(localTile), ...live];
   const planned = trial ? trials.filter((p) => p.state === "scheduled").reverse() : upcoming;
   const busy = report.busy || loading;
   return (

@@ -112,7 +112,7 @@ function TrialOptions({ home, account, title, cover, url, mediaId, post, caption
           </div>
         </div>
         <section className="space-y-2">
-          {released || row?.classification === "regular" ? <p role="status">{released ? "Visible in the Instagram feed" : "Marked as a regular Reel"}</p>
+          {released || row?.classification === "regular" ? <p role="status">{released ? "Public on Instagram" : "Marked as a regular Reel"}</p>
           : row?.inferred && !row.classification ? <p className={muted}>Check this Reel in Instagram and confirm it’s a trial before releasing it.</p> : <>
           <h3 className="font-semibold">Release original</h3>
           <p className={muted}>Keep the views and comments. For an active trial, open <strong>View insights</strong> in Instagram and tap <strong>Share to everyone</strong>.</p>

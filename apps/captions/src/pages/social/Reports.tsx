@@ -1,7 +1,7 @@
 import { LibraryVideo } from "@/components/LibraryVideo";
 import { TrialActions } from "./TrialActions";
 import { FacebookTrials } from "./FacebookTrials";
-import { status, thumb, trialRates } from "./planning";
+import { status, thumb, trialRates, withRelease } from "./planning";
 import { useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
@@ -458,6 +458,7 @@ function Trials({
                           )}
                         </p>
                       )}
+                      {stats?.released && <p className="text-sm font-medium">Public on Instagram</p>}
                       {p?.state === "done" && stats?.checkedAt && (
                         <p className="text-xs text-muted-foreground">
                           {Math.max(0, (stats.checkedAt - (p.finishedAt ?? p.at)) / 3600000).toFixed(1)} hours live
@@ -501,7 +502,8 @@ function Trials({
                       </details>
                     )}
                     {p?.state === "done" && (
-                      <TrialActions {...{ home, account, editable, refresh }} title={v.label} url={p.url} mediaId={p.mediaId} post={p} />
+                      <TrialActions {...{ home, account, editable, refresh }} title={v.label} url={p.url} mediaId={p.mediaId}
+                        post={withRelease(p, stats?.released)} />
                     )}
                     {editable && (!p || p.state === "failed") && (
                       <Button asChild size="sm" variant="outline">

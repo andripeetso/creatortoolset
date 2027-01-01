@@ -119,6 +119,7 @@ export interface Audience {
   warnings: string[];
 }
 export interface TrialStats {
+  released?: boolean;
   checkedAt?: number;
   id: string;
   views?: number;

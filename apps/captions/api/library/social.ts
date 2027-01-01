@@ -9,7 +9,8 @@ import { workspaceContext } from "../lib/workshop/context";
 import type { TrialDecision, TrialRanking } from "../../contracts/social";
 import { addToFinals, belowHd } from "./finals";
 import { probe } from "./media/probe";
-import { fetchMineInsights, withGraphCreds } from "../lib/instagram/graph";
+import { shortcodeFromUrl } from "../lib/instagram/url";
+import { fetchMineInsights, fetchMineSharedToFeed, withGraphCreds } from "../lib/instagram/graph";
 import { trialRanking } from "./trial-ranking";
 import { schedulerInsights } from "./insights";
 import { aiFor, completeWithFallback } from "../ai-complete";
@@ -585,6 +586,26 @@ function withDecisions(s: Scope, a: StoredAccount, report: TrialRanking) {
   }) };
 }
 
+async function trialCatalog(s: Scope, a: StoredAccount) {
+  const { allAccounts, loadCatalog } = await import("../instagram");
+  const profile = (await allAccounts()).find(m => m.owner === s.owner && (!m.projectId || m.projectId === s.workspace) &&
+    (m.igUserId === a.platformId || ((!m.igUserId || m.igUserId === m.username) && m.username.toLowerCase() === a.handle.toLowerCase())));
+  return profile ? loadCatalog(profile.id) : [];
+}
+
+// A Reel seen on the public grid can remain outside the main feed.
+async function publicReels(s: Scope, a: StoredAccount, posts: { id: string; url?: string }[], report = storedReport(s, a)) {
+  const ids = new Set(report?.rows.filter(r => r.released).map(r => r.id));
+  if (!posts.length) return ids;
+  const byCode = new Map(posts.map(p => [shortcodeFromUrl(p.url ?? ""), p.id]));
+  for (const item of await trialCatalog(s, a)) {
+    if (item.visibility !== "public" || item.visibilityBasis !== "grid") continue;
+    const id = item.graphId || byCode.get(item.shortcode);
+    if (id) ids.add(id);
+  }
+  return ids;
+}
+
 const syncing = new Map<string, Promise<TrialRanking>>();
 async function syncTrials(s: Scope, a: StoredAccount, full = false) {
   const key = JSON.stringify(trialKeys(s, a));
@@ -593,12 +614,9 @@ async function syncTrials(s: Scope, a: StoredAccount, full = false) {
   const task = (async () => {
     const previous = storedReport(s, a);
     const incremental = !full && Date.now() - (previous?.fullAt ?? 0) < 86400000;
-    const { allAccounts, loadCatalog } = await import("../instagram");
-    const profile = (await allAccounts()).find(m => m.owner === s.owner && (!m.projectId || m.projectId === s.workspace) &&
-      (m.igUserId === a.platformId || ((!m.igUserId || m.igUserId === m.username) && m.username.toLowerCase() === a.handle.toLowerCase())));
     const pages = accounts(s).filter(p => p.platform === "facebook");
     const report = await trialRanking(a, pages, calendar(s, await videos(s)), undefined, previous,
-      profile ? await loadCatalog(profile.id) : [], incremental);
+      await trialCatalog(s, a), incremental);
     if (!(await permitted(s)) || metaAccount(s, a.key).platformId !== a.platformId) throw new Invalid("Check workspace access.");
     db().prepare(`INSERT INTO social_trial_history VALUES(?,?,?,?) ON CONFLICT(owner,workspace,account)
       DO UPDATE SET report=excluded.report WHERE json_extract(report,'$.syncedAt') < json_extract(excluded.report,'$.syncedAt')`)
@@ -850,6 +868,18 @@ socialApp.post("/rules", async (c) => {
   const b = await c.req.json<{ rule: RuleInput; id?: string; revision?: string }>();
   return c.json({ id: await saveRule(await scope(c.get("user")), b.rule, b.id, b.revision) });
 });
+// Only check access to Finals pieces found in this page of Instagram history.
+async function publishedTrials(s: Scope, account: string, ids: string[]) {
+  if (!ids.length) return new Set<string>();
+  const rows = db().prepare(`SELECT id, piece_item_id AS item FROM publications
+    WHERE created_by=? AND account=? AND state='done' AND trial IS NOT NULL
+      AND media_id IN (SELECT value FROM json_each(?))`).all(s.owner, account, JSON.stringify(ids));
+  if (!rows.length) return new Set<string>();
+  const items = await videos(s, rows.map(r => String(r.item)));
+  const posts = calendar(s, items, { posts: rows.map(r => String(r.id)) });
+  return new Set(posts.filter(p => p.state === "done" && p.trial).map(p => p.mediaId));
+}
+
 // History is display-only. It never enters the posting queue or the duplicate checks for Finals.
 socialApp.get("/calendar-history", async c => {
   const s = await scope(c.get("user"));
@@ -859,21 +889,24 @@ socialApp.get("/calendar-history", async c => {
     throw new Invalid("Choose calendar dates.");
   const profiles = accounts(s).filter(a => a.platform === "instagram");
   const warnings: string[] = [];
-  // A Publisher trial stays identifiable after release, even before the first trial report.
-  const published = profiles.length ? calendar(s, await videos(s)).filter(p => p.trial && p.state === "done") : [];
   const groups = await Promise.all(profiles.map(async a => {
     try {
       const feed = await instagramGrid(a, { from, until, signal: c.req.raw.signal });
       const report = storedReport(s, a);
       const trials = new Map((report ? withDecisions(s, a, report).rows : []).map(r => [r.id, r]));
-      const originals = new Set(published.filter(p => p.account === a.key).map(p => p.mediaId));
+      const reels = feed.filter(m => m.kind === "Reel");
+      const [originals, publicIds] = await Promise.all([
+        publishedTrials(s, a.key, reels.map(m => m.id)),
+        publicReels(s, a, reels.filter(m => !m.shared), report),
+      ]);
       const phone = new Set(db().prepare("SELECT media FROM social_phone_posts WHERE " + profileWhere)
         .all(...trialKeys(s, a)).map(r => r.media));
       const posts = feed.map((m): CalendarPost => {
         const trial = trials.get(m.id);
         const confirmed = originals.has(m.id) || (trial && (!trial.inferred || trial.classification === "trial"));
-        const released = trial?.released || (typeof m.shared === "boolean" ? m.shared : undefined);
-        const likely = trial?.classification !== "regular" && m.shared === false;
+        const isPublic = publicIds.has(m.id) || m.shared === true;
+        const released = isPublic ? true : confirmed && m.shared === false ? false : undefined;
+        const likely = !isPublic && trial?.classification !== "regular" && m.shared === false;
         const kind = m.kind !== "Reel" ? m.kind ?? "Post"
           : confirmed ? (released ? "Released trial" : "Trial")
           : likely ? "Likely trial" : "Reel";
@@ -925,8 +958,11 @@ socialApp.get("/:report", async (c) => {
         return c.json(await schedulerInsights(a, calendar(s, await videos(s)), c.req.query("timezone")));
       case "trial-visibility":
         return c.json({ shared: await reelVisibility(a, c.req.query("mediaId") ?? "") });
-      case "grid":
-        return c.json(await instagramGrid(a));
+      case "grid": {
+        const feed = await instagramGrid(a);
+        const publicIds = await publicReels(s, a, feed.filter(m => !m.shared));
+        return c.json(feed.map(m => publicIds.has(m.id) ? { ...m, shared: true } : m));
+      }
       case "posts":
         return c.json(await recent(a));
       case "audience":
@@ -948,7 +984,13 @@ socialApp.get("/:report", async (c) => {
           (p) => p.account === a.key && p.trial && p.state === "done" && p.mediaId && (!pieces.size || visible.has(p.versionId)),
         );
         const ids = [...new Set(posts.reverse().map((p) => p.mediaId!))];
-        return c.json(await together(ids, (id) => trialStats(a, id, c.req.query("refresh") === "1")));
+        const [stats, feed, publicIds] = await Promise.all([
+          together(ids, (id) => trialStats(a, id, c.req.query("refresh") === "1")),
+          a.token ? withGraphCreds({ token: a.token, userId: a.platformId }, () =>
+            fetchMineSharedToFeed(ids, { signal: c.req.raw.signal })) : new Map<string, boolean>(),
+          publicReels(s, a, posts.map(p => ({ id: p.mediaId!, url: p.url }))),
+        ]);
+        return c.json(stats.map(row => ({ ...row, released: publicIds.has(row.id) || feed.get(row.id) })));
       }
       default:
         return c.json({ error: "Report not found." }, 404);

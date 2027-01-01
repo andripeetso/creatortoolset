@@ -58,6 +58,12 @@ it("distinguishes Facebook recommendations and separate uploads from a crosspost
   expect(result.rows.find(r => r.id === "a")).toMatchObject({ facebook: "shared", reason: "Published on Facebook" });
   expect(result.rows.find(r => r.id === "b")).toMatchObject({ facebook: "review", reason: "Facebook views may include recommendations" });
   expect(result.rows.every(r => r.crossposted === undefined)).toBe(true);
+  const scheduled = await trialRanking(ig, [page], [post, {
+    ...post, account: "fb", platform: "facebook", trial: undefined, state: "scheduled",
+  }]);
+  expect(scheduled.rows.find(r => r.id === "a")).toMatchObject({
+    facebook: "review", reason: "Scheduled on Facebook", facebookViews: 12,
+  });
 });
 
 it("keeps confirmed shares separate from failed, pending and unverified Facebook delivery", async () => {

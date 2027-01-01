@@ -518,6 +518,24 @@ it("imports an external trial as a draft without publishing it", async () => {
   expect(button("Publish now")).toBeTruthy();
 });
 
+it.each(["calendar?view=grid", "trials?view=compare"])("keeps a released trial public in %s", async tab => {
+  const original = { ...post, state: "done", revision: undefined, at: Date.now(), mediaId: "123", url: "https://www.instagram.com/reel/example/" };
+  await show(url => {
+    if (url.includes("/grid?")) return [{ id: "123", shared: true, at: original.at }];
+    if (url.includes("/trials?")) return [{ id: "123", released: true, views: 91 }];
+    return { ...home, posts: [original] };
+  }, "/scheduler/" + tab + "&account=ig2");
+  if (tab.startsWith("calendar")) {
+    await click(document.querySelector<HTMLButtonElement>('button[title*="Published"]')!);
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Public on Instagram · Yes");
+  }
+  await press("Release or repost");
+  const dialog = document.querySelectorAll('[role="dialog"]');
+  const text = dialog[dialog.length - 1]?.textContent;
+  expect(text).toContain("View in Instagram");
+  expect(text).not.toContain("Release original");
+});
+
 it("checks visibility on return from Instagram without publishing", async () => {
   const original = { ...post, state: "done", revision: undefined, mediaId: "123", url: "https://www.instagram.com/reel/example/" };
   await show((url, body) => {
@@ -532,7 +550,7 @@ it("checks visibility on return from Instagram without publishing", async () => 
   link.addEventListener("click", e => e.preventDefault());
   await click(link);
   await refresh();
-  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Visible in the Instagram feed");
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Public on Instagram");
 });
 
 it("separates inferred trials from confirmed ones and lets the owner correct a caption match", async () => {
@@ -578,7 +596,7 @@ it("merges Instagram history with local trials and keeps imported events read-on
   expect(document.body.textContent).toContain("Shared to Facebook through Instagram · Yes");
   expect(document.body.textContent).toContain("Public on Instagram · Yes");
   await press("Release or repost");
-  expect(document.body.textContent).toContain("Visible in the Instagram feed");
+  expect(document.body.textContent).toContain("Public on Instagram");
   expect(document.body.textContent).not.toContain("Release original");
   await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
   await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });

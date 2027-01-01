@@ -119,8 +119,8 @@ export async function trialRanking(ig: StoredAccount, pages: StoredAccount[], po
     if (row.facebook === "shared") continue;
     if (row.crossposted) {
       row.facebook = "shared";
-      row.reason = "Shared through Instagram";
-    } else if (row.facebookViews) {
+      row.reason ??= "Shared through Instagram";
+    } else if (row.facebookViews && row.facebook === "unmatched") {
       row.facebook = "review";
       row.reason = "Facebook views may include recommendations";
     } else if (row.captionMatch !== undefined && row.facebook === "unmatched") {

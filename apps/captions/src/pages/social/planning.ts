@@ -6,6 +6,9 @@ const pad = (n: number) => String(n).padStart(2, "0");
 export const dayKey = (d: Date) => [d.getFullYear(), pad(d.getMonth() + 1), pad(d.getDate())].join("-");
 export const thumb = (id: string) => "/api/library/media/" + encodeURIComponent(id) + "/thumb";
 export const calendarCover = (p: CalendarPost) => p.instagram ? p.instagram.cover : thumb(p.versionId);
+export const withRelease = (post: CalendarPost, released?: boolean): CalendarPost =>
+  post.trial && released !== undefined && !post.trialStatus?.released
+    ? { ...post, trialStatus: { ...post.trialStatus, released } } : post;
 export const calendarKind = (p: CalendarPost) =>
   p.trialStatus?.released ? "Public" : p.instagram?.kind ?? (p.trial ? "Trial" : p.platform === "instagram" ? "Regular Reel" : "");
 
