@@ -1797,11 +1797,14 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
             if (!/^[\w-]+$/.test(o?.edit ?? "") || !/^[vms]\d+$/.test(o?.version ?? "") || !/^[a-f0-9-]{36}$/.test(o?.artifact ?? ""))
               throw new ToolError("Give an opening's version_id and range or its edit, version and range artifact.");
             const path = `/api/editor/${o.edit}/drafts/${o.version}/range-preview/${o.artifact}`;
-            const preview = await json<{ coverage?: { frames: number; fps: number } }>(path);
-            if (!preview.coverage) throw new ToolError("This range preview is not ready yet.");
+            const preview = await json<Partial<import("./editor/range-preview").RangeResult>>(path);
+            if (!preview.coverage || !preview.requested || preview.revision == null) throw new ToolError("This range preview is not ready yet.");
             const duration = preview.coverage.frames / preview.coverage.fps;
             openings.push({ kind: "video", id: `opening:${i}:${o.artifact}`, title, src: path + "/video", href: `/editor/${o.edit}/${o.version}`,
-              duration, opening: { start: 0, end: duration } });
+              duration, opening: { start: 0, end: duration, timeline: {
+                edit: o.edit, version: o.version, artifact: o.artifact, revision: preview.revision,
+                requested: preview.requested, in_s: preview.coverage.in_s, out_s: preview.coverage.out_s,
+              } } });
           }
         }
       }

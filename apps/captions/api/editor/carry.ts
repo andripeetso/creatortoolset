@@ -1,4 +1,5 @@
 import { trackIdsOf, type ExportEditor, type ExportGaps, type Item, type Timeline } from "../../contracts/editor";
+import { wordCues } from "./word-captions";
 import { panKeys } from "./framing";
 import { sourceSpan } from "./plan";
 
@@ -147,7 +148,7 @@ export function exportGaps(tl: Timeline, graded = false): ExportGaps {
     else if (i.frame === "letterbox" || i.frame === "inset") fs.add(i.frame);
     fs.forEach((f) => on(f));
   }
-  if (tl.plan?.texts?.length) on("texts", 0);
+  if (tl.plan?.texts?.length || wordCues(tl).length) on("texts", 0);
   if (trackIdsOf(tl.tracks, "V", true).some((t) => (tl.tracks[t]?.items.length ?? 0) > 0)) on("broll", 0);
   if (tl.tracks.A2.items.length) on("music", 0);
   if (trackIdsOf(tl.tracks, "A").some((t) => t !== "A1" && t !== "A2" && (tl.tracks[t]?.items.length ?? 0) > 0)) on("sfx", 0);
@@ -177,6 +178,7 @@ export function handoverReadme(name: string, tl: Timeline, gaps: ExportGaps): st
     ? `${extraV.map((t) => `${name}.${t}.edl`).join(", ")} for the B-roll/overlay tracks`
     : `${name}.V2.edl for the B-roll`;
   const lines = [`${name}: an AI Editor draft, ${tl.width}x${tl.height} at ${tl.fps} fps, handed over for edits by hand.`, ""];
+  if (wordCues(tl).length) lines.push(`Import ${name}.srt separately for editable subtitles. The text and timing are included. Set the type and placement in your editor.`, "");
   for (const [text, ed] of HANDOVER) {
     lines.push(text.replaceAll("{name}", name).replaceAll("{edlOverlays}", edlOverlays));
     const left = ed && gaps[ed];

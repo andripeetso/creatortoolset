@@ -1,4 +1,5 @@
 import XCTest
+import AVFoundation
 @testable import CreatorToolset
 
 /// The assistant's conversation on the phone: what the server sends, the messages that wait to
@@ -25,6 +26,17 @@ final class AssistantTests: XCTestCase {
         XCTAssertEqual(clip.opening?.start, 2.25)
         XCTAssertEqual(clip.opening?.end, 4.5)
         XCTAssertNil(clip.cut)
+    }
+
+    func testOpeningBoundsSurviveDeferredLoadAndRenewal() {
+        let opening = AssistantMedia.Opening(start: 2.25, end: 4.5)
+        for (resume, expected) in [(0.0, 2.25), (3.0, 3.0), (5.0, 2.25)] {
+            let item = AVPlayerItem(asset: AVMutableComposition())
+            let time = opening.configure(item, resume: CMTime(seconds: resume, preferredTimescale: 600))
+            XCTAssertEqual(time.seconds, expected)
+            XCTAssertEqual(item.reversePlaybackEndTime.seconds, 2.25)
+            XCTAssertEqual(item.forwardPlaybackEndTime.seconds, 4.5)
+        }
     }
 
     func testTheServersConversationReads() throws {

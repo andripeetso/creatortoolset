@@ -323,13 +323,7 @@ struct AssistantVideoCard: View {
     private func play() {
         guard let api = AssistantModel.shared.chatAPI else { return }
         Self.playing?.pause()
-        let fresh = api.player(media.src)
-        if let opening = media.opening {
-            let start = CMTime(seconds: opening.start, preferredTimescale: 600)
-            fresh.currentItem?.reversePlaybackEndTime = start
-            fresh.currentItem?.forwardPlaybackEndTime = CMTime(seconds: opening.end, preferredTimescale: 600)
-            fresh.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
-        }
+        let fresh = api.player(media.src, opening: media.opening)
         Self.playing = fresh
         player = fresh
         fresh.play()

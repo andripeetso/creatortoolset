@@ -1,3 +1,5 @@
+import { srtFromTimelineWords, wordSrt } from "./word-captions";
+export { formatSrtTimestamp, groupTimelineWords, srtFromTimelineWords, type TimelineSrtCue } from "./word-captions";
 import type { DatabaseSync } from "node:sqlite";
 import { isStillSource, trackIdsOf, type Timeline } from "../../contracts/editor";
 import type { Moment, Origin } from "../library/documentary";
@@ -276,79 +278,6 @@ export function fileReport(
   return data;
 }
 
-/** Formats seconds as SRT timestamp `HH:MM:SS,mmm`. */
-export function formatSrtTimestamp(sec: number): string {
-  const ms = Math.max(0, Math.round(sec * 1000));
-  const h = Math.floor(ms / 3_600_000);
-  const m = Math.floor((ms % 3_600_000) / 60_000);
-  const s = Math.floor((ms % 60_000) / 1000);
-  const r = ms % 1000;
-  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")},${String(r).padStart(3, "0")}`;
-}
-
-export interface TimelineSrtCue {
-  start: number;
-  end: number;
-  text: string;
-  words: Array<{ w: string; at: number; end: number }>;
-}
-
-/**
- * Groups projected timeline words into readable subtitle cues with exact timeline timestamps
- * (zero retranscription, zero proportional drift).
- */
-export function groupTimelineWords(
-  words: ReadonlyArray<{ w: string; at: number; end: number }>,
-  opts?: { maxChars?: number; maxDurationS?: number; pauseSplitS?: number },
-): TimelineSrtCue[] {
-  const maxChars = Math.max(16, Math.min(120, Math.floor(opts?.maxChars ?? 42)));
-  const maxDurationS = Math.max(1, Math.min(12, opts?.maxDurationS ?? 4.0));
-  const pauseSplitS = Math.max(0.2, Math.min(3, opts?.pauseSplitS ?? 0.6));
-  const cues: TimelineSrtCue[] = [];
-  let buf: Array<{ w: string; at: number; end: number }> = [];
-  let textLen = 0;
-
-  const flush = () => {
-    if (!buf.length) return;
-    const start = buf[0]!.at;
-    const end = Math.max(start + 0.05, buf[buf.length - 1]!.end);
-    const text = buf.map((x) => x.w.trim()).filter(Boolean).join(" ");
-    if (text) cues.push({ start, end, text, words: [...buf] });
-    buf = [];
-    textLen = 0;
-  };
-
-  for (const raw of words) {
-    const w = raw.w.trim();
-    if (!w) continue;
-    const prev = buf.at(-1);
-    const gap = prev ? raw.at - prev.end : 0;
-    const nextLen = buf.length ? textLen + 1 + w.length : w.length;
-    const nextDur = buf.length ? raw.end - buf[0]!.at : raw.end - raw.at;
-    if (buf.length && (gap >= pauseSplitS || nextLen > maxChars || nextDur > maxDurationS)) {
-      flush();
-    }
-    buf.push({ w, at: raw.at, end: Math.max(raw.at + 0.02, raw.end) });
-    textLen = buf.length === 1 ? w.length : textLen + 1 + w.length;
-    if (/[.!?]["')\]]*$/.test(w) && textLen >= Math.floor(maxChars * 0.45)) {
-      flush();
-    }
-  }
-  flush();
-  return cues;
-}
-
-/** Builds a standard `.srt` string directly from projected timeline words with exact timestamps. */
-export function srtFromTimelineWords(
-  words: ReadonlyArray<{ w: string; at: number; end: number }>,
-  opts?: { maxChars?: number; maxDurationS?: number; pauseSplitS?: number },
-): string {
-  const cues = groupTimelineWords(words, opts);
-  return cues
-    .map((c, idx) => `${idx + 1}\n${formatSrtTimestamp(c.start)} --> ${formatSrtTimestamp(c.end)}\n${c.text}`)
-    .join("\n\n") + (cues.length ? "\n" : "");
-}
-
 /** Formats timeline chapter markers as YouTube-ready `chapters.txt` (`0:00 Title` / `1:02:03 Title`). */
 export function formatChaptersTxt(chapters: ReadonlyArray<{ at: number; title: string }>): string {
   const sorted = [...chapters]
@@ -400,7 +329,8 @@ export function formatCreditsCsv(usage: readonly Usage[]): string {
 export function deliveryBundle(d: DatabaseSync, owner: string, workspace: string, edit: string, tl: Timeline, variant?: string) {
   const words = projectedWords(d, tl);
   const report = buildFilmReport(d, owner, workspace, edit, tl, words, variant);
-  const srt = srtFromTimelineWords(words);
+  const attached = tl.tracks.A1?.items.some(item => item.captionWords?.length);
+  const srt = attached ? wordSrt(tl) : srtFromTimelineWords(words);
   const chaptersTxt = formatChaptersTxt(report.chapters);
   const creditsCsv = formatCreditsCsv(report.usage);
   return {

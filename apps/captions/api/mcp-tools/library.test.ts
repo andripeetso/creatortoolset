@@ -556,6 +556,35 @@ describe("media_share", () => {
     const reply = (await viewOf(cookie)).messages.at(-1)!;
     expect(reply.choices).toEqual(choices);
     expect(reply.media?.map(m => [m.title, m.opening?.start, m.opening?.end])).toEqual([["Jump", 0, 3], ["Turn", 5, 8], ["Roll", 10, 13]]);
+    const choice = await turn(cookie, "Turn");
+    await choice.end();
+    expect((await viewOf(cookie)).messages.at(-2)?.openingChoice?.opening).toMatchObject({ versionId: "clip-talk-v1", start: 5, end: 8 });
+    const after = await turn(cookie, "Recall that selection");
+    const history = await tool(after.token, "chat_history");
+    expect(history.text).toContain("selected opening clip-talk-v1, 5–8s");
+    await after.end();
+  });
+
+  it("retains the requested timeline, actual coverage and revision separately from playback time", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const { rangeFile } = await import("../editor/range-preview");
+    const { randomUUID } = await import("node:crypto");
+    const { id: edit } = (await tool(key, "timeline_compose", { short: { version_id: "clip-talk-v1" }, render: false })).value;
+    const artifact = randomUUID(), file = rangeFile(edit, artifact);
+    const requested = { in_s: 32, out_s: 35, handles_s: 1 };
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, "");
+    writeFileSync(file + ".json", JSON.stringify({ id: edit, draft: "v1", artifact, revision: 7, requested,
+      coverage: { frames: 150, fps: 30, in_s: 31, out_s: 36 } }));
+    const cookie = await cookieOf("ana");
+    const offer = await turn(cookie, "Show the ending");
+    const result = await tool(offer.token, "offer_choices", { choices: ["Ending", "Another"], openings: [{ edit, version: "v1", artifact }] });
+    expect(result.error, result.text).toBe(false);
+    await offer.end();
+    const selection = await turn(cookie, "Ending");
+    await selection.end();
+    expect((await viewOf(cookie)).messages.at(-2)?.openingChoice?.opening).toEqual({ start: 0, end: 5,
+      timeline: { edit, version: "v1", artifact, revision: 7, requested, in_s: 31, out_s: 36 } });
   });
 
   it("in the assistant it asks first, naming the clip: no link until Yes, the link on the card after it, none on No", async () => {
@@ -918,10 +947,22 @@ it("plans a short without writing, stages it in one call, then restores just one
   expect(tracks.A1.items.flatMap(i => i.captionWords ?? [])).toHaveLength(4);
 });
 
+it("omits voice and links on a measured silent video", async () => {
+  seed("silent-shot", "Silent");
+  libraryDb().prepare("UPDATE asset_versions SET probe=? WHERE id=?").run(
+    JSON.stringify({ width: 320, height: 180, fps: 30, duration: 4, vcodec: "h264", hasAudio: false }), "silent-shot-v1");
+  const result = await tool(key, "timeline_compose", { short: { version_id: "silent-shot-v1", plan_only: true } });
+  expect(result.value).toMatchObject({ audio_track: false, tracks: { A1: [] } });
+  expect(result.value.tracks.V1[0]).not.toHaveProperty("link");
+});
+
 it("reports the exact kept word boundary and restores it across frame rates", async () => {
   seed("mixed", "Mixed rates");
   const id = "mixed-v1";
   saveTranscript(libraryDb(), id, "test", "en", [], [{ w: "One", s: 0.3, e: 0.7 }, { w: "Two", s: 2, e: 2.6 }]);
+  const edges = await tool(key, "timeline_compose", { fps: 25,
+    short: { version_id: id, in_s: 0.012, out_s: 0.7, plan_only: true } });
+  expect(edges.value).toMatchObject({ requested_s: [0.012, 0.7], source_s: [0, 0.72], edge_words: [], caption_words: 1 });
   const done = await tool(key, "timeline_compose", { fps: 25, render: false,
     short: { version_id: id, out_s: 3, pauses: "quiet", padding_s: 0 } });
   expect(done.error, done.text).toBe(false);
@@ -953,8 +994,14 @@ it("compares individual quiet spans inside the same shot and exposes missing evi
   expect(await inspect({ keep_at_s: [3], pauses: "quiet", captions: false })).toMatchObject({
     captions: "off", pauses: [{ reason: "cut" }, { reason: "selected" }],
   });
+  const sample = async (in_s: number, out_s: number) => (await tool(key, "voice_check", {
+    version_ids: [id], ranges: [{ in_s, out_s }], motion_samples: true,
+  })).value.takes[0].range_motion;
+  expect(await sample(0.8, 1.2)).toMatchObject({ motion_basis: "sampled_frames",
+    samples: { first_frame: 8, fps: 10, grey_deltas: [0, 0, 51, 0] } });
   const partial = Array(20).fill(0);
   takeSignal(db, id, 5, { fps: 10, step: partial, cut: partial, lag: partial });
+  expect(await sample(3, 4)).toMatchObject({ motion_basis: "unknown", samples: null });
   expect(await inspect()).toMatchObject({ pauses: [
     { peak_delta: 0, reason: "cut" }, { peak_delta: null, motion: null, reason: "unknown_motion" },
   ] });
@@ -976,7 +1023,8 @@ it("queues a captioned short from one call and reads back the rendered picture a
   db.prepare("UPDATE asset_versions SET source_key=?, bytes=?, probe=? WHERE id=?").run(source, bytes,
     JSON.stringify({ width: 320, height: 180, duration: 3, fps: 30, vcodec: "h264", acodec: "aac" }), id);
   saveTranscript(db, id, "test", "en", [], [{ w: "Turn", s: 0.1, e: 0.5 }, { w: "Jump", s: 2, e: 2.5 }]);
-  const done = await tool(key, "timeline_compose", { short: { version_id: id, pauses: "quiet" }, width: 180, height: 320 });
+  const done = await tool(key, "timeline_compose", { short: { version_id: id, pauses: "quiet" }, width: 180, height: 320,
+    caption_style: { font: "Inter-Bold.ttf", emphasis: ["Jump"], emphasis_color: "#ffae00", y: 0.72 } });
   expect(done.error, done.text).toBe(false);
   expect(done.value).toMatchObject({ queued: true, short: { caption_words: 2 } });
   const edit = done.value.id;
@@ -986,4 +1034,31 @@ it("queues a captioned short from one call and reads back the rendered picture a
     expect(readStep(edit, "review")?.v1?.measured).toMatchObject({ width: 180, height: 320, audio: true, fps: 30, lufs: expect.any(Number) });
   }, { timeout: 20_000, interval: 100 });
   expect(readStep(edit, "review")!.v1!.measured!.duration_s).toBeCloseTo(1.7, 1);
+  const pair = await tool(key, "scene_inspect", { samples: 3, audition: true, ranges: [
+    { version_id: id, start_s: 0.1, end_s: 0.7 }, { edit, version: "v1", start_s: 0.3, end_s: 0.9 },
+  ] });
+  expect(pair.error, pair.text).toBe(false);
+  expect(pair.content.filter(b => b.type === "audio")).toHaveLength(2);
+  expect(pair.content.filter(b => b.type === "image")).toHaveLength(2);
+  const { jobsOf, readDraft } = await import("../editor/store");
+  const { BACKGROUND_KINDS } = await import("../editor/ended");
+  await vi.waitFor(async () => {
+    await tick(now += 60_000);
+    expect(jobsOf(edit).filter(j => !BACKGROUND_KINDS.has(j.kind) && ["queued", "running"].includes(j.state))).toEqual([]);
+  }, { timeout: 5000 });
+  const { exportGaps, handoverReadme } = await import("../editor/carry");
+  const timeline = readDraft(edit, "v1")!.timeline;
+  const gaps = exportGaps(timeline);
+  expect(gaps.resolve).toContain("words on screen");
+  expect(handoverReadme("Cut", timeline, gaps)).toContain("Cut.srt");
+  const style = (caption_style: object) => tool(key, "timeline_compose", { edit, caption_style, render: false });
+  expect((await style({ font: "../bad.ttf" })).error).toBe(true);
+  const styled = await style({ offset_s: 0.15 });
+  expect(styled.error, styled.text).toBe(false);
+  expect(readDraft(edit, "v1")!.timeline.tracks.A1.items[0]?.captionStyle).toMatchObject({ y: 0.72, offset_s: 0.15 });
+  const srt = async () => (await app.request(`/api/editor/${edit}/drafts/v1/export?format=srt`, { headers: { authorization: key } })).text();
+  expect(await srt()).toContain("00:00:00,250 --> 00:00:00,650\nTurn");
+  expect(await srt()).toContain("Jump");
+  expect((await style({ visible: false })).error).toBe(false);
+  expect(await srt()).toBe("");
 }, 30_000);

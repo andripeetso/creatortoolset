@@ -200,7 +200,7 @@ export function pauseMotion(db: DatabaseSync, id: string) {
   const trace = db.prepare("SELECT fps, changes FROM picture_motion WHERE version_id = ?").get(id) as
     { fps: number; changes: Uint8Array } | undefined;
   const shots = stretchesOf(db, id);
-  return (from: number, to: number) => {
+  return (from: number, to: number, samples = false) => {
     const spans = shots.filter(s => s.a < to && s.b > from);
     let covered = from, maximum = 0;
     for (const s of spans) {
@@ -211,14 +211,22 @@ export function pauseMotion(db: DatabaseSync, id: string) {
     const measured = !trace || to * trace.fps <= trace.changes.length + 1e-8;
     const motion = measured && from < to && covered >= to ? maximum : null;
     let peak_delta: number | null = null;
+    let raw;
     if (trace) {
       const first = Math.max(1, Math.ceil(from * trace.fps - 1e-8));
       const stop = Math.ceil(to * trace.fps - 1e-8);
+      if (samples && first < Math.min(stop, trace.changes.length)) {
+        raw = { first_frame: first, fps: trace.fps, grey_deltas: Array.from(trace.changes.subarray(first, stop)),
+          measured_until_s: trace.changes.length / trace.fps };
+      }
       if (first < stop && stop <= trace.changes.length) {
         peak_delta = 0;
         for (let i = first; i < stop; i++) peak_delta = Math.max(peak_delta, trace.changes[i]!);
       }
     }
-    return { peak_delta, motion_fps: trace?.fps, motion, shots: spans.map(({ a, b, motion }) => ({ a, b, motion })) };
+    return { peak_delta, motion_fps: trace?.fps, motion,
+      motion_basis: peak_delta !== null ? "sampled_frames" : motion !== null ? "shot_average" : "unknown",
+      ...(samples ? { samples: raw ?? null } : {}),
+      shots: spans.map(({ a, b, motion }) => ({ a, b, motion })) };
   };
 }

@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { filterEscape, requireFontsDir } from "../export";
-import { timelineWords } from "./rhythm";
+import { wordCues } from "./word-captions";
 import { ffmpegCommand } from "../ffmpeg-runtime";
 import path from "node:path";
 import type { Critique } from "../../contracts/edit-plan";
@@ -1122,10 +1122,7 @@ export async function renderPreview(
     const chunks = planRenderChunks(allPieces, cache || window ? 1 : CHUNK_CLIPS);
     const { w: PW, h: PH } = previewSize(tl);
     // Keep words on their own source clip so moving, repeating or restoring a take retimes them.
-    const spoken = a1.flatMap(item => (!item.captionSource || item.captionSource === item.src) && Array.isArray(item.captionWords) ?
-      timelineWords({ ...tl, tracks: { ...tl.tracks, A1: { ...tl.tracks.A1, items: [item] } } }, { [item.src]: item.captionWords }) : []);
-    const cues = spoken.length ? (await import("./film-credits")).groupTimelineWords(spoken, { maxChars: 22, maxDurationS: 2 }) : [];
-    const font = cues.length ? filterEscape(path.join(requireFontsDir(), "Inter-Bold.ttf")) : "";
+    const cues = wordCues(tl, a1);
 
     for (const chunk of chunks) {
       if (signal?.aborted) throw new Error("Stopped");
@@ -1356,8 +1353,11 @@ export async function renderPreview(
         const hash = createHash("sha256").update(cue.text).digest("hex");
         const file = path.join(parts, hash + ".txt");
         await writeFile(file, cue.text);
-        const size = Math.max(1, Math.round(Math.min(PH * 0.055, PW * 0.8 / Math.max(10, cue.text.length * 0.62))));
-        captions.push(`drawtext=fontfile='${font}':textfile='${filterEscape(file)}':expansion=none:fontsize=${size}:fontcolor=white:borderw=${Math.max(1, Math.round(size / 14))}:bordercolor=black:x=(w-tw)/2:y=h*0.78-th/2:enable='gte(t,${cue.start - offset})*lt(t,${cue.end - offset})'`);
+        const { style } = cue;
+        const font = filterEscape(path.join(requireFontsDir(), style.font ?? "Inter-Bold.ttf"));
+        const size = Math.max(1, Math.round(style.size ? PH * style.size : Math.min(PH * 0.055, PW * 0.8 / Math.max(10, cue.text.length * 0.62))));
+        const color = cue.emphasized ? style.emphasis_color ?? "#FFD700" : style.color ?? "white";
+        captions.push(`drawtext=fontfile='${font}':textfile='${filterEscape(file)}':expansion=none:fontsize=${size}:fontcolor=${color}:borderw=${Math.max(1, Math.round(size / 14))}:bordercolor=${style.outline ?? "black"}:x=w*${style.x ?? 0.5}-tw/2:y=h*${style.y ?? 0.78}-th/2:enable='gte(t,${cue.start - offset})*lt(t,${cue.end - offset})'`);
       }
       if (captions.length) {
         chains.push(`[${finalV}]${captions.join(",")}[captioned]`);
@@ -1571,7 +1571,7 @@ export function timelineSignature(tl: Timeline, opts?: TimelineSignatureOptions)
           len: it.len,
           rec: it.rec,
           link: it.link ?? null,
-          ...(it.captionWords ? { captionSource: it.captionSource, captionWords: it.captionWords } : {}),
+          ...(it.captionWords ? { captionSource: it.captionSource, captionWords: it.captionWords, captionStyle: it.captionStyle } : {}),
           enabled: it.enabled !== false,
           freeze: Boolean(it.freeze),
           speed: typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 ? it.speed : 1,

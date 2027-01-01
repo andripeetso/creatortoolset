@@ -69,6 +69,15 @@ export function voiceTiming(wave: unknown, words: TimedWord[] | null, segments: 
   };
 }
 
+/** A fully measured quiet interval still has evidence even though it has no speech handles. */
+export function timingEvidence(timing: Timing | null, wave: unknown, duration?: number, range?: VoiceRange) {
+  if (timing) return timing.basis === "waveform" ? "measured_peaks" : "transcript_estimate";
+  if (!hasWaveform(wave)) return "unknown";
+  const end = range?.out_s ?? duration ?? wave.peaks.length / wave.perSecond;
+  if (end > wave.peaks.length / wave.perSecond || (duration && end > duration)) return "unknown";
+  return "measured_quiet";
+}
+
 /** Leading and trailing quiet within the selected ranges. Never bridge a missing recording or assume its handles are zero. */
 export function joinTimings(takes: (Timing | null)[], padding: number[], minimum: number) {
   return takes.slice(1).map((take, i) => {

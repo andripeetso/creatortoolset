@@ -2,9 +2,10 @@ import type { Item } from "../../contracts/editor";
 import type { TimedWord } from "../library/transcribe";
 import { segmentsOf, wordsOf } from "../library/transcribe";
 import { parseProbeMeta } from "../library/query";
+import { mayHaveAudio } from "../library/media/probe";
 import { pauseMotion } from "../library/stretches";
 import { storedVoiceWave } from "../editor/voice";
-import { voiceTiming } from "../editor/voice-check";
+import { timingEvidence, voiceTiming } from "../editor/voice-check";
 import { inspectableVersions } from "./library";
 import { ToolError, type Args, type ToolContext } from "./types";
 
@@ -33,7 +34,7 @@ function number(value: unknown, fallback: number) {
 
 type Timing = ReturnType<typeof voiceTiming>;
 function shortCut(src: string, sourceFps: number, fps: number, from: number, to: number, timing: Timing,
-  measure: ReturnType<typeof pauseMotion>, words: TimedWord[], options: Args) {
+  measure: ReturnType<typeof pauseMotion>, words: TimedWord[], options: Args, duration: number, audio: boolean) {
   const mode = options.pauses ?? "keep";
   const peak = number(options.peak_delta, 5);
   const threshold = number(options.motion_threshold, 0.3);
@@ -42,18 +43,22 @@ function shortCut(src: string, sourceFps: number, fps: number, from: number, to:
   if (typeof mode !== "string" || !["keep", "quiet", "still"].includes(mode) || threshold > 1 || peak > 255 || !Array.isArray(keep) ||
     keep.some(s => !Number.isFinite(s) || s < 0)) throw new ToolError("Check pauses, motion_threshold and keep_at_s.");
   const V1: Item[] = [], A1: Item[] = [];
-  let rec = 0, cursor = Math.round(from * sourceFps);
-  const last = Math.round(to * sourceFps);
+  // Keep words inside the requested interval intact when fractional frame conversion
+  // would drop their first or last samples. Never extend past the measured source.
+  const first = Math.floor(from * sourceFps + 1e-8);
+  let rec = 0, cursor = first;
+  const last = Math.round(duration * sourceFps);
   const rate = sourceFps / fps;
   const length = (frames: number) => Math.floor(frames / rate + 1e-8);
   const add = (len: number) => {
     if (len < 1) throw new ToolError("Choose a range at least one timeline frame long.");
     const end = cursor + len * rate;
-    const clip = { src, rec, in: cursor, len, link: "short-" + V1.length };
+    const clip = { src, rec, in: cursor, len, ...(audio ? { link: "short-" + V1.length } : {}) };
     V1.push(clip);
+    rec += len;
+    if (!audio) return;
     const selected = options.captions === false ? [] : words.filter(w => w.e * sourceFps > cursor && w.s * sourceFps < end);
     A1.push({ ...clip, ...(selected.length ? { captionSource: src, captionWords: selected } : {}) });
-    rec += len;
   };
   const pauses = (timing?.pauses ?? []).map(({ start_s, end_s }) => {
     // Round the kept tail outward in timeline frames. Only source starts need whole source frames.
@@ -65,7 +70,7 @@ function shortCut(src: string, sourceFps: number, fps: number, from: number, to:
     const { peak_delta, motion } = picture;
     const moving = peak_delta !== null ? peak_delta >= peak : motion === null ? null : motion >= threshold;
     const reason = mode === "keep" || keep.some(s => s >= start_s && s <= end_s) ? "selected"
-      : length(end - start) < 1 || len < 1 || length(last - end) < 1 ? "padding"
+      : length(end - start) < 1 || len < 1 || length(to * sourceFps - end) < 1 ? "padding"
       : words.some(w => w.e * sourceFps > start + 1e-8 && w.s * sourceFps < end - 1e-8) ? "word"
       : mode === "still" && moving === null ? "unknown_motion"
       : mode === "still" && moving ? "motion" : "cut";
@@ -73,15 +78,19 @@ function shortCut(src: string, sourceFps: number, fps: number, from: number, to:
     if (reason !== "cut") return evidence;
     add(len);
     cursor = end;
-    return { ...evidence, removed_s: [start / sourceFps, end / sourceFps], join_frame: rec, restore_pause: { src, prev_out: start, next_in: end } };
+    return { ...evidence, requested_removal_s: [start_s + pad, end_s - pad], removed_s: [start / sourceFps, end / sourceFps], join_frame: rec, restore_pause: { src, prev_out: start, next_in: end } };
   });
-  add(length(last - cursor));
+  const tail = Math.min(length(last - cursor), Math.ceil((to * sourceFps - cursor) / rate - 1e-8));
+  add(tail);
+  const actual = [first / sourceFps, (cursor + tail * rate) / sourceFps];
+  const edgeWords = words.filter(w => actual.some(t => w.s < t - 1e-8 && t < w.e - 1e-8));
   return { tracks: { V1, A1 }, report: {
     basis: timing?.basis ?? "unavailable", resolution_s: timing?.resolution_s, pauses,
     peak_delta_threshold: peak, motion_threshold: threshold,
     motion_basis: "peak_delta is the greatest mean grey change between sampled frames in the proposed cut. Fallback motion is the maximum relative shot average. Null means incomplete coverage.",
     caption_words: A1.reduce((n, i) => n + (i.captionWords?.length ?? 0), 0),
-    duration_s: rec / fps, source_s: [from, to],
+    duration_s: rec / fps, source_s: actual, requested_s: [from, to], edge_words: edgeWords,
+    audio_track: audio,
   } };
 }
 
@@ -102,9 +111,17 @@ export async function prepareShort(a: Args, ctx: ToolContext) {
   if (from >= to || to > probe.durationS || !fps || !minimum || !width || !height || width % 2 || height % 2)
     throw new ToolError("Use a range inside the video, even dimensions, positive fps and minimum_s.");
   const words = wordsOf(db, id) ?? [];
-  const timing = voiceTiming(await storedVoiceWave(id), words, segmentsOf(db, id), probe.durationS, minimum, { in_s: from, out_s: to });
-  const { tracks, report } = shortCut(id, probe.fps || 30, fps, from, to, timing, pauseMotion(db, id), words, o);
+  const wave = await storedVoiceWave(id);
+  const range = { in_s: from, out_s: to };
+  const timing = voiceTiming(wave, words, segmentsOf(db, id), probe.durationS, minimum, range);
+  const { tracks, report } = shortCut(id, probe.fps || 30, fps, from, to, timing, pauseMotion(db, id), words, o, probe.durationS, mayHaveAudio(JSON.parse(row.probe!)));
+  if (a.caption_style !== undefined) {
+    if (o.captions === false) throw new ToolError("Enable captions to use caption_style.");
+    for (const item of tracks.A1) if (item.captionWords) item.captionStyle = a.caption_style as Item["captionStyle"];
+  }
   return { id, title: row.title, timeline: { width, height, fps, tracks }, report: {
-    ...report, captions: o.captions === false ? "off" : report.caption_words ? "timed_words" : "unavailable",
+    ...report, timing_evidence: timingEvidence(timing, wave, probe.durationS, range),
+    source_fps: probe.fps || 30, fps_basis: probe.fps ? "probe" : "fallback",
+    captions: o.captions === false ? "off" : report.caption_words ? "timed_words" : "unavailable",
   }, planOnly: o.plan_only === true };
 }

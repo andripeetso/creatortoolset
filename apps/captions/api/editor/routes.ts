@@ -77,6 +77,7 @@ import { BACKGROUND_KINDS } from "./ended";
 import { enqueueMaterialize, getMaterializeStatus } from "./materialize";
 import { facesOf, fileInReview, keepUpright, previewFile, previewSize, rendersOf } from "./preview";
 import { buildEditPack, checkPictures, packContent, runRenderCheck, timelineSpeechInfo } from "./pack";
+import { wordSrt, validStyle } from "./word-captions";
 import { deliveryBundle } from "./film-credits";
 import { evaluateRender } from "./evaluator";
 import { rhythmReport } from "./rhythm";
@@ -2349,6 +2350,7 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
   if (expected.invalid) return c.json({ error: "baseRev / If-Match must be a non-negative revision", code: "invalid" }, 400);
   const compose = b.compose === true;
   const restoring = b.restorePause !== undefined;
+  const styling = b.captionStyle !== undefined;
   const replacing = b.replacements !== undefined;
   const render = b.render !== false;
   const bad = (error: string, code: "invalid" | "conflict" = "invalid") => c.json({ error, code }, code === "invalid" ? 400 : 409);
@@ -2356,7 +2358,8 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
   if (replacing && (!Array.isArray(b.replacements) || !b.replacements.length || rawTl || compose))
     return bad("Give replacements alone or a whole timeline.");
   if (restoring && (replacing || rawTl || compose)) return bad("Give restorePause alone.");
-  if (!restoring && !replacing && !compose && (!rawTl || typeof rawTl !== "object" || typeof rawTl.tracks !== "object" || typeof rawTl.sources !== "object" || typeof rawTl.timeline !== "object")) {
+  if (styling && (restoring || replacing || rawTl || compose || !validStyle(b.captionStyle))) return bad("Give a valid captionStyle alone.");
+  if (!styling && !restoring && !replacing && !compose && (!rawTl || typeof rawTl !== "object" || typeof rawTl.tracks !== "object" || typeof rawTl.sources !== "object" || typeof rawTl.timeline !== "object")) {
     return bad("timeline is the editor's whole timeline");
   }
   return withVersionLock(`${r.e.id}:${name}`, async () => {
@@ -2374,9 +2377,15 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
     cancelPendingMaterialize(r.e.id, name);
     if (hasBlockingJob(r.e.id, name)) return bad("This version is still being made", "conflict");
     let restoreError = "No matching source gap could be restored. Check the join and locked tracks.";
-    const nle = restoring ? restorePause(toNle(d.timeline), b.restorePause, message => { restoreError = message; }) : replacing ? toNle(d.timeline) : compose ? normalizeComposeInput(b.timeline, d.timeline) : rawTl;
+    const nle = restoring ? restorePause(toNle(d.timeline), b.restorePause, message => { restoreError = message; }) : replacing || styling ? toNle(d.timeline) : compose ? normalizeComposeInput(b.timeline, d.timeline) : rawTl;
     if (restoring && !nle) return bad(restoreError, "conflict");
     if (!nle) return bad("timeline must be an object with tracks");
+    const captioned = nle.tracks?.A1?.items?.filter(i => Array.isArray(i?.captionWords) && i.captionWords.length) ?? [];
+    if (styling && !captioned.length) return bad("No timed captions on this draft.");
+    for (const item of captioned) {
+      if (styling) item.captionStyle = { ...(item.captionStyle as object), ...(b.captionStyle as object) };
+      if (item.captionStyle !== undefined && !validStyle(item.captionStyle)) return bad("Invalid caption style.");
+    }
     const swaps = new Map<NleItem, { src: string; start: number }>();
     if (replacing) {
       // Edit the locked draft, retaining the original timing, processing and all other layers.
@@ -2549,7 +2558,7 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
     // a draft keeps its five base tracks, whatever the editor sent
     for (const t of TRACKS) timeline.tracks[t] ??= { name: compose ? defaultTrackName(t) : t, items: [] };
     try {
-      await saveCutDraft(c, r, name, d, timeline, restoring ? "on the timeline: restored a pause" : replacing ? "on the timeline: replaced clip sources" : compose ? "on the timeline: composed timeline" : "on the timeline: the whole timeline saved", expected.rev);
+      await saveCutDraft(c, r, name, d, timeline, styling ? "on the timeline: styled captions" : restoring ? "on the timeline: restored a pause" : replacing ? "on the timeline: replaced clip sources" : compose ? "on the timeline: composed timeline" : "on the timeline: the whole timeline saved", expected.rev);
     } catch (err) {
       if (err instanceof VersionConflictError) return versionConflict(c, err);
       throw err;
@@ -3608,7 +3617,7 @@ editorApp.get("/:id/drafts/:name/export", async (c) => {
     );
   }
   const format = c.req.query("format") ?? "zip";
-  if (!["otio", "fcpxml", "xml", "edl", "zip", "manifest"].includes(format)) return c.json({ error: "format is otio, fcpxml, xml, edl, manifest or zip", code: "invalid" }, 400);
+  if (!["otio", "fcpxml", "xml", "edl", "srt", "zip", "manifest"].includes(format)) return c.json({ error: "format is otio, fcpxml, xml, edl, srt, manifest or zip", code: "invalid" }, 400);
   const tl = d.timeline;
   if (hasLocalSources(tl)) return c.json({ error: "Process and ingest local clips to Media Library before exporting", code: "local_unprocessed" }, 409);
   // read again, as the worker does: footage trashed or a library left since means no new links or download URLs
@@ -3616,6 +3625,10 @@ editorApp.get("/:id/drafts/:name/export", async (c) => {
   const footage = Object.keys(tl.sources).filter((k) => !tl.sources[k]!.file);
   if (footage.length && (await editSources(r.user, footage)) !== r.e.workspaceId) return notFound(c);
   if (postUnfinished(r.e.id, name)) return c.json({ error: POST_UNFINISHED, code: "post_unfinished" }, 409);
+  const base = `${r.e.name} ${name}`.replace(/[^\w .-]+/g, "_").trim() || name;
+  const send = (body: string | Buffer | ReadableStream, file: string, type: string) =>
+    new Response(body, { headers: { "Content-Type": type, "Content-Disposition": `attachment; filename="${file}"`, "Cache-Control": "no-store" } });
+  if (format === "srt") return send(wordSrt(tl), `${base}.srt`, "application/x-subrip; charset=utf-8");
   const asker = c.req.query("device");
   const ttlDays = clampManifestTtlDays(c.req.query("ttlDays"));
   const relative = c.req.query("relative") === "1" || c.req.query("relative") === "true";
@@ -3642,16 +3655,15 @@ editorApp.get("/:id/drafts/:name/export", async (c) => {
     c.header("Cache-Control", "no-store");
     return c.json(manifest);
   }
-  const base = `${r.e.name} ${name}`.replace(/[^\w .-]+/g, "_").trim() || name;
   const otio = async () => otioText(toOtio(tl, m.files, await gradeOf(ownerOf(r.e), r.e.bundle)));
-  const send = (body: string | Buffer | ReadableStream, file: string, type: string) =>
-    new Response(body, { headers: { "Content-Type": type, "Content-Disposition": `attachment; filename="${file}"`, "Cache-Control": "no-store" } });
   if (format === "otio") return send(await otio(), `${base}.otio`, "application/json");
   if (format === "fcpxml") return send(toFcpxml(tl, m.files), `${base}.fcpxml`, "application/xml");
   if (format === "xml") return send(toFcp7Xml(tl, m.files), `${base}.xml`, "application/xml");
   if (format === "edl") return send(toEdl(tl, m.files), `${base}.edl`, "text/plain; charset=utf-8");
   const zip = new ZipFile();
   const at = { mtime: new Date("2000-01-01T00:00:00Z") };
+  const subtitles = wordSrt(tl);
+  if (subtitles) zip.addBuffer(Buffer.from(subtitles), `${base}/${base}.srt`, at);
   zip.addBuffer(Buffer.from(await otio()), `${base}/${base}.otio`, at);
   zip.addBuffer(Buffer.from(toFcpxml(tl, m.files)), `${base}/${base}.fcpxml`, at);
   zip.addBuffer(Buffer.from(toFcp7Xml(tl, m.files)), `${base}/${base}.xml`, at);

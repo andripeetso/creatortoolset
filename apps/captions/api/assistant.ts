@@ -1166,7 +1166,7 @@ export function chatHistoryPage(username: string, turn: string, skip: number, co
   const { list, total } = beforeTurn(username, turn);
   const end = Math.max(0, total - skip);
   const from = Math.max(0, end - count);
-  const messages = list.slice(from, end).map((m) => ({ role: m.role, text: promptWords(username, m, true) }));
+  const messages = list.slice(from, end).map((m) => ({ role: m.role, text: [...cuts(m), promptWords(username, m, true)].join(" ") }));
   return { total, from, messages };
 }
 
@@ -2299,10 +2299,14 @@ const cutStatus = (cut: Cut): string => {
   return `${base}, ${notes}`;
 };
 
+const openingMark = (v: AssistantMedia) => {
+  const o = v.opening!;
+  return o.timeline ? JSON.stringify({ ...o.timeline, playback_s: [o.start, o.end] }) : `${o.versionId ?? v.src}, ${o.start}–${o.end}s`;
+};
 /** Ready cuts shown on an earlier message, with their live Review/Editor state. */
 const cuts = (m: AssistantMessage) =>
   (m.media ?? []).flatMap((v) => v.opening
-    ? [`[opening ${JSON.stringify(v.title)}: ${v.opening.versionId ?? v.src}, ${v.opening.start}–${v.opening.end}s]`]
+    ? [`[opening ${JSON.stringify(v.title)}: ${openingMark(v)}]`]
     : (v.cut ? [`[cut: ${v.title} → ${v.href} (${cutStatus(v.cut)})]`] : []));
 
 /** An earlier message's pictures: where the Mac's folder keeps them, or that they are not with this turn (names only). */
@@ -2318,6 +2322,7 @@ const pictures = (username: string, m: AssistantMessage, folder: boolean): strin
 /** Put the actual relay filenames and file ids beside the words that refer to them.
  * Resolve pictures by stored id so a missing earlier picture never shifts the association. */
 function promptWords(username: string, m: AssistantMessage, folder: boolean, newest = false) {
+  if (m.openingChoice?.opening) return `${m.text} [selected opening ${openingMark(m.openingChoice)}]`;
   if (!m.inline?.length) return m.text;
   const pictures = folder && m.images?.length ? folderPictures(username, m) : [];
   return inlineParts(m.text, m.inline).map((part) => {
@@ -4285,7 +4290,11 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
     prevReply.ai = aiOf(prevRoute);
   }
   const images = input.images.map((im) => saveImage(u.username, im, im.bytes));
+  const offer = chat.messages.at(-1);
+  const openingChoice = offer?.role === "assistant" && offer.choices?.includes(input.text)
+    ? offer.media?.find(v => v.opening && v.title === input.text) : undefined;
   const asked: AssistantMessage = again ?? {
+    ...(openingChoice ? { openingChoice } : {}),
     id: randomUUID(),
     role: "user",
     text: input.text,

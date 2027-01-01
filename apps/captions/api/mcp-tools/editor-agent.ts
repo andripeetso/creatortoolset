@@ -1,6 +1,7 @@
 import { cleanEdits, cleanKeys, diagnoseEditField, isEdgeCrop, type ItemEdit, type TimelineItem, type TimelineView } from "../../contracts/edit-timeline";
 import { trackIdsOf, type Draft, type DraftHistoryEntry, type Edit, type EditFeedback, type Item, type LineTakes, type Timeline } from "../../contracts/editor";
 import { decodeSoundMap, fetchSoundMap, formatAudioClipTag, summarizeTimelineSound } from "../editor/audio-view";
+import { captionStyleSchema, validStyle } from "../editor/word-captions";
 import { prepareShort, shortSchema } from "./short";
 import { coverageOfPlan, coverageTool } from "./editor-coverage";
 import { timelineReplays } from "../editor/picture-use";
@@ -672,6 +673,7 @@ export const editorAgentTools: ToolModule = {
           markers: { type: "array", items: { type: "object" }, description: "Optional timeline markers" },
           timeline: { type: "object", description: "Optional full timeline object (alternative to top-level tracks/width/height/fps)" },
           short: shortSchema,
+          caption_style: captionStyleSchema,
           restore_pause: {
             type: "object", required: ["src", "next_in"],
             description: "Restore one source gap at a V1 join with a linked ripple trim. Pass the restore_pause returned by short, or give src and next_in (right clip source frame). Optional rec disambiguates repeated uses at a timeline frame.",
@@ -1198,6 +1200,10 @@ export const editorAgentTools: ToolModule = {
     },
 
     timeline_compose: async (a, ctx) => {
+      const styling = a.caption_style !== undefined && a.short === undefined;
+      if (a.caption_style !== undefined && !validStyle(a.caption_style)) throw new ToolError("Invalid caption_style.");
+      if (styling && (a.tracks || a.timeline || a.sources || a.markers || a.replacements || a.restore_pause || a.width || a.height || a.fps || a.name))
+        throw new ToolError("Use caption_style with short or by itself on a draft. For full tracks give captionStyle on each voice clip.");
       const restoring = a.restore_pause !== undefined;
       if ((a.short !== undefined || restoring) && (a.tracks || a.timeline || a.sources || a.markers || a.replacements ||
           (restoring && (a.short !== undefined || a.width || a.height || a.fps || a.name))))
@@ -1219,7 +1225,7 @@ export const editorAgentTools: ToolModule = {
       const replacing = a.replacements !== undefined;
       if (replacing && (a.tracks || a.timeline || a.sources || a.markers || a.width || a.height || a.fps || a.name))
         throw new ToolError("Pass replacements separately from a new timeline.");
-      if (!restoring && !replacing && (!tracks || typeof tracks !== "object" || Array.isArray(tracks))) {
+      if (!styling && !restoring && !replacing && (!tracks || typeof tracks !== "object" || Array.isArray(tracks))) {
         throw new ToolError("Give tracks (an object mapping V1..V9 / A1..A9 to clip lists) or timeline with tracks.");
       }
       const tlPayload: Args = {
@@ -1235,7 +1241,7 @@ export const editorAgentTools: ToolModule = {
       const beforeDraft = await ctx.json<Draft & { rev?: number }>(draftOf(path, draft));
       const render = a.render !== false;
       const made = await ctx.json<Args>(`${draftOf(path, draft)}/timeline`, "PUT", {
-        ...(restoring ? { restorePause: a.restore_pause } : replacing ? { replacements: a.replacements } : { compose: true, timeline: tlPayload }),
+        ...(styling ? { captionStyle: a.caption_style } : restoring ? { restorePause: a.restore_pause } : replacing ? { replacements: a.replacements } : { compose: true, timeline: tlPayload }),
         baseRev: beforeDraft.rev,
         ...(!render ? { render: false } : {}),
         ...(typeof a.stage === "boolean" ? { stage: a.stage } : {}),

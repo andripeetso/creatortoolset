@@ -124,6 +124,8 @@ export interface AssistantMessage {
   approvals?: AssistantApproval[];
   /** Videos the reply shows in the chat (show_video): a small player each. */
   media?: AssistantMedia[];
+  /** The chosen opening stays with the answer even when the offer leaves the context window. */
+  openingChoice?: AssistantMedia;
   /** Answers the reply offers as buttons (offer_choices): a press sends that one as the user's message. */
   choices?: string[];
   /** A proposed edit awaiting feedback. Only the sample is offered for approval. */
@@ -225,7 +227,9 @@ export type CutState = "replaced" | "updating" | "rejected" | "changes" | "appro
  */
 export interface AssistantMedia {
   /** An answer preview. Times are relative to the playable file. */
-  opening?: { start: number; end: number; libraryId?: string; versionId?: string };
+  opening?: { start: number; end: number; libraryId?: string; versionId?: string;
+    timeline?: { edit: string; version: string; artifact: string; revision: number; in_s: number; out_s: number;
+      requested: { in_s: number; out_s: number; handles_s?: number } } };
   id: string;
   kind: "video";
   title: string;

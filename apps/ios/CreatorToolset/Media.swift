@@ -37,8 +37,13 @@ struct RemoteImage: View {
 extension API {
     /// A player for a media path. The cookie is scoped to the server's host, so a redirect to a bucket never gets it.
     /// A device session's player (Bearer or DPoP) carries a media ticket in a cookie (`TicketPlayer`).
-    func player(_ path: String) -> AVPlayer {
-        webNeedsTicket ? TicketPlayer(api: self, path: path) : AVPlayer(playerItem: AVPlayerItem(asset: playerAsset(path)))
+    func player(_ path: String, opening: AssistantMedia.Opening? = nil) -> AVPlayer {
+        if webNeedsTicket { return TicketPlayer(api: self, path: path, opening: opening) }
+        let item = AVPlayerItem(asset: playerAsset(path))
+        let start = opening?.configure(item, resume: .zero)
+        let player = AVPlayer(playerItem: item)
+        if let start { player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero) }
+        return player
     }
 
     /// The asset for a media path: its URL as it is, never a credential in it (URLs end up in access logs).
@@ -62,6 +67,17 @@ extension API {
     }
 }
 
+extension AssistantMedia.Opening {
+    /// Apply the same bounds to the first item and every ticket renewal.
+    func configure(_ item: AVPlayerItem, resume: CMTime) -> CMTime {
+        let first = CMTime(seconds: start, preferredTimescale: 60000)
+        let last = CMTime(seconds: end, preferredTimescale: 60000)
+        item.reversePlaybackEndTime = first
+        item.forwardPlaybackEndTime = last
+        return resume.isNumeric && resume >= first && resume < last ? resume : first
+    }
+}
+
 /// A device session's player: its item comes once its media ticket is in, a moment later, playing if `play()` was already
 /// asked. A ticket lives 5 minutes, so an item that played and then fails (its range request got a 401) is loaded
 /// again with a new ticket from where it was. One that fails before it ever played stays failed (no loop).
@@ -72,7 +88,10 @@ final class TicketPlayer: AVPlayer {
     /// The current item got to play once.
     private var played = false
 
-    init(api: API, path: String) {
+    private let opening: AssistantMedia.Opening?
+
+    init(api: API, path: String, opening: AssistantMedia.Opening? = nil) {
+        self.opening = opening
         self.api = api
         self.path = path
         super.init()
@@ -94,9 +113,10 @@ final class TicketPlayer: AVPlayer {
                 }
             }
             played = false
+            let start = opening?.configure(item, resume: time) ?? time
             replaceCurrentItem(with: item)
-            if time != .zero { await seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) }
-            if playing { play() }
+            if start != .zero { await seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero) }
+            if playing && currentItem === item { play() }
         }
     }
 }

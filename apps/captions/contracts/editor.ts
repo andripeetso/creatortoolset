@@ -446,6 +446,11 @@ export const trackIdsOf = (tracks: Record<string, Track | undefined> | Iterable<
 export interface Item {
   /** Source-time words to draw on this voice clip. Trims and moves follow A1. */
   captionSource?: string;
+  captionStyle?: {
+    font?: string; size?: number; x?: number; y?: number; color?: string; outline?: string;
+    offset_s?: number; visible?: boolean; max_chars?: number; max_duration_s?: number;
+    emphasis?: string[]; emphasis_color?: string;
+  };
   captionWords?: { w: string; s: number; e: number }[];
   /** the source's key in Timeline.sources (its library version id) */
   src: string;

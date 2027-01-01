@@ -1,5 +1,5 @@
 import { storedVoiceWave } from "../editor/voice";
-import { joinTimings, voiceTiming, type VoiceRange } from "../editor/voice-check";
+import { joinTimings, timingEvidence, voiceTiming, type VoiceRange } from "../editor/voice-check";
 import { randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
@@ -40,7 +40,7 @@ const INSPECT_TRANSCRIPT_MAX = 12_000;
 const LOOK_MAX_TIMESTAMPS = 12;
 const LOOK_DEFAULT_FRAMES = 6;
 const LOOK_FRAME_TIMEOUT_MS = 12_000;
-const LOOK_BUDGET_MS = 35_000;
+export const LOOK_BUDGET_MS = 35_000;
 
 const enc = encodeURIComponent;
 /** A clip of a source a plug-in adds (an external ref, api/library/refs.ts): the library keeps no file, folder or link of it. */
@@ -256,7 +256,7 @@ export async function inspectableVersions(ctx: Pick<ToolContext, "json" | "user"
 type AudibleVersion = Awaited<ReturnType<typeof inspectableVersions>>["visible"][number];
 
 /** Existing audio only. Use the same visibility, serving, work placement and local path checks as a picture. */
-async function auditionClip(ctx: ToolContext, row: AudibleVersion, at: number, duration: number, until: number) {
+export async function auditionClip(ctx: ToolContext, row: AudibleVersion, at: number, duration: number, until: number) {
   const { REVIEW_AUDIO } = await import("../work/tasks/review");
   const id = row.version_id;
   const play = mediaFile(id, "play");
@@ -271,22 +271,31 @@ async function auditionClip(ctx: ToolContext, row: AudibleVersion, at: number, d
   for (const [i, { basis, ...source }] of sources.entries()) {
     const wait = (until - Date.now()) / (sources.length - i);
     if (wait <= 0) break;
-    const ref = randomUUID();
-    const dir = path.join(env.dataDir, "editor", "looks", ref);
-    const out = path.join(dir, "audition.mp3");
-    try {
-      const input: AuditionInput = { ...source, out, at, duration, versionId: id, clipId: row.asset_id,
-        ...(source.paths && row.bytes ? { sizes: { src: row.bytes } } : {}) };
-      const job = await startTask(REVIEW_AUDIO, ref, ctx.user.username, libraryWorkspace(row.library_id), input);
-      if (job.state === "queued" && (job.line || await awaitTask(job.id, wait, { returnOnRetry: true }) !== "done")) continue;
-      const audio = await readFile(out);
-      if (audio.length) return { basis, data: audio.toString("base64") };
-    } catch {
-      // An unavailable proxy or disconnected original needn't hide another playable copy.
-    } finally {
-      dropTask(REVIEW_AUDIO, ref);
-      await rm(dir, { recursive: true, force: true });
-    }
+    const data = await auditionAudio(ctx.user.username, libraryWorkspace(row.library_id), {
+      ...source, at, duration, versionId: id, clipId: row.asset_id,
+      ...(source.paths && row.bytes ? { sizes: { src: row.bytes } } : {}),
+    }, wait);
+    if (data) return { basis, data };
+  }
+}
+
+/** Run the same placed audio task for an authorized library, Review or editor file. */
+export async function auditionAudio(actor: string, workspace: string | null, input: Omit<AuditionInput, "out">, wait = LOOK_BUDGET_MS) {
+  const { REVIEW_AUDIO } = await import("../work/tasks/review");
+  const ref = randomUUID();
+  const dir = path.join(env.dataDir, "editor", "looks", ref);
+  const out = path.join(dir, "audition.mp3");
+  try {
+    const job = await startTask(REVIEW_AUDIO, ref, actor, workspace, { ...input, out });
+    if (job.state === "queued" && (job.line || await awaitTask(job.id, wait, { returnOnRetry: true }) !== "done")) return;
+    const audio = await readFile(out);
+    if (audio.length) return audio.toString("base64");
+  } catch {
+    // Missing or disconnected media leaves the other ranges available.
+    return;
+  } finally {
+    dropTask(REVIEW_AUDIO, ref);
+    await rm(dir, { recursive: true, force: true });
   }
 }
 
@@ -342,6 +351,7 @@ export const libraryTools: ToolModule = {
         properties: {
           version_ids: { type: "array", items: str, minItems: 1, maxItems: INSPECT_MAX_IDS },
           ranges: { type: "array", items: { type: "object", properties: { in_s: { type: "number", minimum: 0 }, out_s: { type: "number", exclusiveMinimum: 0 } }, required: ["in_s", "out_s"] }, description: "One source range per take in order. Omit for whole recordings. Assumes normal playback speed." },
+          motion_samples: { type: "boolean", description: "Read raw sampled grey deltas for each arbitrary range, even without speech. Provide ranges. Sample i is at (first_frame+i)/fps seconds and compares with the preceding frame. Missing samples are unknown." },
           motion: { type: "boolean", description: "Include visual activity during each pause. peak_delta measures the greatest frame-to-frame mean grey change (0–255). motion gives the maximum relative average of overlapping shots (0–1). Null means missing coverage." },
           audition: { type: "boolean", description: "Return MP3s from the specified source ranges as separate audio blocks, in order. Include context in the ranges. No gain or padding applied. 30 seconds per page." },
           audition_offset_s: { type: "number", minimum: 0, description: "Resume the same ranges at next_audition_offset_s." },
@@ -526,6 +536,7 @@ export const libraryTools: ToolModule = {
       if (ranges !== undefined && (!Array.isArray(ranges) || ranges.length !== ids.length ||
         ranges.some(r => !r || !Number.isFinite(r.in_s) || !Number.isFinite(r.out_s) || r.in_s < 0 || r.out_s <= r.in_s)))
         throw new ToolError("Give one range per take, with 0 ≤ in_s < out_s.");
+      if (a.motion_samples === true && !ranges) throw new ToolError("Give ranges for motion samples.");
       if (a.audition === true && !ranges) throw new ToolError("Give ranges for the audio to listen to.");
       const offset = a.audition_offset_s ?? 0;
       if (typeof offset !== "number" || !Number.isFinite(offset) || offset < 0) throw new ToolError("Give a non-negative audition_offset_s.");
@@ -536,14 +547,17 @@ export const libraryTools: ToolModule = {
       const { visible, db } = await inspectableVersions(ctx, [...new Set<string>(ids)]);
       const motion = new Map<string, ReturnType<typeof pauseMotion>>();
       const takes: ReturnType<typeof voiceTiming>[] = ids.map(() => null);
+      const evidence: ReturnType<typeof timingEvidence>[] = ids.map(() => "unknown");
       for (const r of visible) {
         const id = r.version_id;
-        if (a.motion === true && r.kind === "video") motion.set(id, pauseMotion(db, id));
+        if ((a.motion === true || a.motion_samples === true) && r.kind === "video") motion.set(id, pauseMotion(db, id));
         const wave = await storedVoiceWave(id);
         const words = wordsOf(db, id), segments = segmentsOf(db, id);
         const duration = parseProbeMeta(r.probe, { kind: r.kind, fileSizeBytes: r.bytes })?.durationS;
         for (const [i, requested] of ids.entries()) {
-          if (id === requested) takes[i] = voiceTiming(wave, words, segments, duration, minimum, ranges?.[i]);
+          if (id !== requested) continue;
+          takes[i] = voiceTiming(wave, words, segments, duration, minimum, ranges?.[i]);
+          evidence[i] = timingEvidence(takes[i], wave, duration, ranges?.[i]);
         }
       }
       const report = {
@@ -551,7 +565,9 @@ export const libraryTools: ToolModule = {
         ...(target === undefined ? {} : { target_s: target }),
         takes: takes.map((timing, i) => ({
           version_id: ids[i], ...(ranges ? { range: ranges[i] } : {}),
-          ...(timing ? { ...timing, pauses: timing.pauses.map(g => ({ ...g, ...difference(g.duration_s), ...motion.get(ids[i])?.(g.start_s, g.end_s) })) } : { unavailable: true }),
+          ...(a.motion_samples === true && ranges ? { range_motion: motion.get(ids[i])?.(ranges[i]!.in_s, ranges[i]!.out_s, true) ?? null } : {}),
+          timing_evidence: evidence[i],
+          ...(timing ? { ...timing, pauses: timing.pauses.map(g => ({ ...g, ...difference(g.duration_s), ...(a.motion === true ? motion.get(ids[i])?.(g.start_s, g.end_s) : {}) })) } : { unavailable: true }),
         })),
         joins: joinTimings(takes, padding, minimum).map(j => ({ ...j, ...difference(j.total_s) })),
         note: "Listen at these points before changing the cut. Waveform estimates use quiet peaks near -41 dBFS. Words and segments only estimate gaps in speech. Unavailable means missing access, timing or audible signal. For missing waveforms, run voice_prepare with those version_ids and check again after processing. Pause times are in the source file. Handles reflect the selected range. cuts_into_sound marks a range that starts or ends while the voice is sounding, within resolution_s. Move that edge into the nearest quiet unless the two takes run on. A negative join means speech may overlap. Check intentional holds against the actual edit.",

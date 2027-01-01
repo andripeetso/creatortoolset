@@ -1,7 +1,7 @@
 import type { LookResult } from "../editor/look";
 import { libraryDb } from "../library/db";
 import { wordsOf } from "../library/transcribe";
-import { libraryTools } from "./library";
+import { auditionAudio, auditionClip, inspectableVersions, libraryTools, LOOK_BUDGET_MS } from "./library";
 import { str, ToolError, type Args, type ToolContext, type ToolModule } from "./types";
 
 // Same batch size as media_look and individual editor_look. Continue with the
@@ -195,6 +195,42 @@ async function inspect(range: Range, ctx: ToolContext, samples: number, offset: 
   };
 }
 
+/** Called after readFrames has checked access to this exact range source. */
+async function sound(range: Range, ctx: ToolContext, at: number, duration: number) {
+  const source = range.source;
+  if ("version_id" in source) {
+    const { visible: [row] } = await inspectableVersions(ctx, [source.version_id]);
+    if (row) return auditionClip(ctx, row, at, duration, Date.now() + LOOK_BUDGET_MS);
+    return;
+  }
+  if ("review" in source) {
+    const { readMeta, sourcePath, workspaceOfVideo } = await import("../review");
+    const meta = await readMeta(source.review);
+    const version = meta?.versions.find(v => v.n === source.n);
+    if (!meta || !version || version.removed || version.status !== "ready") return;
+    const data = await auditionAudio(meta.owner, (await workspaceOfVideo(meta)) ?? null,
+      { src: sourcePath(meta.id, version.n), at, duration });
+    if (data) return { data, basis: "review" };
+    return;
+  }
+  const { readEdit, readDraft } = await import("../editor/store");
+  const edit = readEdit(source.edit);
+  const draft = readDraft(source.edit, source.version);
+  if (!edit || !draft) return;
+  let src: string | null;
+  if (source.artifact) {
+    const { rangeStatus, rangeFile } = await import("../editor/range-preview");
+    const status = await rangeStatus(edit.id, source.version, source.artifact);
+    if (!status || !("coverage" in status)) return;
+    src = rangeFile(edit.id, source.artifact);
+  } else {
+    src = await (await import("../editor/look")).currentPreview(edit.id, source.version, draft.timeline);
+  }
+  if (!src) return;
+  const data = await auditionAudio(ctx.user.username, edit.projectId ?? null, { src, at, duration });
+  if (data) return { data, basis: source.artifact ? "range_preview" : "matching_preview" };
+}
+
 export const sceneInspectTools: ToolModule = {
   defs: [{
     name: "scene_inspect",
@@ -211,6 +247,8 @@ export const sceneInspectTools: ToolModule = {
               properties: Object.fromEntries(regionKeys.map(key => [key, { ...number, maximum: 1 }])) },
           }, required: ["start_s", "end_s"],
         } },
+        audition: { type: "boolean", description: "Hear each pictured range as a separately labeled MP3, e.g. the original and edited join. Audio pages cover up to 30 seconds per range." },
+        audition_offset_s: { ...number, description: "Seconds into each range. Resume with next_audition_offset_s." },
         samples: { type: "integer", minimum: 2, description: "Equally spaced samples per range, default 8. For frame steps use duration × fps. Up to 12 per page." },
         offset: { ...index, description: "Resume using next_offset with the same ranges and samples." },
       },
@@ -218,15 +256,17 @@ export const sceneInspectTools: ToolModule = {
     },
   }],
   handlers: {
-    scene_inspect: async ({ ranges, samples = 8, offset = 0 }, ctx) => {
+    scene_inspect: async ({ ranges, samples = 8, offset = 0, audition, audition_offset_s = 0 }, ctx) => {
       if (!Array.isArray(ranges) || !ranges.length || ranges.length > 2) throw new ToolError("Give one or two ranges.");
       if (typeof samples !== "number" || !Number.isSafeInteger(samples) || samples < 2 ||
           typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 || offset >= samples)
         throw new ToolError("Use at least two samples and a valid sample offset.");
+      if (!Number.isFinite(audition_offset_s) || Number(audition_offset_s) < 0) throw new ToolError("Use a non-negative audio offset.");
+      const parsed = ranges.map(parseRange);
       const pages = [];
-      for (const range of ranges.map(parseRange)) pages.push(await inspect(range, ctx, samples, offset));
+      for (const range of parsed) pages.push(await inspect(range, ctx, samples, offset));
       const [a, b] = pages;
-      return {
+      const report = {
         samples, offset,
         ...(offset + PAGE < samples ? { next_offset: offset + PAGE - 1 } : {}),
         ranges: pages.map(p => p.report),
@@ -234,6 +274,23 @@ export const sceneInspectTools: ToolModule = {
         measurement: "Ordered by sample index, aligned by fraction of each range. Library decoded_s is the frame timestamp. Review and draft seek_s are seek targets. RGB delta is mean absolute channel change (0–255) on a 64×48 crop grid. Low values only indicate similar samples. Shift matches the central area within ±8 horizontal and ±6 vertical grid cells, positive right/down. A tie gives null. Check the match error and images before interpreting a shift across cuts, zooms or occlusions.",
         _images: pages.flatMap((p, i) => p.images.map(jpeg => ({ text: `Range ${i + 1} in sample order`, jpeg }))),
       };
+      if (audition !== true) return report;
+      const { _images, ...facts } = report;
+      const blocks: Args[] = [];
+      const audio: Args[] = [];
+      let more = false;
+      for (const [i, range] of parsed.entries()) {
+        const start = range.start_s + Number(audition_offset_s);
+        if (start >= range.end_s) continue;
+        const end = Math.min(range.end_s, start + 30);
+        more ||= end < range.end_s;
+        const clip = await sound(range, ctx, start, end - start);
+        audio.push({ range: i + 1, requested_s: [start, end], ...(clip ? { basis: clip.basis } : { unavailable: true }) });
+        if (clip) blocks.push({ type: "text", text: `Range ${i + 1} · ${start}–${end}s · ${clip.basis}` },
+          { type: "audio", mimeType: "audio/mpeg", data: clip.data });
+      }
+      return [{ type: "text", text: JSON.stringify({ ...facts, audio, ...(more ? { next_audition_offset_s: Number(audition_offset_s) + 30 } : {}) }) },
+        ..._images.flatMap(i => [{ type: "text", text: i.text }, { type: "image", mimeType: "image/jpeg", data: i.jpeg }]), ...blocks];
     },
   },
   steps: { scene_inspect: "Comparing pictures and timing" },
