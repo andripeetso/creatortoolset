@@ -79,6 +79,8 @@ struct UploadItem: Codable, Identifiable, Hashable {
     /// The server's upload (POST /api/library/here/uploads).
     var uploadId: String?
     var chunkSize: Int64?
+    /// The server or its proxy refused a whole file. Keep using chunks after a relaunch too.
+    var chunked: Bool?
     /// A library on a storage bucket: the parts go straight to the bucket's signed URLs, and their ETags to `finish`.
     var direct: Direct?
     var duplicate = false
@@ -305,6 +307,14 @@ final class UploadStore: ObservableObject {
 
     /// The progress held back, written now (the app goes to the background).
     func flush() { if due != nil { write() } }
+
+    /// Wait for the serial writer before returning a background session's completion handler to iOS.
+    func persist() async {
+        flush()
+        await withCheckedContinuation { done in
+            Self.disk.async { done.resume() }
+        }
+    }
 
     private func write() {
         due?.cancel()

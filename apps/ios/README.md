@@ -88,7 +88,7 @@ pnpm test:ios                          # unit tests (IOS_SIMULATOR=… picks the
 ```
 
 The tests in `ServerTests.swift` run against a real server when one is given, and are skipped otherwise: sign-in,
-the one-time sign-in link, a 70 MB upload in three chunks, the duplicate answer, a New edit of two clips (waiting
+the one-time sign-in link, a 70 MiB background upload, the duplicate answer, a New edit of two clips (waiting
 on its uploads, then started with both as its sources), and the routes each screen reads.
 
 ```sh

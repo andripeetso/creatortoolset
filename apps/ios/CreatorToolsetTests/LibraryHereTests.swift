@@ -134,6 +134,104 @@ final class LibraryHereUploadTests: XCTestCase {
         XCTAssertTrue(done(), what)
     }
 
+    func testBackgroundWakeJoinsPhotoPreparation() async throws {
+        let engine = engine()
+        var item = UploadItem(asset: "A/L0/1", filename: "clip.mov", isVideo: true, capturedAt: nil, server: server.id)
+        item.route = .library
+        made.append(item.id)
+        engine.store.add(item)
+        var resumeCopy: CheckedContinuation<Void, Never>?
+        engine.copyOut = { _, file in
+            await withCheckedContinuation { resumeCopy = $0 }
+            try Data("tinyacrobatics".utf8).write(to: file)
+            return (14, "clip.mov")
+        }
+        engine.uploadAll()
+        try await wait("copy started") { resumeCopy != nil }
+        engine.setActive(false)
+        var stateAtCompletion: UploadItem.State?
+        engine.transfers.backgroundCompletion = {
+            stateAtCompletion = engine.store.item(item.id)?.state
+        }
+        engine.transfers.urlSessionDidFinishEvents(forBackgroundURLSession: engine.transfers.session)
+        await Task.yield()
+        resumeCopy?.resume()
+        try await wait("background wake handled") { stateAtCompletion != nil }
+        XCTAssertTrue([UploadItem.State.sending, .finishing, .done].contains(try XCTUnwrap(stateAtCompletion)))
+        try await wait("clip landed") { engine.store.item(item.id)?.state == .done }
+        XCTAssertEqual(LibraryServer.asked.filter { $0.method == "PATCH" }.count, 1)
+    }
+
+    func testWholeFileAndChunkFallbackWhileInactive() async throws {
+        let previous = LibraryServer.answer
+        defer { LibraryServer.answer = previous }
+        for limit in [false, true] {
+            var offsets: [Int] = []
+            LibraryServer.answer = { request in
+                guard request.httpMethod == "PATCH" else { return previous(request) }
+                let at = Int(request.value(forHTTPHeaderField: "Upload-Offset") ?? "") ?? -1
+                offsets.append(at)
+                if limit && offsets.count == 1 { return (413, [:], "") }
+                let next = limit ? min(at + 5, 14) : 14
+                return (204, ["Upload-Offset": String(next)], "")
+            }
+            let engine = engine()
+            let id = UUID()
+            made.append(id)
+            try Data("tinyacrobatics".utf8).write(to: AppFiles.upload(id))
+            var item = UploadItem(id: id, filename: "clip.mov", size: 14, server: server.id, state: .sending)
+            item.uploadId = "u1"
+            item.chunkSize = 5
+            engine.store.add(item)
+            engine.setActive(false)
+            engine.startPatch(id, from: 0)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: AppFiles.slice(TransferStep(itemId: id, kind: .patch)).path))
+            try await wait("finished without a foreground timer") { engine.store.item(id)?.state == .done }
+            XCTAssertEqual(offsets, limit ? [0, 0, 5, 10] : [0])
+            XCTAssertEqual(engine.store.item(id)?.chunked == true, limit)
+        }
+    }
+
+    /// The last PATCH completed while locked. iOS must not get its callback until the finish has a ticket,
+    /// the background session has its file and the queue on disk says finishing.
+    func testBackgroundCompletionWaitsForFinishTicket() async throws {
+        let entry = try XCTUnwrap(Connections.shared.entry(key: server.id))
+        let route = try XCTUnwrap(entry.activeRoute)
+        XCTAssertTrue(ServerRegistry.setCredential(entry.serverId, routeId: route.id, Credential(kind: .dpop, token: "cts_test")))
+        let engine = engine()
+        let id = UUID()
+        made.append(id)
+        try Data("tinyacrobatics".utf8).write(to: AppFiles.upload(id))
+        var item = UploadItem(id: id, filename: "clip.mov", size: 14, server: server.id, state: .sending)
+        item.uploadId = "u1"
+        engine.store.add(item)
+        let previous = LibraryServer.answer
+        let ticket = DispatchSemaphore(value: 0)
+        let finish = DispatchSemaphore(value: 0)
+        defer { ticket.signal(); finish.signal(); LibraryServer.answer = previous }
+        LibraryServer.answer = { request in
+            if request.url?.path == "/api/auth/media-ticket/upload" {
+                _ = ticket.wait(timeout: .now() + 5)
+                return (200, [:], #"{"ticket":"ctm_test"}"#)
+            }
+            if request.url?.path.hasSuffix("/finish") == true { _ = finish.wait(timeout: .now() + 5) }
+            return previous(request)
+        }
+        engine.startFinish(id)
+        var completed = false
+        engine.transfers.backgroundCompletion = { completed = true }
+        engine.transfers.urlSessionDidFinishEvents(forBackgroundURLSession: engine.transfers.session)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertFalse(completed)
+        ticket.signal()
+        try await wait("iOS callback") { completed }
+        let task = try XCTUnwrap(engine.transfers.onTheWay[id])
+        XCTAssertEqual(task.originalRequest?.value(forHTTPHeaderField: "X-CT-Ticket"), "ctm_test")
+        XCTAssertEqual(UploadStore(file: file).item(id)?.state, .finishing)
+        finish.signal()
+        try await wait("finish accepted") { engine.store.item(id)?.state == .done }
+    }
+
     private func assertAllInA(_ ids: [UUID], _ engine: UploadEngine) throws {
         XCTAssertEqual(ids.compactMap { engine.store.item($0)?.state }, [.done, .done, .done])
         let starts = LibraryServer.asked.filter { $0.path == "/api/library/here/uploads" }

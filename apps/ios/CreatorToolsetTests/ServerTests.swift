@@ -5,7 +5,7 @@ import XCTest
 
 /// Against a real server, skipped without one:
 ///   TEST_RUNNER_CT_TEST_SERVER=http://127.0.0.1:43127 TEST_RUNNER_CT_TEST_PASSWORD=<APP_SECRET> xcodebuild … test
-/// Signs in as `admin`, uploads a 70 MB file in three chunks through the background session, uploads it again (the
+/// Signs in as `admin`, uploads a 70 MiB file through the background session, uploads it again (the
 /// server says it is a duplicate), and reads the screens' routes. `testRealContent` seeds a script, a post and a Finals
 /// piece of a real video, and loads them the way the screens do.
 @MainActor

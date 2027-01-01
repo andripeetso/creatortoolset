@@ -4,9 +4,8 @@ import Photos
 import UIKit
 
 /// Moves every upload into the server's Media Library through its resumable upload
-/// (`apps/captions/api/library/routes.ts`): start it, send the bytes in chunks (or the parts straight to the
-/// library's bucket), then finish. Each chunk is a background transfer, so it carries on with the phone locked or the
-/// app closed, and after any failure the upload resumes from the server's own byte count.
+/// (`apps/captions/api/library/routes.ts`): start it, hand iOS the file (or the parts for the library's bucket),
+/// then finish. After an interruption the upload resumes from the server's own byte count.
 ///
 /// A clip of the camera roll is first copied out of Photos (`preparing`). On a server whose Media Library is a
 /// plug-in's, the Upload tab's clips go there instead (`Studio/CatalogUpload.swift`); a New edit's clips always go to
@@ -28,10 +27,11 @@ final class UploadEngine: ObservableObject {
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil).firstObject else { return nil }
         return try await Exporter.export(asset, to: file)
     }
-    private var reconciling = false
+    private var reconciling: Task<Void, Never>?
     private var reconcileAgain = false
+    private var handoff: UIBackgroundTaskIdentifier = .invalid
     private var timer: Timer?
-    /// The server's chunks are 32 MB; never send more in one request.
+    /// Chunk size for resuming or for a proxy that refused a whole file.
     private let maxChunk: Int64 = 32 << 20
     /// The session of the requests the app makes itself (start, where the server's copy ends); a test gives its own.
     var session = API.session
@@ -245,7 +245,38 @@ final class UploadEngine: ObservableObject {
         }
     }
 
-    func kick() { Task { await reconcile() } }
+    /// Photos, upload creation and ticket requests run in the app. Ask for time before it can be suspended,
+    /// then give it back as soon as the background session owns the transfers.
+    private func beginHandoff() {
+        guard handoff == .invalid else { return }
+        handoff = UIApplication.shared.beginBackgroundTask(withName: "Prepare uploads") { [weak self] in
+            self?.endHandoff()
+        }
+    }
+
+    private func endHandoff() {
+        guard handoff != .invalid else { return }
+        store.flush()
+        UIApplication.shared.endBackgroundTask(handoff)
+        handoff = .invalid
+    }
+
+    private func endHandoffIfIdle() {
+        if reconciling == nil && signing.isEmpty { endHandoff() }
+    }
+
+    func kick() {
+        if reconciling != nil {
+            reconcileAgain = true
+            return
+        }
+        if store.items.contains(where: \.isWorking) { beginHandoff() }
+        reconciling = Task {
+            await runQueue()
+            reconciling = nil
+            endHandoffIfIdle()
+        }
+    }
 
     /// While the app is open, waiting uploads are looked at every 15 seconds.
     func setActive(_ active: Bool) {
@@ -258,14 +289,14 @@ final class UploadEngine: ObservableObject {
         kick()
     }
 
-    /// Starts the next request of every upload that has none running.
+    /// A background wake can arrive during a queue pass. Join that pass and wait for the resulting ticket
+    /// requests before telling iOS it may suspend us. The transfers themselves can outlive the app.
     func reconcile() async {
-        if reconciling {
-            reconcileAgain = true
-            return
-        }
-        reconciling = true
-        defer { reconciling = false }
+        kick()
+        while let work = reconciling ?? signing.values.first { await work.value }
+    }
+
+    private func runQueue() async {
         await transfers.recall()
         repeat {
             reconcileAgain = false
@@ -623,12 +654,17 @@ final class UploadEngine: ObservableObject {
     func startPatch(_ id: UUID, from offset: Int64) {
         guard let step = newStep(id, .patch, offset: offset) else { return }
         guard let item = store.item(id), let uploadId = item.uploadId, let api = api(for: item) else { return }
-        let length = min(item.size - offset, min(item.chunkSize ?? maxChunk, maxChunk))
-        let body = AppFiles.slice(step)
-        do {
-            try AppFiles.copy(AppFiles.upload(id), from: offset, length: length, to: body)
-        } catch {
-            return perform(.retryLater("Couldn't read the copy on the phone"), id)
+        // The library streams up to the declared size. A single file avoids an increasingly delayed
+        // background wake for each chunk. Keep the original for retries until finish succeeds.
+        var body = AppFiles.upload(id)
+        if offset > 0 || item.chunked == true {
+            body = AppFiles.slice(step)
+            let length = min(item.size - offset, min(item.chunkSize ?? maxChunk, maxChunk))
+            do {
+                try AppFiles.copy(AppFiles.upload(id), from: offset, length: length, to: body)
+            } catch {
+                return perform(.retryLater("Couldn't read the copy on the phone"), id)
+            }
         }
         var request = api.request("/api/library/uploads/\(uploadId)", method: "PATCH")
         request.setValue("application/offset+octet-stream", forHTTPHeaderField: "Content-Type")
@@ -674,6 +710,7 @@ final class UploadEngine: ObservableObject {
     private func cancelSigning(_ id: UUID) {
         signingTokens.removeValue(forKey: id)
         signing.removeValue(forKey: id)?.cancel()
+        endHandoffIfIdle()
     }
 
     private func removeUnusedSlice(for step: TransferStep, token: UInt64) {
@@ -687,20 +724,22 @@ final class UploadEngine: ObservableObject {
     /// No ticket (no connection): the step waits and is tried again. A session in its last minute is renewed first.
     private func signed(_ request: URLRequest, _ api: API, uploadId: String, step: TransferStep, then: @escaping (URLRequest) -> Void) {
         guard api.needsTicket else { return then(request) }
+        beginHandoff()
         nextSigningToken &+= 1
         let token = nextSigningToken
         signing.removeValue(forKey: step.itemId)?.cancel()
         signingTokens[step.itemId] = token
-        signing[step.itemId] = Task { @MainActor [weak self] in
+        signing[step.itemId] = Task { @MainActor [weak self, session] in
             defer {
                 if let self, self.signingTokens[step.itemId] == token {
                     self.signingTokens.removeValue(forKey: step.itemId)
                     self.signing.removeValue(forKey: step.itemId)
+                    self.endHandoffIfIdle()
                 }
             }
             do {
                 let api = await Connections.shared.renewedIfEnding(api)
-                let ready = try await api.background(request, prefix: "/api/library/uploads/\(uploadId)")
+                let ready = try await api.background(request, prefix: "/api/library/uploads/\(uploadId)", session: session)
                 guard let self else {
                     try? FileManager.default.removeItem(at: AppFiles.slice(step))
                     return
@@ -752,6 +791,13 @@ final class UploadEngine: ObservableObject {
         store.liveBytes[step.itemId] = nil
         guard let item = store.item(step.itemId), item.isWorking else { return }
         if let error = error as NSError?, error.code == NSURLErrorCancelled { return }
+        // Some reverse proxies cap the request body. Retry once at the advertised chunk size. A second
+        // refusal still goes through the usual error handling.
+        if step.kind == .patch, step.offset == 0, item.chunked != true,
+           item.size > min(item.chunkSize ?? maxChunk, maxChunk), response?.statusCode == 413 {
+            store.update(item.id) { $0.chunked = true }
+            return startPatch(item.id, from: 0)
+        }
         // a ticket that ran out with its session: the next try asks for a new one
         if response?.statusCode == 401, let api = api(for: item), api.needsTicket {
             Task { _ = await Connections.shared.renewedIfEnding(api) }
@@ -949,9 +995,10 @@ final class Transfers: NSObject, URLSessionDataDelegate {
         backgroundCompletion = nil
         _ = MainActor.assumeIsolated {
             Task {
-                await UploadEngine.shared.reconcile()
-                // iOS suspends the app soon after: progress held back by the throttle is written first
-                UploadEngine.shared.store.flush()
+                if let engine {
+                    await engine.reconcile()
+                    await engine.store.persist()
+                }
                 completion?()
             }
         }
