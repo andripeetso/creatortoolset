@@ -1,4 +1,4 @@
-import { CalendarArt } from "./CalendarArt";
+import { CalendarArt, TrialBadge } from "./CalendarArt";
 import { useClock, localZone, publisherClock, zoneName } from "./PublisherClock";
 import { useState, type DragEvent, type ReactNode } from "react";
 import { Link } from "react-router";
@@ -240,8 +240,10 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
                         {at}
                       </span>
                       {calendarKind(row) && (
-                        <span className="absolute bottom-1.5 left-1.5 rounded bg-black/75 px-1.5 py-0.5 text-xs font-medium text-white">
-                          {calendarKind(row)}
+                        <span className="absolute bottom-1.5 left-1.5">
+                          {calendarKind(row) === "Trial" ? <TrialBadge /> : (
+                            <span className="block rounded bg-black/75 px-1.5 py-0.5 text-xs font-medium text-white">{calendarKind(row)}</span>
+                          )}
                         </span>
                       )}
                     </span>

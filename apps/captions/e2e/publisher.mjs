@@ -26,9 +26,22 @@ try {
     await page.setViewportSize({ width, height: 844 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
   };
+  const checkBadge = async () => {
+    const badge = page.getByRole("button", { name: /Second cut/ }).locator('[data-slot="badge"]');
+    await badge.waitFor();
+    assert.match(await badge.innerText(), /Trial/);
+    assert(await badge.evaluate(el => {
+      const card = el.closest("button");
+      const bounds = card.getBoundingClientRect();
+      const rect = el.getBoundingClientRect();
+      return rect.left >= bounds.left && rect.right <= bounds.right && el.scrollWidth <= el.clientWidth &&
+        getComputedStyle(el).backgroundColor !== getComputedStyle(card).backgroundColor;
+    }));
+  };
   await button("Month").waitFor();
   for (const width of [320, 369, 370, 390, 639, 640, 768, 1023, 1024, 1280]) {
     await resize(width);
+    if (width >= 640) await checkBadge();
     await page.getByText(width < 640 ? "!" : "Check", { exact: true }).filter({ visible: true }).waitFor();
   }
   await button("Week").click();
@@ -36,6 +49,7 @@ try {
   await card.locator("img[hidden]").waitFor({ state: "attached" });
   assert(await card.locator("svg.lucide-film").isVisible());
   await resize(320);
+  await checkBadge();
   await button("New post").click();
   const modes = page.getByRole("group", { name: "Posting time" });
   for (const name of ["Publish now", "Schedule"]) {

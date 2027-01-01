@@ -341,7 +341,7 @@ it("starts on Month and does not carry a tab's automatic account into Calendar",
   await show(() => ({ ...home, accounts: [...home.accounts].reverse(), posts: [{ ...post, at: Date.now() + 1000 }] }), "/scheduler");
   expect(button("Month").getAttribute("aria-pressed")).toBe("true");
   const event = () => document.querySelector<HTMLButtonElement>('button[title*="Trial"]');
-  expect(event()).toBeTruthy();
+  expect(event()?.querySelector('[data-slot="badge"]')?.textContent).toBe("Trial");
   const menu = button("All platforms");
   await act(async () => menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
   await click([...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.includes("Facebook"))!);
@@ -571,6 +571,7 @@ it("merges Instagram history with local trials and keeps imported events read-on
   expect(document.querySelector('button[title*="Duplicate"]')).toBeNull();
   const local = document.querySelector<HTMLButtonElement>('button[title*="Finished"]')!;
   expect(local.textContent).toContain("Public");
+  expect(local.querySelector('[data-slot="badge"]')).toBeNull();
   expect(local.textContent).toContain("FB via IG · Yes");
   expect(local.textContent).toContain("Publisher · Mobile");
   await click(local);
