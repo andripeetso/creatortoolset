@@ -270,3 +270,16 @@ describe("a ready cut in the chat", () => {
 });
 
 
+
+it("auditions one opening at a time without navigating or sending a choice", async () => {
+  const clips = ["Jump", "Roll", "Turn"].map((title, i): AssistantMedia => ({
+    id: String(i), title, kind: "video", href: "/library", src: "/api/library/media/v/play",
+    opening: { libraryId: "lib", versionId: "v", start: i * 2, end: i * 2 + 1 }, duration: 1,
+  }));
+  const el = show(clips);
+  expect(el.querySelectorAll("video")).toHaveLength(1);
+  expect(el.querySelector("video")!.src).toContain("#t=0,1");
+  await press(2);
+  expect(el.querySelector("video")!.src).toContain("#t=4,5");
+  expect(el.querySelector("button[aria-pressed=true]")!.textContent).toContain("Turn");
+});

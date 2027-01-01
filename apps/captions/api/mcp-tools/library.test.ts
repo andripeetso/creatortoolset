@@ -542,6 +542,22 @@ describe("media_share", () => {
   };
   const answer = (cookie: string, id: string, yes: boolean) => app.request(`/api/assistant/confirms/${id}`, { method: "POST", ...json({ yes }, { cookie }) });
 
+  it("attaches authorized opening ranges to answers and rejects inaccessible replacements", async () => {
+    const cookie = await cookieOf("ana");
+    const t = await turn(cookie, "Show three possible openings");
+    const choices = ["Jump", "Turn", "Roll", "Choose for me"];
+    const openings = [0, 5, 10].map(in_s => ({ version_id: "clip-talk-v1", in_s, out_s: in_s + 3 }));
+    expect((await tool(t.token, "offer_choices", { choices, openings })).error).toBe(false);
+    expect((await tool(t.token, "offer_choices", { choices: ["Jump", "  ", "Roll"], openings: openings.slice(0, 2) })).error).toBe(true);
+    for (const bad of [{ version_id: "clip-nico-v1" }, { out_s: 99 }]) {
+      expect((await tool(t.token, "offer_choices", { choices, openings: [{ ...openings[0], ...bad }] })).error).toBe(true);
+    }
+    await t.end();
+    const reply = (await viewOf(cookie)).messages.at(-1)!;
+    expect(reply.choices).toEqual(choices);
+    expect(reply.media?.map(m => [m.title, m.opening?.start, m.opening?.end])).toEqual([["Jump", 0, 3], ["Turn", 5, 8], ["Roll", 10, 13]]);
+  });
+
   it("in the assistant it asks first, naming the clip: no link until Yes, the link on the card after it, none on No", async () => {
     const cookie = await cookieOf("ana");
     const before = (await shares()).length;
@@ -873,3 +889,101 @@ describe("media_look", () => {
   });
 });
 
+
+it("plans a short without writing, stages it in one call, then restores just one quiet join", async () => {
+  seed("lesson", "Three steps");
+  const id = "lesson-v1";
+  const words = [0, 2, 4, 6].map((s, i) => ({ s, e: s + 0.5, w: "step" + i }));
+  saveTranscript(libraryDb(), id, "test", "en", [{ start: 0, end: 7, text: "Three steps" }], words);
+  const { storeStretches } = await import("../library/stretches");
+  storeStretches(libraryDb(), id, [{ a: 0, b: 2, motion: 0.1 }, { a: 2, b: 4, motion: 0.8 }, { a: 4, b: 7, motion: 0.1 }]);
+  const short = { version_id: id, out_s: 7, pauses: "still" };
+  const compose = (args: object) => tool(key, "timeline_compose", { ...args, render: false });
+  expect((await compose({ short: { version_id: "clip-nico-v1" } })).error).toBe(true);
+  const plan = await compose({ short: { ...short, plan_only: true } });
+  expect(plan.error, plan.text).toBe(false);
+  expect(plan.value).toMatchObject({ saved: false, basis: "words", caption_words: 4, pauses: [{ reason: "cut" }, { reason: "motion" }, { reason: "cut" }] });
+  const done = await compose({ short });
+  expect(done.error, done.text).toBe(false);
+  expect(done.value).toMatchObject({ staged: true, width: 1080, height: 1920, tracks: ["V1:3", "A1:3"] });
+  const edit = done.value.id;
+  const restore_pause = done.value.short.pauses[0].restore_pause;
+  const restored = await compose({ edit, restore_pause });
+  expect(restored.error, restored.text).toBe(false);
+  expect(restored.value.duration_s).toBeCloseTo(5.7, 1);
+  expect((await compose({ edit, restore_pause })).error).toBe(true);
+  const draft = await get<import("../../contracts/editor").Draft>(`/api/editor/${edit}/drafts/v1`);
+  const tracks = draft.timeline.tracks;
+  expect(tracks.A1.items.map(i => [i.rec, i.len])).toEqual(tracks.V1.items.map(i => [i.rec, i.len]));
+  expect(tracks.A1.items.flatMap(i => i.captionWords ?? [])).toHaveLength(4);
+});
+
+it("reports the exact kept word boundary and restores it across frame rates", async () => {
+  seed("mixed", "Mixed rates");
+  const id = "mixed-v1";
+  saveTranscript(libraryDb(), id, "test", "en", [], [{ w: "One", s: 0.3, e: 0.7 }, { w: "Two", s: 2, e: 2.6 }]);
+  const done = await tool(key, "timeline_compose", { fps: 25, render: false,
+    short: { version_id: id, out_s: 3, pauses: "quiet", padding_s: 0 } });
+  expect(done.error, done.text).toBe(false);
+  const pause = done.value.short.pauses[0];
+  expect(pause.join_frame).toBe(18);
+  expect(pause.removed_s[0]).toBeCloseTo(18 / 25);
+  expect(pause.restore_pause.prev_out).toBeCloseTo(21.6);
+  const restored = await tool(key, "timeline_compose", { edit: done.value.id, render: false, restore_pause: pause.restore_pause });
+  expect(restored.value.duration_s).toBe(3);
+});
+
+it("compares individual quiet spans inside the same shot and exposes missing evidence", async () => {
+  seed("demo", "Quiet demonstration");
+  const id = "demo-v1";
+  const words = [0, 2, 4].map(s => ({ s, e: s + 0.5, w: "Here" }));
+  const db = libraryDb();
+  saveTranscript(db, id, "test", "en", [], words);
+  const inspect = async (short = {}) => (await tool(key, "timeline_compose", {
+    short: { version_id: id, out_s: 5, pauses: "still", plan_only: true, ...short },
+  })).value;
+  expect((await inspect()).pauses.map((p: { reason: string }) => p.reason)).toEqual(["unknown_motion", "unknown_motion"]);
+  const { takeSignal } = await import("../library/stretches");
+  const step = Array(50).fill(0);
+  step[10] = 0.2;
+  takeSignal(db, id, 5, { fps: 10, step, cut: Array(50).fill(0), lag: Array(50).fill(0) });
+  const check = await tool(key, "voice_check", { version_ids: [id], motion: true });
+  expect(check.value.takes[0].pauses).toMatchObject([{ peak_delta: 51, motion_fps: 10 }, { peak_delta: 0 }]);
+  expect(await inspect()).toMatchObject({ pauses: [{ peak_delta: 51, reason: "motion" }, { peak_delta: 0, reason: "cut" }] });
+  expect(await inspect({ keep_at_s: [3], pauses: "quiet", captions: false })).toMatchObject({
+    captions: "off", pauses: [{ reason: "cut" }, { reason: "selected" }],
+  });
+  const partial = Array(20).fill(0);
+  takeSignal(db, id, 5, { fps: 10, step: partial, cut: partial, lag: partial });
+  expect(await inspect()).toMatchObject({ pauses: [
+    { peak_delta: 0, reason: "cut" }, { peak_delta: null, motion: null, reason: "unknown_motion" },
+  ] });
+});
+
+it("queues a captioned short from one call and reads back the rendered picture and sound", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { ffmpegCommand } = await import("../ffmpeg-runtime");
+  const { blobs } = await import("../library/db");
+  const { tick } = await import("../editor/worker");
+  const { readStep } = await import("../editor/store");
+  const file = path.join(process.env.DATA_DIR!, "take.mp4");
+  execFileSync(ffmpegCommand(), ["-v", "error", "-f", "lavfi", "-i", "testsrc=duration=3:size=320x180:rate=30",
+    "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-pix_fmt", "yuv420p", "-c:a", "aac", file]);
+  seed("quick-take", "Take");
+  const id = "quick-take-v1", db = libraryDb();
+  const source = `libraries/${LIB}/v/${id}/source.mp4`;
+  const { bytes } = await blobs.put(source, file);
+  db.prepare("UPDATE asset_versions SET source_key=?, bytes=?, probe=? WHERE id=?").run(source, bytes,
+    JSON.stringify({ width: 320, height: 180, duration: 3, fps: 30, vcodec: "h264", acodec: "aac" }), id);
+  saveTranscript(db, id, "test", "en", [], [{ w: "Turn", s: 0.1, e: 0.5 }, { w: "Jump", s: 2, e: 2.5 }]);
+  const done = await tool(key, "timeline_compose", { short: { version_id: id, pauses: "quiet" }, width: 180, height: 320 });
+  expect(done.error, done.text).toBe(false);
+  expect(done.value).toMatchObject({ queued: true, short: { caption_words: 2 } });
+  const edit = done.value.id;
+  let now = 10 ** 13;
+  await vi.waitFor(async () => {
+    await tick(now += 60_000);
+    expect(readStep(edit, "review")?.v1?.measured).toMatchObject({ width: 180, height: 320, audio: true, fps: 30, lufs: expect.any(Number) });
+  }, { timeout: 20_000, interval: 100 });
+  expect(readStep(edit, "review")!.v1!.measured!.duration_s).toBeCloseTo(1.7, 1);
+}, 30_000);

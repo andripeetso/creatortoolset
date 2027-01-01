@@ -388,6 +388,8 @@ export interface EditCards {
 
 /** A preview video in Review: its asset and version number. */
 export interface ReviewPreview {
+  /** Read back from this rendered version. Missing meters were not measured. */
+  measured?: { width: number; height: number; fps: number; duration_s: number; audio: boolean; lufs?: number | null; peak_dbtp?: number | null; sampled?: boolean };
   assetId: string;
   n: number;
   /** who asked for this version (a teammate's next version is theirs); absent on one from before it was kept */
@@ -442,6 +444,9 @@ export const trackIdsOf = (tracks: Record<string, Track | undefined> | Iterable<
  * counted from its first frame (its start timecode not included).
  */
 export interface Item {
+  /** Source-time words to draw on this voice clip. Trims and moves follow A1. */
+  captionSource?: string;
+  captionWords?: { w: string; s: number; e: number }[];
   /** the source's key in Timeline.sources (its library version id) */
   src: string;
   in: number;

@@ -204,6 +204,7 @@ async function applyNow(jobId: number, deviceId: string, r: WorkResult): Promise
     const given = (rel: string) => (rel && allowed(jobId, rel) ? path.join(env.dataDir, rel) : undefined);
     const local = typeof rv.local === "string" && path.isAbsolute(rv.local) ? rv.local : undefined;
     await fileInReview(edit, rv.variant, d.timeline, rv.fails as Critique["fails"], job.actor, {
+      measured: rv.measured,
       thumb: given(rv.thumb),
       wave: given(rv.wave),
       ...(rv.sprite ? { sprite: given(rv.sprite) } : {}),

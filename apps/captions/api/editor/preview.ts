@@ -3,6 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
+import { filterEscape, requireFontsDir } from "../export";
+import { timelineWords } from "./rhythm";
 import { ffmpegCommand } from "../ffmpeg-runtime";
 import path from "node:path";
 import type { Critique } from "../../contracts/edit-plan";
@@ -24,7 +26,7 @@ import { makeWave } from "../library/media/wave";
 import { ask, onComputer, pathOf } from "../work/on-computer";
 import { keepReviewPreview } from "../work/cache";
 import { env, serverKind } from "../lib/env";
-import { checkRender, ffprobe } from "../library/media/probe";
+import { checkRender, ffprobe, type ProbeSummary } from "../library/media/probe";
 import { Waiting } from "./analyze";
 import { type Cdl, cdlFilter } from "./grade";
 import { frameDuration } from "./fcpxml";
@@ -1119,6 +1121,11 @@ export async function renderPreview(
     // so editing one shot reuses every unchanged shot's cached segment; non-cached renders batch up to CHUNK_CLIPS pieces per pass.
     const chunks = planRenderChunks(allPieces, cache || window ? 1 : CHUNK_CLIPS);
     const { w: PW, h: PH } = previewSize(tl);
+    // Keep words on their own source clip so moving, repeating or restoring a take retimes them.
+    const spoken = a1.flatMap(item => (!item.captionSource || item.captionSource === item.src) && Array.isArray(item.captionWords) ?
+      timelineWords({ ...tl, tracks: { ...tl.tracks, A1: { ...tl.tracks.A1, items: [item] } } }, { [item.src]: item.captionWords }) : []);
+    const cues = spoken.length ? (await import("./film-credits")).groupTimelineWords(spoken, { maxChars: 22, maxDurationS: 2 }) : [];
+    const font = cues.length ? filterEscape(path.join(requireFontsDir(), "Inter-Bold.ttf")) : "";
 
     for (const chunk of chunks) {
       if (signal?.aborted) throw new Error("Stopped");
@@ -1342,11 +1349,24 @@ export async function renderPreview(
         finalV = "rangeV";
         finalA = "rangeA";
       }
+      const captions: string[] = [];
+      const offset = Number(secs(start));
+      for (const cue of cues) {
+        if (cue.end <= offset || cue.start >= Number(secs(end))) continue;
+        const hash = createHash("sha256").update(cue.text).digest("hex");
+        const file = path.join(parts, hash + ".txt");
+        await writeFile(file, cue.text);
+        const size = Math.max(1, Math.round(Math.min(PH * 0.055, PW * 0.8 / Math.max(10, cue.text.length * 0.62))));
+        captions.push(`drawtext=fontfile='${font}':textfile='${filterEscape(file)}':expansion=none:fontsize=${size}:fontcolor=white:borderw=${Math.max(1, Math.round(size / 14))}:bordercolor=black:x=(w-tw)/2:y=h*0.78-th/2:enable='gte(t,${cue.start - offset})*lt(t,${cue.end - offset})'`);
+      }
+      if (captions.length) {
+        chains.push(`[${finalV}]${captions.join(",")}[captioned]`);
+        finalV = "captioned";
+      }
       // every draft is normal (bt709) video: its first clip's label would otherwise stand for the whole file
       chains.push(`[${finalV}]setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,${NO_TURN_TAG}[vout]`);
-      const args = [
-        ...cmdInputs,
-        "-filter_complex", chains.join(";"),
+      const graph = chains.join(";");
+      const outputArgs = [
         "-map", "[vout]", "-map", `[${finalA}]`,
         "-frames:v", String(chunkFrames), "-t", secs(chunkFrames),
         "-fps_mode", "cfr", "-video_track_timescale", "90000",
@@ -1357,11 +1377,26 @@ export async function renderPreview(
         "-sc_threshold", "0",
         "-c:a", "pcm_s16le",
       ];
+      // Hash the whole graph as before, but keep long caption lists off the command line.
+      const args = [...cmdInputs, "-filter_complex", graph, ...outputArgs];
+      const renderSegment = async (output: string) => {
+        if (!captions.length) return ffmpeg([...args, "-f", "mov", output]);
+        const script = path.join(parts, "captions.ffgraph");
+        await writeFile(script, graph);
+        const run = (option: string) => ffmpeg([...cmdInputs, option, script, ...outputArgs, "-f", "mov", output]);
+        try {
+          await run("-/filter_complex");
+        } catch (error) {
+          // Older FFmpeg versions only support the original script option.
+          if (!String(error).includes("Unrecognized option '/filter_complex'")) throw error;
+          await run("-filter_complex_script");
+        }
+      };
       let reused = !!cache;
       const seg = cache
-        ? await cachedSegment(cache, args, cacheFiles, seen, (o) => { reused = false; return ffmpeg([...args, "-f", "mov", o]); }, version)
+        ? await cachedSegment(cache, args, cacheFiles, seen, (o) => { reused = false; return renderSegment(o); }, version)
         : path.join(parts, `${String(list.length).padStart(4, "0")}.mov`);
-      if (!cache) await ffmpeg([...args, seg]);
+      if (!cache) await renderSegment(seg);
       window?.segments.push({ start, end, reused });
       list.push(`file '${seg.replace(/'/g, "'\\''")}'`);
     }
@@ -1536,6 +1571,7 @@ export function timelineSignature(tl: Timeline, opts?: TimelineSignatureOptions)
           len: it.len,
           rec: it.rec,
           link: it.link ?? null,
+          ...(it.captionWords ? { captionSource: it.captionSource, captionWords: it.captionWords } : {}),
           enabled: it.enabled !== false,
           freeze: Boolean(it.freeze),
           speed: typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 ? it.speed : 1,
@@ -1821,7 +1857,9 @@ export async function previewStep({ edit, job, variant, signal }: StepContext): 
       await markDraft(edit.id, variant, (d = { ...d, notes: prevNotes, ...(nextCritique ? { critique: nextCritique } : {}) }));
     }
   }
-  await fileInReview(edit, variant, d.timeline, saidOf(d), job.actor);
+  await fileInReview(edit, variant, d.timeline, saidOf(d), job.actor, {
+    levels: { lufs: audioQc.integratedLufs, peak_dbtp: audioQc.truePeakDbtp, sampled: audioQc.sampled },
+  });
 }
 
 /** How long the joined preview is: a plan's shots one after another (plan-render.ts), else up to the last clip that plays on any track, gaps black. */
@@ -1994,7 +2032,12 @@ export const reviewFileName = (edit: Pick<EditMeta, "name" | "versions">, varian
   return `${edit.name}${tag ? ` ${tag}` : ""}.mp4`;
 };
 
-export async function fileInReview(edit: EditMeta, variant: string, timeline: Timeline, fails: Critique["fails"] = [], by?: string | null, given: { thumb?: string; wave?: string; sprite?: string; local?: string; localDeviceId?: string } = {}): Promise<void> {
+type PreviewFacts = NonNullable<import("../../contracts/editor").ReviewPreview["measured"]>;
+function measuredPreview(p: ProbeSummary, levels?: Partial<PreviewFacts>): PreviewFacts {
+  return { width: p.width, height: p.height, fps: p.fps, duration_s: p.duration, audio: !!p.acodec, ...levels };
+}
+
+export async function fileInReview(edit: EditMeta, variant: string, timeline: Timeline, fails: Critique["fails"] = [], by?: string | null, given: { levels?: Pick<PreviewFacts, "lufs" | "peak_dbtp" | "sampled">; measured?: PreviewFacts; thumb?: string; wave?: string; sprite?: string; local?: string; localDeviceId?: string } = {}): Promise<void> {
   const out = previewFile(edit.id, variant);
   // on a computer: the server files it (work/result.ts), with Review's thumbnail, sprite strip and the library's waveform made here
   if (onComputer.on) {
@@ -2011,6 +2054,7 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
     onComputer.server!.review({
       variant,
       fails,
+      measured: measuredPreview(p, given.levels),
       thumb: path.relative(env.dataDir, thumb),
       wave: path.relative(env.dataDir, wave),
       ...(existsSync(sprite) ? { sprite: path.relative(env.dataDir, sprite) } : {}),
@@ -2032,6 +2076,7 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
     ...markOf(edit.id, variant) };
   // `given`: the thumbnail and waveform made where the preview was rendered (a computer, api/work/result.ts), so Review
   // and the library take them instead of decoding the preview again
+  let measured = given.measured;
   const place = async (dest: string) => {
     await rename(out, dest);
     await rm(previewSigPath(edit.id, variant), { force: true }).catch(() => {});
@@ -2045,6 +2090,7 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
       await writePeaksFromWaveFile(waveOut, path.join(dir, "peaks.json")).catch(() => {});
     } else {
       const p = await probe(dest).catch(() => null);
+      if (p) measured = measuredPreview(p, given.levels);
       if (p) await makeWave(dest, path.join(dir, "wave.json"), !!p.acodec).catch(() => {});
       await writeReviewPeaks(dest, path.join(dir, "peaks.json")).catch(() => {});
     }
@@ -2088,7 +2134,7 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
     const view = draft?.symbolic ? { ...baseView, symbolic: draft.symbolic } : baseView;
     await fileTimelineView(added.meta.id, added.n, `${variant}-${added.n}.view.json`, view);
   }
-  await saveStep(edit.id, "review", { ...filed, [variant]: { assetId: added.meta.id, n: added.n, ...(by ? { by } : {}) } });
+  await saveStep(edit.id, "review", { ...filed, [variant]: { assetId: added.meta.id, n: added.n, ...(measured ? { measured } : {}), ...(by ? { by } : {}) } });
   const pending = draft?.symbolic?.pendingRevision;
   if (pending && pending.assetId === added.meta.id && added.n > pending.fromVersion && pending.commentIds.length > 0) {
     const { answerComments } = await import("../review");

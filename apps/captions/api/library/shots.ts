@@ -294,7 +294,7 @@ async function readAndKeep(db: DatabaseSync, versionId: string, file: string, p:
       ph.push(...(await sheetHashes(chunk.out, chunk.stretches.length, landscape)));
       kept.sheets.push({ segs: chunk.stretches.map((_, k) => chunk.start + k), jpeg: (await readFile(chunk.out)).toString("base64") });
     }
-    storeStretches(db, versionId, found.map((s, i) => ({ ...s, ph: ph[i] })), level, read.cuts ? CUTS_BY_MODEL : null);
+    storeStretches(db, versionId, found.map((s, i) => ({ ...s, ph: ph[i] })), level, read.cuts ? CUTS_BY_MODEL : null, read);
     const json = path.join(dir, "sheets.json");
     await writeFile(json, JSON.stringify(kept));
     const { library_id } = db.prepare("SELECT a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(versionId) as { library_id: string };

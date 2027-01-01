@@ -224,6 +224,8 @@ export type CutState = "replaced" | "updating" | "rejected" | "changes" | "appro
  * poster is its still, href the app page that opens it (/review/<id>?v=<n>). duration in seconds.
  */
 export interface AssistantMedia {
+  /** An answer preview. Times are relative to the playable file. */
+  opening?: { start: number; end: number; libraryId?: string; versionId?: string };
   id: string;
   kind: "video";
   title: string;

@@ -94,10 +94,16 @@ export interface StretchLine {
  * before go (stretches are found again only when the picture is read again); the person's own lines stay. The
  * shots' picture vectors go with them (pictures.ts makes them again from the new sheets).
  */
-export function storeStretches(db: DatabaseSync, versionId: string, found: FoundStretch[], level: LookLevel = "standard", cutsBy: string | null = null): void {
+export function storeStretches(db: DatabaseSync, versionId: string, found: FoundStretch[], level: LookLevel = "standard", cutsBy: string | null = null, read?: { fps: number; step: Float32Array }): void {
   db.exec("BEGIN");
   try {
     db.prepare("DELETE FROM stretches WHERE version_id = ? AND source = 'ai'").run(versionId);
+    db.prepare("DELETE FROM picture_motion WHERE version_id = ?").run(versionId);
+    if (read?.step.length) {
+      // One byte per frame, in grey levels. No extra decode or original transfer.
+      db.prepare("INSERT INTO picture_motion(version_id, fps, changes) VALUES (?, ?, ?)")
+        .run(versionId, read.fps, Uint8Array.from(read.step, d => Math.min(255, Math.round(d * 255))));
+    }
     db.prepare("UPDATE asset_versions SET look_level = ?, cuts_by = ? WHERE id = ?").run(level === "standard" ? null : level, cutsBy, versionId);
     db.prepare("DELETE FROM pictures WHERE version_id = ? AND seg >= 0").run(versionId);
     const add = db.prepare("INSERT INTO stretches (version_id, seg, a, b, motion, ph, quality, flaws, camera, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ai', ?)");
@@ -182,10 +188,37 @@ export function takeSignal(db: DatabaseSync, versionId: string, duration: number
   const cuts = x.one && x.many ? cutsFromModel(x.one, x.many, x.fps) : undefined;
   const read = { fps: x.fps, step: Float32Array.from(x.step), cut: Float32Array.from(x.cut), lag: Float32Array.from(x.lag), ...(cuts ? { cuts } : {}) };
   const found = shotsOf(read, duration || x.step.length / x.fps, level);
-  storeStretches(db, versionId, found, level, cuts ? CUTS_BY_MODEL : null);
+  storeStretches(db, versionId, found, level, cuts ? CUTS_BY_MODEL : null, read);
   return found.map((s, seg) => ({ seg, a: s.a, b: s.b, motion: s.motion }));
 }
 
 /** The level a version's stored stretches were found at (storeStretches). */
 export const stretchLevelOf = (db: DatabaseSync, versionId: string): LookLevel =>
   ((db.prepare("SELECT look_level FROM asset_versions WHERE id = ?").get(versionId) as { look_level: LookLevel | null } | undefined)?.look_level ?? "standard");
+
+export function pauseMotion(db: DatabaseSync, id: string) {
+  const trace = db.prepare("SELECT fps, changes FROM picture_motion WHERE version_id = ?").get(id) as
+    { fps: number; changes: Uint8Array } | undefined;
+  const shots = stretchesOf(db, id);
+  return (from: number, to: number) => {
+    const spans = shots.filter(s => s.a < to && s.b > from);
+    let covered = from, maximum = 0;
+    for (const s of spans) {
+      if (s.a <= covered) covered = Math.max(covered, s.b);
+      maximum = Math.max(maximum, s.motion);
+    }
+    // A final shot can span the rest of the file even if the picture read ended early.
+    const measured = !trace || to * trace.fps <= trace.changes.length + 1e-8;
+    const motion = measured && from < to && covered >= to ? maximum : null;
+    let peak_delta: number | null = null;
+    if (trace) {
+      const first = Math.max(1, Math.ceil(from * trace.fps - 1e-8));
+      const stop = Math.ceil(to * trace.fps - 1e-8);
+      if (first < stop && stop <= trace.changes.length) {
+        peak_delta = 0;
+        for (let i = first; i < stop; i++) peak_delta = Math.max(peak_delta, trace.changes[i]!);
+      }
+    }
+    return { peak_delta, motion_fps: trace?.fps, motion, shots: spans.map(({ a, b, motion }) => ({ a, b, motion })) };
+  };
+}

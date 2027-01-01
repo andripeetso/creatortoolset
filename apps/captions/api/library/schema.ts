@@ -1077,4 +1077,9 @@ export const MIGRATIONS: string[] = [
      owner TEXT NOT NULL, workspace TEXT NOT NULL, account TEXT NOT NULL, media TEXT NOT NULL,
      PRIMARY KEY(owner,workspace,account,media)
    );`,
+  // Keep the picture reader's frame differences so a pause can be measured inside a long take.
+  `CREATE TABLE picture_motion (
+     version_id TEXT PRIMARY KEY REFERENCES asset_versions(id) ON DELETE CASCADE,
+     fps REAL NOT NULL, changes BLOB NOT NULL
+   );`,
 ];

@@ -21,7 +21,7 @@ import { readBalanceSync, score } from "../lib/balance";
 import { DEFAULT_WEIGHT } from "../../contracts/providers";
 import { FILE_DATE } from "../library/shoots";
 import { assetRef, canSee } from "../library/sources";
-import { stretchesOf } from "../library/stretches";
+import { pauseMotion, stretchesOf } from "../library/stretches";
 import { segmentsOf, wordsOf } from "../library/transcribe";
 import { inReview } from "../library/trash";
 import { asTurn } from "../library/turn";
@@ -51,7 +51,7 @@ const NOT_FINALS = "Finals is not a Media Library folder: a finished video goes 
 const LOCAL_ONLY = "This link opens only on this computer and its network. For other people the server needs an address on the internet (PUBLIC_ORIGIN: the name of a tunnel that points at it).";
 
 /** The account's libraries in the current workspace, as GET /api/library returns them. */
-const workspaceLibraries = async (ctx: ToolContext): Promise<string[]> => {
+const workspaceLibraries = async (ctx: Pick<ToolContext, "json">): Promise<string[]> => {
   const libs = (await ctx.json<{ libraries: Array<{ id: string }> }>("/api/library")).libraries.map((l) => l.id);
   if (!libs.length) throw new ToolError("This account has no Media Library yet.");
   return libs;
@@ -200,7 +200,7 @@ function resolveVersionToAsset(libraryId: string, versionId: string): string | n
 }
 
 
-async function inspectableVersions(ctx: ToolContext, versionIds: string[]) {
+export async function inspectableVersions(ctx: Pick<ToolContext, "json" | "user">, versionIds: string[]) {
   const allowedLibs = new Set(await workspaceLibraries(ctx));
   const db = libraryDb();
   const rows = db
@@ -342,6 +342,7 @@ export const libraryTools: ToolModule = {
         properties: {
           version_ids: { type: "array", items: str, minItems: 1, maxItems: INSPECT_MAX_IDS },
           ranges: { type: "array", items: { type: "object", properties: { in_s: { type: "number", minimum: 0 }, out_s: { type: "number", exclusiveMinimum: 0 } }, required: ["in_s", "out_s"] }, description: "One source range per take in order. Omit for whole recordings. Assumes normal playback speed." },
+          motion: { type: "boolean", description: "Include visual activity during each pause. peak_delta measures the greatest frame-to-frame mean grey change (0–255). motion gives the maximum relative average of overlapping shots (0–1). Null means missing coverage." },
           audition: { type: "boolean", description: "Return MP3s from the specified source ranges as separate audio blocks, in order. Include context in the ranges. No gain or padding applied. 30 seconds per page." },
           audition_offset_s: { type: "number", minimum: 0, description: "Resume the same ranges at next_audition_offset_s." },
           padding_s: { type: "array", items: { type: "number" }, description: "Extra seconds between takes. Negative for overlap. Default zero." },
@@ -533,9 +534,11 @@ export const libraryTools: ToolModule = {
         throw new ToolError("Give a non-negative target_s.");
       const difference = (gap: number | null) => target === undefined || gap == null ? {} : { over_target_s: Math.round((gap - target) * 1000) / 1000 };
       const { visible, db } = await inspectableVersions(ctx, [...new Set<string>(ids)]);
+      const motion = new Map<string, ReturnType<typeof pauseMotion>>();
       const takes: ReturnType<typeof voiceTiming>[] = ids.map(() => null);
       for (const r of visible) {
         const id = r.version_id;
+        if (a.motion === true && r.kind === "video") motion.set(id, pauseMotion(db, id));
         const wave = await storedVoiceWave(id);
         const words = wordsOf(db, id), segments = segmentsOf(db, id);
         const duration = parseProbeMeta(r.probe, { kind: r.kind, fileSizeBytes: r.bytes })?.durationS;
@@ -548,7 +551,7 @@ export const libraryTools: ToolModule = {
         ...(target === undefined ? {} : { target_s: target }),
         takes: takes.map((timing, i) => ({
           version_id: ids[i], ...(ranges ? { range: ranges[i] } : {}),
-          ...(timing ? { ...timing, pauses: timing.pauses.map(g => ({ ...g, ...difference(g.duration_s) })) } : { unavailable: true }),
+          ...(timing ? { ...timing, pauses: timing.pauses.map(g => ({ ...g, ...difference(g.duration_s), ...motion.get(ids[i])?.(g.start_s, g.end_s) })) } : { unavailable: true }),
         })),
         joins: joinTimings(takes, padding, minimum).map(j => ({ ...j, ...difference(j.total_s) })),
         note: "Listen at these points before changing the cut. Waveform estimates use quiet peaks near -41 dBFS. Words and segments only estimate gaps in speech. Unavailable means missing access, timing or audible signal. For missing waveforms, run voice_prepare with those version_ids and check again after processing. Pause times are in the source file. Handles reflect the selected range. cuts_into_sound marks a range that starts or ends while the voice is sounding, within resolution_s. Move that edge into the nearest quiet unless the two takes run on. A negative join means speech may overlap. Check intentional holds against the actual edit.",

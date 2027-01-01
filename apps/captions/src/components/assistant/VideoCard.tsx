@@ -9,6 +9,7 @@ import { useChatMode, washTo } from "@/lib/chat-mode";
 import type { MaterializeTarget } from "@/lib/materialize";
 import { undoable } from "@/lib/undo";
 import { useFeedback } from "@/lib/review-feedback";
+import { Openings } from "./Openings";
 import { FeedbackComments } from "./FeedbackComments";
 
 type Cut = NonNullable<AssistantMedia["cut"]>;
@@ -600,6 +601,7 @@ export function VideoCards({ media }: { media?: AssistantMedia[] }) {
   const pageHidden = useChatMode((s) => s.on && (s.bare || !s.page));
   const current = useFeedback((s) => s.current);
   if (!media?.length) return null;
+  const openings = media.filter(v => v.opening);
   const openHref = (href: string) => {
     const cm = useChatMode.getState();
     if (cm.on && (!cm.page || cm.bare)) washTo({ page: true, bare: false });
@@ -613,7 +615,8 @@ export function VideoCards({ media }: { media?: AssistantMedia[] }) {
   };
   return (
     <ul className="my-1.5 space-y-2">
-      {media.map((v) => {
+      {openings.length > 0 && <Openings clips={openings} />}
+      {media.filter(v => !v.opening).map((v) => {
         if (v.cut) return <CutCard key={v.id} media={v} open={open} openHref={openHref} pathname={pathname} search={search} pageHidden={pageHidden} />;
         const stage: Stage = pageHidden
           ? null

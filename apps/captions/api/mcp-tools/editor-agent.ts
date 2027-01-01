@@ -1,6 +1,7 @@
 import { cleanEdits, cleanKeys, diagnoseEditField, isEdgeCrop, type ItemEdit, type TimelineItem, type TimelineView } from "../../contracts/edit-timeline";
 import { trackIdsOf, type Draft, type DraftHistoryEntry, type Edit, type EditFeedback, type Item, type LineTakes, type Timeline } from "../../contracts/editor";
 import { decodeSoundMap, fetchSoundMap, formatAudioClipTag, summarizeTimelineSound } from "../editor/audio-view";
+import { prepareShort, shortSchema } from "./short";
 import { coverageOfPlan, coverageTool } from "./editor-coverage";
 import { timelineReplays } from "../editor/picture-use";
 import { localDelivery, reviewHelp, reviewScript, reviewSource } from "../editor/local-review";
@@ -475,6 +476,7 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
     }
   }
   const p = e.previews?.[draft];
+  if (p?.measured) out.push(`Measured Review version ${p.n}: ${JSON.stringify(p.measured)}`);
   if (p) {
     type RawReviewComment = {
       id: string;
@@ -652,7 +654,7 @@ export const editorAgentTools: ToolModule = {
     {
       name: "timeline_compose",
       description:
-        "Compose or replace a version's full multi-track timeline directly from Media Library clips across V1..V9 and A1..A9 (video, still images, audio, voiceover, music, SFX) with full per-clip properties (rec, in, len, speed, zoom, pan, tilt, rot, opacity, crop, keys, fade_in, fade_out, trans, gain_db/gainDb, flip, freeze, link). keys animates video props (zoom, pan, tilt, rot, opacity) or audio gain_db as [srcFrame, value, ease?] tuples or clip-relative { p: 0..1, v, ease? } / { t_s, v, ease? } objects (ease: 'ease'|'linear'|'hold', default 'ease'). rec and len count the timeline's frames; a clip's start in its file is in_s in seconds, or in counted in that file's own frames, which is not the timeline's rate (a sound file counts 30 a second), so give in_s when a start comes from another file or from seconds. A clip that starts past the end of its file is refused. Missing workspace Media Library sources referenced by clip src are auto-resolved and durations/overlaps/fades are repaired deterministically. Works on empty timelines and direct-mode edits. Pass render: false to stage before editor_render.",
+        "Use short for a one-call captioned cut with optional motion-aware pause removal, restore_pause for a single join, or compose or replace a version's full multi-track timeline directly from Media Library clips across V1..V9 and A1..A9 (video, still images, audio, voiceover, music, SFX) with full per-clip properties (rec, in, len, speed, zoom, pan, tilt, rot, opacity, crop, keys, fade_in, fade_out, trans, gain_db/gainDb, flip, freeze, link). keys animates video props (zoom, pan, tilt, rot, opacity) or audio gain_db as [srcFrame, value, ease?] tuples or clip-relative { p: 0..1, v, ease? } / { t_s, v, ease? } objects (ease: 'ease'|'linear'|'hold', default 'ease'). rec and len count the timeline's frames; a clip's start in its file is in_s in seconds, or in counted in that file's own frames, which is not the timeline's rate (a sound file counts 30 a second), so give in_s when a start comes from another file or from seconds. A clip that starts past the end of its file is refused. Missing workspace Media Library sources referenced by clip src are auto-resolved and durations/overlaps/fades are repaired deterministically. Works on empty timelines and direct-mode edits. Pass render: false to stage before editor_render.",
       inputSchema: {
         type: "object",
         properties: {
@@ -669,6 +671,12 @@ export const editorAgentTools: ToolModule = {
           sources: { type: "object", description: "Optional source metadata overrides; workspace library sources referenced by clip src are auto-resolved" },
           markers: { type: "array", items: { type: "object" }, description: "Optional timeline markers" },
           timeline: { type: "object", description: "Optional full timeline object (alternative to top-level tracks/width/height/fps)" },
+          short: shortSchema,
+          restore_pause: {
+            type: "object", required: ["src", "next_in"],
+            description: "Restore one source gap at a V1 join with a linked ripple trim. Pass the restore_pause returned by short, or give src and next_in (right clip source frame). Optional rec disambiguates repeated uses at a timeline frame.",
+            properties: { src: str, next_in: { type: "integer" }, prev_out: { type: "number", description: "Expected left source end in source frames, possibly fractional at mixed frame rates. Omit for a manual restore of the current gap." }, rec: { type: "integer" } },
+          },
           replacements: {
             type: "array", description: "Instead of tracks, replace only the named clips, e.g. a placeholder with a custom render. rec is the timeline start frame, expected_src is the current source key, src the new Media Library version, in its source frame (default 0). Preserves duration, transforms and other tracks. Include linked audio separately if it should change.",
             items: { type: "object", properties: { track: str, rec: { type: "integer" }, expected_src: str, src: str, in: { type: "integer", minimum: 0 } }, required: ["track", "rec", "expected_src", "src"] },
@@ -676,7 +684,6 @@ export const editorAgentTools: ToolModule = {
           render: renderOpt,
           stage: stageArg,
         },
-        required: ["edit"],
       },
     },
     {
@@ -1191,6 +1198,18 @@ export const editorAgentTools: ToolModule = {
     },
 
     timeline_compose: async (a, ctx) => {
+      const restoring = a.restore_pause !== undefined;
+      if ((a.short !== undefined || restoring) && (a.tracks || a.timeline || a.sources || a.markers || a.replacements ||
+          (restoring && (a.short !== undefined || a.width || a.height || a.fps || a.name))))
+        throw new ToolError("Give short, restore_pause or a timeline separately.");
+      const short = a.short !== undefined ? await prepareShort(a, ctx) : undefined;
+      if (short?.planOnly) return { ...short.timeline, ...short.report, saved: false, queued: false };
+      if (short) {
+        if (!a.edit && a.version && a.version !== "v1") throw new ToolError("A new edit starts at v1.");
+        const id = a.edit || (await ctx.json<{ id: string }>("/api/editor", "POST",
+          { mode: "direct", sources: [short.id], name: a.name || short.title })).id;
+        a = { ...a, edit: id, ...short.timeline };
+      }
       const path = pathOf(a.edit);
       const e = await ctx.json<Edit>(path);
       const draft = a.version ? versionOf(a.version) : (e.drafts.at(-1) ?? "v1");
@@ -1200,7 +1219,7 @@ export const editorAgentTools: ToolModule = {
       const replacing = a.replacements !== undefined;
       if (replacing && (a.tracks || a.timeline || a.sources || a.markers || a.width || a.height || a.fps || a.name))
         throw new ToolError("Pass replacements separately from a new timeline.");
-      if (!replacing && (!tracks || typeof tracks !== "object" || Array.isArray(tracks))) {
+      if (!restoring && !replacing && (!tracks || typeof tracks !== "object" || Array.isArray(tracks))) {
         throw new ToolError("Give tracks (an object mapping V1..V9 / A1..A9 to clip lists) or timeline with tracks.");
       }
       const tlPayload: Args = {
@@ -1216,7 +1235,7 @@ export const editorAgentTools: ToolModule = {
       const beforeDraft = await ctx.json<Draft & { rev?: number }>(draftOf(path, draft));
       const render = a.render !== false;
       const made = await ctx.json<Args>(`${draftOf(path, draft)}/timeline`, "PUT", {
-        ...(replacing ? { replacements: a.replacements } : { compose: true, timeline: tlPayload }),
+        ...(restoring ? { restorePause: a.restore_pause } : replacing ? { replacements: a.replacements } : { compose: true, timeline: tlPayload }),
         baseRev: beforeDraft.rev,
         ...(!render ? { render: false } : {}),
         ...(typeof a.stage === "boolean" ? { stage: a.stage } : {}),
@@ -1244,6 +1263,8 @@ export const editorAgentTools: ToolModule = {
         fps: after.fps,
         duration_s: round2(durFrames / (after.fps || 25)),
         tracks: trackCounts,
+        ...(short ? { short: short.report } : {}),
+        ...(restoring ? { restored: a.restore_pause } : {}),
         changed,
         queued,
         ...(!queued ? { staged: true } : {}),
@@ -1254,6 +1275,8 @@ export const editorAgentTools: ToolModule = {
           ? "Timeline saved. Process and ingest the remaining local clips in the Editor before rendering."
           : !queued
           ? "Timeline composed and staged without rendering; call editor_render when ready."
+          : short || restoring
+            ? "Queued for Review. The timeline duration is a plan. Render measurements appear with the filed version in editor_view."
           : directorOff
             ? "Timeline composed and queued for rendering to Review."
             : "Timeline composed and queued for rendering to Review. Inspect with editor_look after rendering. The chat resumes automatically when it finishes — end your reply rather than waiting or polling.",
@@ -2185,7 +2208,9 @@ export const editorAgentTools: ToolModule = {
       // a cut's card ends when its version is filed, fails or stops (ended.ts), so it names the version it makes
       return {
         card: { ...card("cut", detail), id: `cut:${id}:${draft}${jobSuffix}`, href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, "") || `/editor/${id}` },
-        ...withResume(`The new cut of ${draft} is filed in Review. Inspect it with editor_look (and editor_critique if needed), fix any remaining issues with editor_patch, and report what changed.`),
+        ...withResume(r.short || r.restored
+          ? `The new cut of ${draft} is in Review. The measurements describe the rendered file. Use the brief and the actual footage to judge the edit.`
+          : `The new cut of ${draft} is filed in Review. Inspect it with editor_look (and editor_critique if needed), fix any remaining issues with editor_patch, and report what changed.`),
       };
     }
     if (name === "card_make" && r.cards && r.staged !== true && r.draft) {

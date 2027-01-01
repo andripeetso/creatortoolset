@@ -51,7 +51,7 @@ import { one } from "./mcp-tools/editor-styles";
 import type { AnimationStylesView, EditingStylesView } from "../contracts/editor-styles";
 import { socialTools } from "./mcp-tools/social";
 import { finalsTools } from "./mcp-tools/finals";
-import { libraryTools } from "./mcp-tools/library";
+import { inspectableVersions, libraryTools } from "./mcp-tools/library";
 import { ANIMATOR_TOOLS } from "./mcp-tools/animator";
 import { animatorEngineStatus } from "./animator-relay";
 import { NLE_TOOLS } from "./mcp-tools/nle";
@@ -479,7 +479,13 @@ const ASSISTANT_DEFS = [
   {
     name: "offer_choices",
     description: "Put 2 to 4 short answers under your reply as buttons, for a question the user answers in one tap (\"Start with my usual setup\" / \"Change the setup\"). A press sends that answer as their next message. Ask the question in your reply too.",
-    inputSchema: { type: "object", properties: { choices: { type: "array", items: str } }, required: ["choices"] },
+    inputSchema: { type: "object", properties: {
+      choices: { type: "array", items: str },
+      openings: {
+        type: "array", description: "Optional playable hooks in choice order. Give library version_id with in_s and out_s, or edit, version and ready editor_render range artifact. Extra answers can be plain text.",
+        items: { type: "object", properties: { version_id: str, in_s: { type: "number" }, out_s: { type: "number" }, edit: str, version: str, artifact: str } },
+      },
+    }, required: ["choices"] },
   },
   {
     name: "ask_folder",
@@ -1763,10 +1769,43 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       return { status: "shown" };
     },
     offer_choices: async (a) => {
-      const choices = (Array.isArray(a.choices) ? a.choices : []).map((x) => String(x).replace(/\s+/g, " ").trim().slice(0, 60)).filter(Boolean);
+      const labels = (Array.isArray(a.choices) ? a.choices : []).map((x) => String(x).replace(/\s+/g, " ").trim().slice(0, 60));
+      const choices = labels.filter(Boolean);
       if (choices.length < 2 || choices.length > 4) throw new ToolError("Give 2 to 4 short answers.");
       const turn = jobTurn(auth.get("authorization") ?? undefined);
-      if (turn) noteChoices(user.username, turn, [...new Set(choices)]);
+      const openings: AssistantMedia[] = [];
+      if (a.openings !== undefined) {
+        someoneThere();
+        if (!turn || !Array.isArray(a.openings) || a.openings.some((_, i) => !labels[i]) || new Set(choices).size !== choices.length)
+          throw new ToolError("Pair each opening with a distinct answer in a live conversation.");
+        const ids = [...new Set<string>(a.openings.flatMap(o => typeof o?.version_id === "string" ? [o.version_id] : []))];
+        const rows = ids.length ? (await inspectableVersions({ user, json }, ids)).visible : [];
+        const byId = new Map(rows.map(row => [row.version_id, row]));
+        for (const [i, o] of a.openings.entries()) {
+          const title = labels[i]!;
+          if (typeof o?.version_id === "string") {
+            const row = byId.get(o.version_id);
+            const duration = row && parseProbeMeta(row.probe)?.durationS;
+            const start = o.in_s, end = o.out_s;
+            if (!duration || row.kind !== "video" || !Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start || end > duration)
+              throw new ToolError("Choose a playable range inside a library video you can access.");
+            const id = encodeURIComponent(row.version_id);
+            openings.push({ kind: "video", id: `opening:${i}:${id}:${start}:${end}`, title, src: `/api/library/media/${id}/play`,
+              href: `/library?library=${encodeURIComponent(row.library_id)}&asset=${encodeURIComponent(row.asset_id)}`, duration: end - start,
+              opening: { libraryId: row.library_id, versionId: row.version_id, start, end } });
+          } else {
+            if (!/^[\w-]+$/.test(o?.edit ?? "") || !/^[vms]\d+$/.test(o?.version ?? "") || !/^[a-f0-9-]{36}$/.test(o?.artifact ?? ""))
+              throw new ToolError("Give an opening's version_id and range or its edit, version and range artifact.");
+            const path = `/api/editor/${o.edit}/drafts/${o.version}/range-preview/${o.artifact}`;
+            const preview = await json<{ coverage?: { frames: number; fps: number } }>(path);
+            if (!preview.coverage) throw new ToolError("This range preview is not ready yet.");
+            const duration = preview.coverage.frames / preview.coverage.fps;
+            openings.push({ kind: "video", id: `opening:${i}:${o.artifact}`, title, src: path + "/video", href: `/editor/${o.edit}/${o.version}`,
+              duration, opening: { start: 0, end: duration } });
+          }
+        }
+      }
+      if (turn) noteChoices(user.username, turn, [...new Set(choices)], openings);
       return { status: "shown", note: "The buttons are under your reply: end the reply and wait for the answer." };
     },
     report_bug: async (a) => {

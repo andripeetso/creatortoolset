@@ -1141,9 +1141,11 @@ export function presentEditPlan(username: string, turn: string, args: Record<str
 }
 
 /** Answers the reply offers as buttons (offer_choices, mcp.ts): the newest offer replaces an earlier one. */
-export function noteChoices(username: string, turn: string, choices: string[]): void {
+export function noteChoices(username: string, turn: string, choices: string[], openings: AssistantMedia[] = []): void {
   const m = messageOf(username, turn);
   if (m?.status !== "thinking") return;
+  const other = (m.media ?? []).filter(v => !v.opening);
+  if (openings.length || m.media?.some(v => v.opening)) m.media = [...other, ...openings];
   m.choices = choices;
   saveSoon(username, turn);
 }
@@ -2299,7 +2301,9 @@ const cutStatus = (cut: Cut): string => {
 
 /** Ready cuts shown on an earlier message, with their live Review/Editor state. */
 const cuts = (m: AssistantMessage) =>
-  (m.media ?? []).flatMap((v) => (v.cut ? [`[cut: ${v.title} → ${v.href} (${cutStatus(v.cut)})]`] : []));
+  (m.media ?? []).flatMap((v) => v.opening
+    ? [`[opening ${JSON.stringify(v.title)}: ${v.opening.versionId ?? v.src}, ${v.opening.start}–${v.opening.end}s]`]
+    : (v.cut ? [`[cut: ${v.title} → ${v.href} (${cutStatus(v.cut)})]`] : []));
 
 /** An earlier message's pictures: where the Mac's folder keeps them, or that they are not with this turn (names only). */
 const pictures = (username: string, m: AssistantMessage, folder: boolean): string => {

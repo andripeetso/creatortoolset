@@ -139,7 +139,10 @@ export function runEnded(job: JobRow): void {
         (willDirect
           ? `${cutName(edit, variant)} of “${edit.name}” is in Review — running Director's pass now to polish it against your brief.`
           : `${cutName(edit, variant)} of “${edit.name}” is in Review.`) + (withIt ? ` ${withIt}` : ""),
-      ...(withIt ? { resumeNote: `IMPORTANT — ${withIt}` } : {}),
+      ...(withIt || at?.measured ? { resumeNote: [
+        withIt && `IMPORTANT — ${withIt}`,
+        at?.measured && `Measured Review version ${at.n}: ${JSON.stringify(at.measured)}`,
+      ].filter(Boolean).join("\n") } : {}),
       media: cutsOf(edit, [variant]),
     };
     const filedBy = new Set<string>();

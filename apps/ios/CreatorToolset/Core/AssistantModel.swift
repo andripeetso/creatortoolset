@@ -143,6 +143,11 @@ struct AssistantWork: Decodable, Equatable, Identifiable {
 
 /// A video shown in the chat: `src` plays it with the sign-in, `href` is the page that opens it.
 struct AssistantMedia: Decodable, Equatable, Identifiable {
+    struct Opening: Decodable, Equatable {
+        var start: Double
+        var end: Double
+    }
+    var opening: Opening?
     var id: String
     var title: String
     var src: String

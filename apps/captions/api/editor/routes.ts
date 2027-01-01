@@ -69,6 +69,7 @@ import { edlTracks, toEdl } from "./edl";
 import { formatOf, fromSentBack, SentBackRefused, sentBackSummary } from "./sent-back";
 import { importTimeline, MAX_TIMELINE_BYTES, TimelineError, timelineSources } from "../../contracts/timeline-import";
 import { handCheck, refusal } from "../../src/lib/nle/check";
+import { restorePause } from "./restore-pause";
 import { fromNle, toNle } from "../../src/lib/nle/draft";
 import type { NleItem, NleTimeline } from "../../src/lib/nle/model";
 import { critiqueVideoFile } from "./critique";
@@ -2347,13 +2348,15 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
   const expected = parseExpectedRev(c, b);
   if (expected.invalid) return c.json({ error: "baseRev / If-Match must be a non-negative revision", code: "invalid" }, 400);
   const compose = b.compose === true;
+  const restoring = b.restorePause !== undefined;
   const replacing = b.replacements !== undefined;
   const render = b.render !== false;
   const bad = (error: string, code: "invalid" | "conflict" = "invalid") => c.json({ error, code }, code === "invalid" ? 400 : 409);
   const rawTl = b.timeline as NleTimeline | undefined;
   if (replacing && (!Array.isArray(b.replacements) || !b.replacements.length || rawTl || compose))
     return bad("Give replacements alone or a whole timeline.");
-  if (!replacing && !compose && (!rawTl || typeof rawTl !== "object" || typeof rawTl.tracks !== "object" || typeof rawTl.sources !== "object" || typeof rawTl.timeline !== "object")) {
+  if (restoring && (replacing || rawTl || compose)) return bad("Give restorePause alone.");
+  if (!restoring && !replacing && !compose && (!rawTl || typeof rawTl !== "object" || typeof rawTl.tracks !== "object" || typeof rawTl.sources !== "object" || typeof rawTl.timeline !== "object")) {
     return bad("timeline is the editor's whole timeline");
   }
   return withVersionLock(`${r.e.id}:${name}`, async () => {
@@ -2370,7 +2373,9 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
     }
     cancelPendingMaterialize(r.e.id, name);
     if (hasBlockingJob(r.e.id, name)) return bad("This version is still being made", "conflict");
-    const nle = replacing ? toNle(d.timeline) : compose ? normalizeComposeInput(b.timeline, d.timeline) : rawTl;
+    let restoreError = "No matching source gap could be restored. Check the join and locked tracks.";
+    const nle = restoring ? restorePause(toNle(d.timeline), b.restorePause, message => { restoreError = message; }) : replacing ? toNle(d.timeline) : compose ? normalizeComposeInput(b.timeline, d.timeline) : rawTl;
+    if (restoring && !nle) return bad(restoreError, "conflict");
     if (!nle) return bad("timeline must be an object with tracks");
     const swaps = new Map<NleItem, { src: string; start: number }>();
     if (replacing) {
@@ -2544,7 +2549,7 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
     // a draft keeps its five base tracks, whatever the editor sent
     for (const t of TRACKS) timeline.tracks[t] ??= { name: compose ? defaultTrackName(t) : t, items: [] };
     try {
-      await saveCutDraft(c, r, name, d, timeline, replacing ? "on the timeline: replaced clip sources" : compose ? "on the timeline: composed timeline" : "on the timeline: the whole timeline saved", expected.rev);
+      await saveCutDraft(c, r, name, d, timeline, restoring ? "on the timeline: restored a pause" : replacing ? "on the timeline: replaced clip sources" : compose ? "on the timeline: composed timeline" : "on the timeline: the whole timeline saved", expected.rev);
     } catch (err) {
       if (err instanceof VersionConflictError) return versionConflict(c, err);
       throw err;

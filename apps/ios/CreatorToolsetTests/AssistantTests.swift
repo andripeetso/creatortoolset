@@ -19,6 +19,14 @@ final class AssistantTests: XCTestCase {
         try JSONDecoder().decode(AssistantView.self, from: Data(json.utf8))
     }
 
+    func testOpeningKeepsItsSourceTimes() throws {
+        let data = #"{"id":"first","title":"Jump","src":"/api/library/media/take/play","href":"/library","opening":{"start":2.25,"end":4.5}}"#
+        let clip = try JSONDecoder().decode(AssistantMedia.self, from: Data(data.utf8))
+        XCTAssertEqual(clip.opening?.start, 2.25)
+        XCTAssertEqual(clip.opening?.end, 4.5)
+        XCTAssertNil(clip.cut)
+    }
+
     func testTheServersConversationReads() throws {
         let view = try view(Self.seeded)
         XCTAssertTrue(view.connected)

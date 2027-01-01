@@ -165,6 +165,29 @@ describe("AI Editor preview", () => {
   }, 60_000);
 
 
+  it("burns literal source words only during their linked voice clip", async () => {
+    const t = timeline();
+    t.tracks.V1.items[1]!.zoom = 1;
+    t.tracks.V1.items[1]!.tilt = 0;
+    t.tracks.A1.items[1]!.captionWords = [{ w: "Move 100%!", s: 0.42, e: 0.68 }];
+    const out = path.join(dir, "captions.mp4");
+    await renderPreview(t, { ver_a: fixture }, out);
+    const white = (n: number) => frame(out, n).subarray(360 * 460, 360 * 535).filter(px => px > 210).length;
+    expect(white(20)).toBeGreaterThan(white(5) + 100);
+    expect(Math.abs(white(29) - white(14))).toBeLessThan(100);
+  }, 60_000);
+
+  it("renders a caption graph larger than a Linux command argument", async () => {
+    const t = timeline();
+    // Pack a long talk's worth of separate cues into a short fixture to keep the render cheap.
+    t.tracks.A1.items[0]!.captionWords = Array.from({ length: 500 }, (_, i) => ({
+      w: "Demonstration.", s: 10 / 30 + i / 1000, e: 10 / 30 + (i + 1) / 1000,
+    }));
+    const out = path.join(dir, "many-captions.mp4");
+    await renderPreview(t, { ver_a: fixture }, out);
+    expect(Number(ffprobe(out, "-select_streams", "v:0", "-show_entries", "stream=nb_frames", "-of", "csv=p=0"))).toBe(30);
+  }, 60_000);
+
   it("renders as long as the timeline to the frame, and a punched-in shot differs from the same frames wide", async () => {
     const out = path.join(dir, "render.mp4");
     await renderPreview(timeline(), { ver_a: fixture }, out);
@@ -363,6 +386,8 @@ describe("AI Editor preview", () => {
       { kind: "file", state: "done", error: null },
     ]);
     const filed = readStep(e.id, "review")!.v1!;
+    expect(filed.measured).toMatchObject({ width: 360, height: 640, fps: 30, audio: true, lufs: expect.any(Number) });
+    expect(filed.measured!.duration_s).toBeCloseTo(1, 1);
     const m = (await readMeta(filed.assetId))!;
     // an edit with one version: the video is named for the edit, with no "v1" to read as a version number
     expect(m).toMatchObject({ owner: "mem-a", name: "Hook" });
@@ -378,7 +403,7 @@ describe("AI Editor preview", () => {
     await run();
     const again = (await readMeta(filed.assetId))!;
     expect(again.approval.status).toBe("needs_review");
-    expect(readStep(e.id, "review")!.v1).toEqual({ assetId: filed.assetId, n: 2, by: "mem-a" });
+    expect(readStep(e.id, "review")!.v1).toEqual({ assetId: filed.assetId, n: 2, by: "mem-a", measured: filed.measured });
     expect(again.versions.map((v) => v.n)).toEqual([1, 2]);
 
     // each version is marked as this draft's, has the draft's timeline under its player, and keeps the timeline it was rendered from
