@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import type { CalendarPost } from "@contracts/social";
-import { calendarKind, facebookStatus, fillSlots, mergeHistory, trialDetails, trialRates, usualTimes } from "./planning";
+import { calendarKind, trialReleases, fillSlots, mergeHistory, trialDetails, trialRates, usualTimes } from "./planning";
 
 const at = (day: string) => +new Date("2032-" + day);
 const post = (day: string, account = "ig", state: CalendarPost["state"] = "scheduled"): CalendarPost => ({
@@ -65,9 +65,18 @@ it("only enriches published trials from the same account and keeps missing check
   const imported = { ...trial, account: "other", instagram: { kind: "Released trial" as const },
     trialStatus: { released: true, crossposted: false } };
   const [local] = mergeHistory([trial], [imported]);
-  expect(trialDetails(local!)).toEqual(["Public on Instagram · Unknown", "Shared to Facebook through Instagram · Unknown"]);
+  expect(trialDetails(local!)).toEqual(["Instagram release unknown", "Facebook via Instagram · Unknown"]);
   const [released] = mergeHistory([trial], [{ ...imported, account: "ig" }]);
   expect(calendarKind(released!)).toBe("Public");
-  expect(facebookStatus(released!)).toBe("FB via IG · No");
+  expect(trialDetails(released!)).toEqual(["Public on Instagram", "Not shared to Facebook through Instagram"]);
   expect(mergeHistory([{ ...trial, state: "scheduled" }], [])[0]?.trialStatus).toBeUndefined();
+});
+
+it("keeps a likely trial distinct from a confirmed release when Facebook sharing is unknown", () => {
+  const imported = { ...post("01-30T08:00", "ig", "done"), instagram: { kind: "Likely trial" as const },
+    trialStatus: { released: false } };
+  expect(trialReleases(imported)).toMatchObject([
+    { platform: "instagram", label: "Likely trial", active: false },
+    { platform: "facebook", label: "Unknown", active: undefined },
+  ]);
 });

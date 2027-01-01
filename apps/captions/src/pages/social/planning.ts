@@ -12,13 +12,28 @@ export const withRelease = (post: CalendarPost, released?: boolean): CalendarPos
 export const calendarKind = (p: CalendarPost) =>
   p.trialStatus?.released ? "Public" : p.instagram?.kind ?? (p.trial ? "Trial" : p.platform === "instagram" ? "Regular Reel" : "");
 
-const answer = (value?: boolean) => value === undefined ? "Unknown" : value ? "Yes" : "No";
-export const facebookStatus = (p: CalendarPost) =>
-  p.trialStatus ? "FB via IG · " + answer(p.trialStatus.crossposted) : "";
-export const trialDetails = (p: CalendarPost) => p.trialStatus ? [
-  "Public on Instagram · " + answer(p.trialStatus.released),
-  "Shared to Facebook through Instagram · " + answer(p.trialStatus.crossposted),
-] : [];
+export function trialReleases(p: CalendarPost) {
+  if (!p.trialStatus) return [];
+  const { released, crossposted } = p.trialStatus;
+  const trial = p.instagram?.kind === "Likely trial" ? "Likely trial" : "Trial";
+  return [
+    {
+      platform: "instagram" as const,
+      active: released,
+      label: released === undefined ? "Unknown" : released ? "Public" : trial,
+      detail: released === undefined ? "Instagram release unknown" : released ? "Public on Instagram" : trial + " on Instagram",
+    },
+    {
+      platform: "facebook" as const,
+      active: crossposted,
+      label: crossposted === undefined ? "Unknown" : crossposted ? "Shared" : "Not shared",
+      detail: crossposted === undefined ? "Facebook via Instagram · Unknown"
+        : crossposted ? "Shared to Facebook through Instagram" : "Not shared to Facebook through Instagram",
+    },
+  ];
+}
+
+export const trialDetails = (p: CalendarPost) => trialReleases(p).map(r => r.detail);
 
 export const calendarSource = (p: CalendarPost) =>
   p.instagram ? (p.mobile ? "Instagram · Phone" : "Instagram import") : p.mobile ? "Publisher · Mobile" : "Publisher";

@@ -179,6 +179,20 @@ it("keeps trial and other accounts' Reels out of the selected grid and allows pr
   expect(document.querySelector('button[aria-label="Next month"]')).toBeTruthy();
 });
 
+it("shows Facebook sharing separately from an unreleased Instagram trial in week, month and day views", async () => {
+  await show({ posts: [{ ...post, state: "done", trialStatus: { released: false, crossposted: true } }] });
+  function checkRelease(button: HTMLButtonElement) {
+    expect(button.getAttribute("aria-label")).toContain("Trial on Instagram · Shared to Facebook through Instagram");
+    expect(button.querySelector('span[title="Trial on Instagram"]')?.textContent).toBe("Trial");
+    expect(button.querySelector('span[title="Shared to Facebook through Instagram"]')?.textContent).toBe("Shared");
+  }
+  checkRelease(card());
+  await click(button("Month"));
+  checkRelease(document.querySelector<HTMLButtonElement>('button[title*="Cut A"]')!);
+  await click(document.querySelector<HTMLButtonElement>('button[aria-label="' + monday.toDateString() + ', 1 posts"]')!);
+  checkRelease(document.querySelector<HTMLButtonElement>('[role="dialog"] button[aria-label*="Cut A"]')!);
+});
+
 it("opens month for a day link and switches to the requested week", async () => {
   await show({ path: "/scheduler/calendar?day=" + +monday });
   expect(button("Month").getAttribute("aria-pressed")).toBe("true");

@@ -14,10 +14,10 @@ export function CalendarArt({ post, className }: { post: CalendarPost; className
   );
 }
 
-export function TrialBadge({ published = false }: { published?: boolean }) {
+export function TrialBadge() {
   return (
     <Badge className="rounded bg-teal-700 px-1.5 py-0.5 text-[11px] font-semibold leading-3 text-white dark:bg-teal-300 dark:text-teal-950">
-      {published && <span aria-hidden>✓</span>}Trial
+      Trial
     </Badge>
   );
 }

@@ -527,7 +527,7 @@ it.each(["calendar?view=grid", "trials?view=compare"])("keeps a released trial p
   }, "/scheduler/" + tab + "&account=ig2");
   if (tab.startsWith("calendar")) {
     await click(document.querySelector<HTMLButtonElement>('button[title*="Published"]')!);
-    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Public on Instagram · Yes");
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Public on Instagram");
   }
   await press("Release or repost");
   const dialog = document.querySelectorAll('[role="dialog"]');
@@ -590,11 +590,12 @@ it("merges Instagram history with local trials and keeps imported events read-on
   const local = document.querySelector<HTMLButtonElement>('button[title*="Finished"]')!;
   expect(local.textContent).toContain("Public");
   expect(local.querySelector('[data-slot="badge"]')).toBeNull();
-  expect(local.textContent).toContain("FB via IG · Yes");
+  expect(local.querySelector('span[title="Shared to Facebook through Instagram"]')?.textContent).toBe("Shared");
   expect(local.textContent).toContain("Publisher · Mobile");
   await click(local);
-  expect(document.body.textContent).toContain("Shared to Facebook through Instagram · Yes");
-  expect(document.body.textContent).toContain("Public on Instagram · Yes");
+  const details = document.querySelector('[role="dialog"]')!;
+  expect(details.textContent).toContain("Shared to Facebook through Instagram");
+  expect(details.textContent).toContain("Public on Instagram");
   await press("Release or repost");
   expect(document.body.textContent).toContain("Public on Instagram");
   expect(document.body.textContent).not.toContain("Release original");

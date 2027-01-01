@@ -1,3 +1,4 @@
+import { TrialRelease } from "./TrialRelease";
 import { CalendarArt, TrialBadge } from "./CalendarArt";
 import { useClock, localZone, publisherClock, zoneName } from "./PublisherClock";
 import { useState, type DragEvent, type ReactNode } from "react";
@@ -7,7 +8,7 @@ import { occupiedMinutes, slotsBetween, type PostingTimes } from "@contracts/pos
 import { destinationName, type CalendarPost } from "@contracts/social";
 import type { PublishAccount } from "@contracts/publish";
 import { Button } from "@/components/ui/button";
-import { dayKey, needsAttention, postsByDay, status, calendarKind, calendarSource, facebookStatus, trialDetails } from "./planning";
+import { dayKey, needsAttention, postsByDay, status, calendarKind, calendarSource, trialDetails } from "./planning";
 import { muted } from "./shared";
 
 export const network = (name: string) => (name === "instagram" ? "IG" : name === "facebook" ? "FB" : "YT");
@@ -212,6 +213,7 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
                 return (
                   <button
                     key={row.id}
+                    title={row.trialStatus ? trialDetails(row).join(" · ") : undefined}
                     draggable={movable}
                     disabled={disabled}
                     aria-label={[row.label, when(row.at), destinationName(row), calendarKind(row), ...trialDetails(row), calendarSource(row), status[row.state]]
@@ -239,7 +241,7 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
                       <span className="absolute left-1.5 top-1.5 rounded bg-black/75 px-1.5 py-0.5 text-xs font-medium tabular-nums text-white">
                         {at}
                       </span>
-                      {calendarKind(row) && (
+                      {(row.trialStatus?.released === undefined || row.instagram?.kind === "Likely trial") && calendarKind(row) && (
                         <span className="absolute bottom-1.5 left-1.5">
                           {calendarKind(row) === "Trial" ? <TrialBadge /> : (
                             <span className="block rounded bg-black/75 px-1.5 py-0.5 text-xs font-medium text-white">{calendarKind(row)}</span>
@@ -247,11 +249,11 @@ export function Week({ day, setDay, posts, accounts, schedules, editable, disabl
                         </span>
                       )}
                     </span>
-                    <span className="block min-w-0 space-y-1 p-2 text-sm [@container(min-width:980px)]:text-xs">
+                    <span className="block min-w-0 flex-1 space-y-1 p-2 text-sm [@container(min-width:980px)]:text-xs">
                       <span className="line-clamp-2 break-words font-semibold">
                         {row.label.replace(/\.(mp4|mov|m4v)$/i, "") || row.title}
                       </span>
-                      {row.trialStatus && <span className="block truncate">{facebookStatus(row)}</span>}
+                      {row.trialStatus && <TrialRelease post={row} />}
                       <span className="block truncate text-muted-foreground">
                         {network(row.platform)} · @{row.handle}
                       </span>

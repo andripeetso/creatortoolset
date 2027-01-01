@@ -1,4 +1,5 @@
 import { LibraryVideo } from "@/components/LibraryVideo";
+import { TrialRelease } from "./TrialRelease";
 import { CalendarArt, TrialBadge } from "./CalendarArt";
 import { useClock, zoneName } from "./PublisherClock";
 import { PlatformMark } from "./PlatformMark";
@@ -19,7 +20,7 @@ import { Alert, base, input, social, useAction, useReport, type Panel } from "./
 
 import { Queue } from "./Queue";
 import { Series } from "./Series";
-import { dayKey, status, thumb, calendarKind, calendarSource, facebookStatus, trialDetails, withRelease, mergeHistory, postsByDay, needsAttention } from "./planning";
+import { dayKey, status, thumb, calendarKind, calendarSource, trialDetails, withRelease, mergeHistory, postsByDay, needsAttention } from "./planning";
 
 const planOf = (p: CalendarPost): Plan => ({
   at: p.at,
@@ -208,7 +209,11 @@ export function Calendar(
           <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
             <PlatformMark platform={p.platform} />
             {destinationName(p)}
-            {calendarKind(p) === "Trial" ? <TrialBadge /> : calendarKind(p) && <span className="rounded-md bg-violet-500/10 px-2 py-1 text-violet-700 dark:text-violet-300">{calendarKind(p)}</span>}
+            {p.trialStatus ? (
+              <span>{p.instagram?.kind === "Likely trial" ? "Likely trial" : "Trial Reel"}</span>
+            ) : calendarKind(p) === "Trial" ? <TrialBadge /> : calendarKind(p) && (
+              <span className="rounded-md bg-violet-500/10 px-2 py-1 text-violet-700 dark:text-violet-300">{calendarKind(p)}</span>
+            )}
             <span className="text-muted-foreground">{calendarSource(p)}</span>
           </div>
           <div>
@@ -229,7 +234,7 @@ export function Calendar(
               {status[p.state]} · {when(p.finishedAt ?? p.at)}
             </p>
             <p className="text-xs text-muted-foreground">{zone}</p>
-            {trialDetails(p).map(line => <p key={line} className="mt-1 text-sm">{line}</p>)}
+            {p.trialStatus && <div className="mt-2"><TrialRelease post={p} detailed /></div>}
             {!!p.lateMinutes && <p className="text-xs text-muted-foreground">Skip after {p.lateMinutes} minutes</p>}
             {p.state === "scheduled" && p.at < Date.now() && <p className="text-amber-400">Past the scheduled time</p>}
           </div>
@@ -609,7 +614,13 @@ function Month({
               >
                 {date.getDate()}
               </button>
-              {!!events.length && (
+              {events.length <= 3 && !warning && events.some(p => p.trialStatus) ? (
+                <span className="pointer-events-none grid w-full max-w-12 gap-0.5 sm:hidden">
+                  {events.map(p => p.trialStatus
+                    ? <TrialRelease key={p.id} post={p} />
+                    : <PlatformMark key={p.id} platform={p.platform} className="mx-auto size-3.5" />)}
+                </span>
+              ) : !!events.length && (
                 <span className="pointer-events-none flex items-center justify-center gap-1 sm:hidden">
                   {warning && <span className="rounded bg-amber-400 px-1 font-bold text-black">!</span>}
                   {events.length > 3 || warning ? (
@@ -624,13 +635,36 @@ function Month({
               {events.slice(0, 2).map((p) => {
                 const check = needsAttention(p, timestamp);
                 const kind = calendarKind(p);
+                const description = describe(p);
+                const eventProps = { disabled, onClick: () => onSelect(p), title: description, "aria-label": description };
+                if (p.trialStatus) return (
+                  <button
+                    key={p.id}
+                    {...eventProps}
+                    className="relative hidden w-full space-y-1 rounded-lg border bg-card p-1.5 text-left text-foreground hover:border-violet-500 sm:block [container-type:inline-size]"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <CalendarArt post={p} className="hidden h-9 w-7 [@container(min-width:8rem)]:block" />
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-1.5 font-semibold tabular-nums">
+                          {clock.time(p.at)}
+                          {check && <span className="text-amber-700 dark:text-amber-400">Check</span>}
+                          {!check && (
+                            <span className="hidden truncate text-[11px] font-medium text-zinc-400 [@container(min-width:6rem)]:block">
+                              {kind === "Likely trial" ? kind : p.instagram || p.mobile ? calendarSource(p) : "Trial Reel"}
+                            </span>
+                          )}
+                        </span>
+                        <span className="block truncate">{label(p)}</span>
+                      </span>
+                    </span>
+                    <TrialRelease post={p} />
+                  </button>
+                );
                 return (
                   <button
                     key={p.id}
-                    disabled={disabled}
-                    onClick={() => onSelect(p)}
-                    title={describe(p)}
-                    aria-label={describe(p)}
+                    {...eventProps}
                     className={
                       "relative hidden w-full items-center gap-1.5 rounded-md border-l-[3px] px-1.5 py-1 text-left hover:ring-1 hover:ring-current sm:flex " +
                       eventStyle[p.platform]
@@ -644,7 +678,7 @@ function Month({
                           {clock.time(p.at)}
                         </span>
                         {kind === "Trial" ? (
-                          <TrialBadge published={!check && p.state === "done"} />
+                          <TrialBadge />
                         ) : !check && (
                           <span className="hidden truncate text-[11px] lg:block">
                             {p.state === "done" && !!kind && "✓ "}
@@ -655,7 +689,6 @@ function Month({
                       </span>
                       <span className="block truncate">{label(p)}</span>
                       {!check && kind !== "Trial" && <span className="block truncate text-[11px] lg:hidden">{kind || status[p.state]}</span>}
-                      {p.trialStatus && <span className="block truncate text-[11px]">{facebookStatus(p)}</span>}
                       {(p.instagram || !!p.mobile) && <span className="hidden truncate text-[11px] opacity-80 lg:block">{calendarSource(p)}</span>}
                     </span>
                   </button>
@@ -696,7 +729,7 @@ function Month({
                 onClick={() => onSelect(p)}
               >
                 <CalendarArt post={p} className="h-16 w-12" />
-                <span className="min-w-0 space-y-1">
+                <span className="min-w-0 flex-1 space-y-1">
                   <span className="flex items-center gap-1.5 text-xs">
                     <PlatformMark platform={p.platform} className="size-4 shrink-0" />
                     <strong className="tabular-nums">{clock.time(p.at)}</strong>
@@ -704,11 +737,11 @@ function Month({
                   </span>
                   <span className="block truncate font-medium">{label(p)}</span>
                   <span className="block text-xs text-muted-foreground">
-                    {calendarKind(p) === "Trial" ? <TrialBadge /> : calendarKind(p)}
-                    {calendarKind(p) && " · "}{status[p.state]}
+                    {!p.trialStatus && calendarKind(p) && <>{calendarKind(p) === "Trial" ? <TrialBadge /> : calendarKind(p)} · </>}
+                    {status[p.state]}
                     {(p.instagram || !!p.mobile) && " · " + (p.mobile ? p.instagram ? "Phone" : "Mobile" : "Imported")}
-                    {p.trialStatus && <span className="block">{facebookStatus(p)}</span>}
                   </span>
+                  {p.trialStatus && <TrialRelease post={p} />}
                 </span>
               </button>
             ))}
