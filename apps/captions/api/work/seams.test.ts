@@ -247,6 +247,7 @@ describe("the seams: a step on a computer leaves what it leaves on the server", 
     expect(review).toEqual({
       variant: "v1",
       fails: [],
+      measured: expect.objectContaining({ width: 320, height: 180, fps: 30, duration_s: 3, audio: true }),
       thumb: path.join("editor", e.id, "previews", "v1.jpg"),
       wave: path.join("editor", e.id, "previews", "v1.wave.json"),
       sprite: path.join("editor", e.id, "previews", "v1.sprite.jpg"),
