@@ -1022,6 +1022,23 @@ describe("Media Library layout, tabs, instant moves and menus", () => {
   };
   const menuItem = (text: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((x) => x.textContent?.includes(text));
 
+  it("keeps the chosen preset when the week, month and year all start on January 1", async ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    vi.setSystemTime(new Date(2024, 0, 2, 12));
+    const host = await mount();
+    const pill = (label: string) => [...host.querySelectorAll<HTMLButtonElement>("aside button")].find(b => b.textContent === label)!;
+    const row = () => host.querySelector('[role="group"][aria-label="Filters"]');
+    const labels = ["This week", "This month", "This year"];
+    for (const label of labels) {
+      await act(async () => pill(label).click());
+      expect(row()?.textContent).toContain(label);
+      for (const other of labels) expect(pill(other).getAttribute("aria-pressed")).toBe(String(other === label));
+    }
+    await act(async () => pill("This year").click());
+    expect(row()).toBeNull();
+  });
+
   it("names what the sidebar narrows to above the list, each with its X, and Clear lets go of all", async () => {
     const host = await mount();
     const pill = (text: string) => [...host.querySelectorAll<HTMLButtonElement>("aside button")].find((b) => b.textContent === text)!;

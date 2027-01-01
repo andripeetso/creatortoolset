@@ -3,12 +3,12 @@ import { FileX, SlidersHorizontal, X } from "lucide-react";
 import { LibraryFacetBar, type FacetChoice } from "@/components/LibraryFacetBar";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
-import { listAssets, listPlaces, listTags, type LibraryFilters } from "@/lib/library";
+import { listAssets, listPlaces, listTags } from "@/lib/library";
 import { useCachedLoad } from "@/lib/local-cache";
 import { thisMacDevice } from "@/lib/providers";
 import { macPlaces } from "@/lib/thisMac";
 import { cn } from "@/lib/utils";
-import { anyFilter, countryName, presets, WhenPicker } from "./Filters";
+import { anyFilter, countryName, presets, type SidebarFilters, WhenPicker } from "./Filters";
 import { ProjectMoments } from "./ProjectMoments";
 import { Missing } from "./Missing";
 
@@ -24,7 +24,7 @@ const ORIENTATIONS = [
   { value: "horizontal", label: "Horizontal" },
 ] as const;
 
-const LOCATION_LABEL: Record<NonNullable<LibraryFilters["location"]>, string> = {
+const LOCATION_LABEL: Record<NonNullable<SidebarFilters["location"]>, string> = {
   here: "This computer",
   "here-only": "Only on this computer",
   server: "Server",
@@ -35,8 +35,8 @@ export interface SidebarProps {
   libraryId: string;
   /** false on This Mac (no separate server): hides the Location filter */
   remote?: boolean;
-  filters: LibraryFilters;
-  onFilters: (f: LibraryFilters) => void;
+  filters: SidebarFilters;
+  onFilters: (f: SidebarFilters) => void;
   /** the plug-in sources this library offers, and the one shown ("": the library itself) */
   sources: { id: string; label: string }[];
   source: string;
@@ -89,7 +89,7 @@ export function LibrarySidebar(p: SidebarProps) {
   const [tagQ, setTagQ] = useState("");
   const picked = f.tags ?? [];
   // an emptied pick is no pick: the page's query (and its cached page) stays the one without it
-  const set = (patch: Partial<LibraryFilters>) =>
+  const set = (patch: Partial<SidebarFilters>) =>
     p.onFilters(Object.fromEntries(Object.entries({ ...f, ...patch }).filter(([, v]) => v !== undefined && !(Array.isArray(v) && !v.length))));
   const toggleTag = (t: string) => set({ tags: picked.includes(t) ? picked.filter((x) => x !== t) : [...picked, t] });
   const needle = tagQ.trim().toLowerCase();
@@ -241,9 +241,8 @@ const clearAll = (p: Picks) => {
 const dayWord = (ms: number) => new Date(ms).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
 
 /** When as the sidebar picked it: a preset's name, else the days (filmedTo is the midnight after the last day). */
-function whenWord(from?: number, to?: number) {
-  const preset = to === undefined && presets().find((x) => x.from === from);
-  if (preset) return preset.label;
+function whenWord({ filmedFrom: from, filmedTo: to, whenPreset }: SidebarFilters) {
+  if (whenPreset && presets().some(p => p.label === whenPreset && p.from === from)) return whenPreset;
   if (from !== undefined && to !== undefined) return `${dayWord(from)} – ${dayWord(to - 1)}`;
   return from !== undefined ? `From ${dayWord(from)}` : `To ${dayWord(to! - 1)}`;
 }
@@ -254,11 +253,11 @@ function whenWord(from?: number, to?: number) {
  */
 export function ActiveFilters(p: Picks) {
   const f = p.filters;
-  const set = (patch: Partial<LibraryFilters>) => p.onFilters({ ...f, ...patch });
+  const set = (patch: Partial<SidebarFilters>) => p.onFilters({ ...f, ...patch });
   const chips: { key: string; label: string; off: () => void }[] = [
     ...(p.source ? [{ key: "source", label: p.sources.find((s) => s.id === p.source)?.label ?? p.source, off: () => p.onSource("") }] : []),
     ...(f.filmedFrom !== undefined || f.filmedTo !== undefined
-      ? [{ key: "when", label: whenWord(f.filmedFrom, f.filmedTo), off: () => set({ filmedFrom: undefined, filmedTo: undefined }) }]
+      ? [{ key: "when", label: whenWord(f), off: () => set({ whenPreset: undefined, filmedFrom: undefined, filmedTo: undefined }) }]
       : []),
     ...(f.place ? [{ key: "place", label: countryName(f.place), off: () => set({ place: undefined }) }] : []),
     ...(f.orientation ? [{ key: "orientation", label: ORIENTATIONS.find((o) => o.value === f.orientation)!.label, off: () => set({ orientation: undefined }) }] : []),

@@ -83,9 +83,8 @@ import { CantRead, isServerHere, lookForNew, lookedLine, useWaitingFolders } fro
 import { repairPictures, repairStrips } from "@/lib/onMac";
 import { SourceMediaItems } from "./library/SourceMediaItems";
 import { useOrganize } from "./library/Organize";
-import { anyFilter, withSaved } from "./library/Filters";
+import { anyFilter, type SidebarFilters, withSaved } from "./library/Filters";
 import { canReveal, clipDownload, needsProxyDownload } from "./library/clip";
-import type { LibraryFilters } from "@/lib/library";
 import { restoreFolder, setFolderRule, tabCounts, type TabCounts } from "./library/api";
 import { GalleryFrame, GalleryGrid, GalleryTile } from "./library/Gallery";
 import { toggleQuickPlay } from "./library/quick-play";
@@ -162,7 +161,11 @@ export default function LibraryPage() {
   const [term, setTerm] = useState("");
   const [mediaTab, setMediaTab] = useState<{ library: string; kind: AssetKind | "all"; roll: Roll | null } | null>(null);
   const [facets, setFacets] = useState<Record<string, string[]>>({}); // plug-in sidebar filters picked so far
-  const [filters, setFilters] = useState<LibraryFilters>({}); // tags, when, where (./library/Filters.tsx)
+  const [selection, setFilters] = useState<SidebarFilters>({});
+  const filters = useMemo(() => {
+    const { whenPreset: _, ...query } = selection;
+    return query;
+  }, [selection]);
   const [sharing, setSharing] = useState<AssetCard | null>(null); // the clip whose share box is open (right-click Share…)
   const [setting, setSetting] = useState<Collection | null>(null); // the folder whose Folder settings is open
   const [tabSettings, setTabSettings] = useState(false);
@@ -1252,7 +1255,7 @@ export default function LibraryPage() {
   }, [library?.id, !!watch, macRemote]);
 
   const narrowing = {
-    filters,
+    filters: selection,
     onFilters: setFilters,
     sources,
     source,

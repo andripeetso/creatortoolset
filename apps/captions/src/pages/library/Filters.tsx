@@ -55,11 +55,14 @@ export const countryName = (code: string) => {
   }
 };
 
-export function WhenPicker({ value, onChange }: { value: LibraryFilters; onChange: (w: Pick<LibraryFilters, "filmedFrom" | "filmedTo">) => void }) {
+// Several presets can start on the same day. Keep the label in the page, separate from the search dates.
+export type SidebarFilters = LibraryFilters & { whenPreset?: string };
+
+export function WhenPicker({ value, onChange }: { value: SidebarFilters; onChange: (w: Pick<SidebarFilters, "filmedFrom" | "filmedTo" | "whenPreset">) => void }) {
   const [from, setFrom] = useState(value.filmedFrom !== undefined ? iso(value.filmedFrom) : "");
   const [to, setTo] = useState(value.filmedTo !== undefined ? iso(value.filmedTo - 1) : "");
   // a picked day counts whole: up to the next midnight
-  const range = (f: string, t: string) => onChange({ filmedFrom: f ? day(f) : undefined, filmedTo: t ? nextDay(day(t)) : undefined });
+  const range = (f: string, t: string) => onChange({ whenPreset: undefined, filmedFrom: f ? day(f) : undefined, filmedTo: t ? nextDay(day(t)) : undefined });
   // cleared from outside (the sidebar's Clear): the days typed go too
   const none = value.filmedFrom === undefined && value.filmedTo === undefined;
   useEffect(() => {
@@ -69,14 +72,14 @@ export function WhenPicker({ value, onChange }: { value: LibraryFilters; onChang
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap gap-1.5">
         {presets().map((p) => {
-          const on = value.filmedTo === undefined && value.filmedFrom === p.from;
+          const on = value.whenPreset === p.label && value.filmedFrom === p.from;
           return (
             <button
               key={p.label}
               type="button"
               aria-pressed={on}
               // a second click on the one picked lets go of it
-              onClick={() => (setFrom(""), setTo(""), onChange({ filmedFrom: on ? undefined : p.from, filmedTo: undefined }))}
+              onClick={() => (setFrom(""), setTo(""), onChange({ whenPreset: on ? undefined : p.label, filmedFrom: on ? undefined : p.from, filmedTo: undefined }))}
               className={cn(
                 "flex h-7 items-center rounded-full border px-2.5 text-[12px] transition-colors",
                 on ? "border-violet-500 bg-violet-500/15 text-zinc-100" : "border-zinc-500/30 text-zinc-400 hover:border-zinc-400/60 hover:text-zinc-200",
