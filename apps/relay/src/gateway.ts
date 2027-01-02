@@ -263,7 +263,7 @@ async function computerKey(gw: GatewayDeps, client: string, response: Response):
 }
 
 // A rotating refresh token can only be used once, even when several tools start together.
-const renewing = new Map<string, Promise<ComputerKey | null>>();
+const renewing = new Map<string, Promise<{ next: ComputerKey; sealed: string } | null>>();
 async function renewComputer(gw: GatewayDeps, grant: { id: string; hostname: string; key_sealed: string }, session: ComputerSession) {
   const pending = renewing.get(grant.key_sealed);
   if (pending) return pending;
@@ -279,10 +279,11 @@ async function renewComputer(gw: GatewayDeps, grant: { id: string; hostname: str
     }
     const next = await computerKey(gw, session.client, response);
     if (!next) throw new Error('Computer unavailable');
+    const sealed = seal(gw.secret, 'key', next);
     const saved = gw.db.prepare('UPDATE ai_grants SET key_sealed = ? WHERE id = ? AND key_sealed = ?')
-      .run(seal(gw.secret, 'key', next), grant.id, grant.key_sealed);
+      .run(sealed, grant.id, grant.key_sealed);
     if (!saved.changes) throw new Error('Connection changed');
-    return next;
+    return { next, sealed };
   })();
   renewing.set(grant.key_sealed, job);
   try { return await job; } finally { renewing.delete(grant.key_sealed); }
@@ -300,10 +301,11 @@ function saveGrant(gw: GatewayDeps, account: string, computer: string, app: stri
   gw.db.prepare('INSERT INTO ai_grants (id, account_id, computer_id, app, key_sealed, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(id, account, computer, app, sealed, gw.now());
   return id;
 }
-function dropGrant(db: DatabaseSync, id: string) {
+function dropGrant(db: DatabaseSync, id: string, sealed?: string) {
+  // A delayed refusal belongs only to the credential that was sent.
+  if (!db.prepare('DELETE FROM ai_grants WHERE id = ? AND (? IS NULL OR key_sealed = ?)').run(id, sealed ?? null, sealed ?? null).changes) return;
   lists.delete(id);
   db.prepare('DELETE FROM ai_tokens WHERE grant_id = ?').run(id);
-  db.prepare('DELETE FROM ai_grants WHERE id = ?').run(id);
 }
 /** A computer that leaves its account takes its connections with it (link.ts removeComputer). */
 export function dropGrantsOf(db: DatabaseSync, computer: string) {
@@ -432,7 +434,13 @@ export function grantFromComputer(gw: GatewayDeps, computerId: string, body: Rec
     return { removed: !!had };
   }
   if (typeof p.key !== 'string' || !COMPUTER_KEY.test(p.key)) throw new HttpError(400, 'bad_request');
-  saveGrant(gw, row.account_id, computerId, app, p.key);
+  const renewal = p.renewal as { client?: unknown; refresh?: unknown; expiresIn?: unknown } | undefined;
+  if (renewal !== undefined && (!renewal || typeof renewal.client !== 'string' || !renewal.client ||
+      typeof renewal.refresh !== 'string' || !renewal.refresh || typeof renewal.expiresIn !== 'number' ||
+      !Number.isSafeInteger(renewal.expiresIn) || renewal.expiresIn <= 0)) throw new HttpError(400, 'bad_request');
+  saveGrant(gw, row.account_id, computerId, app, renewal ? {
+    key: p.key, client: String(renewal.client), refresh: String(renewal.refresh), expires: gw.now() + Number(renewal.expiresIn),
+  } : p.key);
   return { ok: true };
 }
 
@@ -525,14 +533,16 @@ export async function forwardMcp(gw: GatewayDeps, req: Request): Promise<Respons
   let offlineRefresh = false;
   if (g.released_at === null && session && typeof session !== 'string' && session.expires <= gw.now() + 300) {
     try {
-      session = await renewComputer(gw, g, session);
+      const renewed = await renewComputer(gw, g, session);
+      if (renewed) g.key_sealed = renewed.sealed;
+      session = renewed?.next ?? null;
     } catch {
       offlineRefresh = true;
     }
   }
   const key = typeof session === 'string' ? session : session?.key;
   if (!key) {
-    dropGrant(gw.db, g.id);
+    dropGrant(gw.db, g.id, g.key_sealed);
     return json(401, { error: 'unauthorized' }, challenge);
   }
   const text = await req.text();
@@ -561,7 +571,7 @@ export async function forwardMcp(gw: GatewayDeps, req: Request): Promise<Respons
   }
   // the person removed this connection on their computer: it ends here too, and the AI app is told to sign in again
   if (res?.status === 401) {
-    dropGrant(gw.db, g.id);
+    dropGrant(gw.db, g.id, g.key_sealed);
     return json(401, { error: 'unauthorized' }, challenge);
   }
   let out: unknown;

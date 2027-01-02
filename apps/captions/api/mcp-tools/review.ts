@@ -25,6 +25,15 @@ export function reviewPath(link: string, origin: string): string {
   throw new ToolError(`That isn't a review link: expected ${origin}/review/<id>, /r/<token> or /rp/<token>/<id>.`);
 }
 
+/** An explicit version overrides a link. An unversioned read includes the whole history. */
+export function reviewVersion(a: Args, origin: string) {
+  const value = a.version ?? new URL(String(a.link), origin).searchParams.get("v");
+  if (value == null) return undefined;
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || n < 1) throw new ToolError("No such Review version.");
+  return n;
+}
+
 /** The page that opens an API path: the owner's /review/<id>, or the share link's own page. */
 export const reviewPage = (path: string): string =>
   path.replace(/^\/api\/review\/assets\//, "/review/").replace(/^\/api\/review\/s\//, "/r/").replace(/^\/api\/review\/p\/([^/]+)\/a\//, "/rp/$1/");
@@ -79,7 +88,7 @@ export const reviewTools: ToolModule = {
       if (a.reply_to != null && !parent) throw new ToolError("No comment with that id on this video: get_review lists them.");
       const versions = (r.asset.versions as Args[] | undefined) ?? [];
       // a reply sits on its comment's version, where the page shows the thread
-      const n = parent ? parent.version : a.version != null ? Number(a.version) : versions.at(-1)?.n;
+      const n = parent ? parent.version : reviewVersion(a, ctx.origin) ?? versions.at(-1)?.n;
       if (!versions.some((v) => v.n === n)) throw new ToolError(`This video has no version ${String(n)}.`);
       const cm = await ctx.json(`${r.path}/comments`, "POST", { version: n, text: a.text, ...(parent ? { parentId: parent.id } : { t: a.at, tEnd: a.end }) });
       return {

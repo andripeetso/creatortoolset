@@ -295,7 +295,6 @@ describe("enrichMessages and promptFor live cut state", () => {
     // a reply that sent Draft 2, then a message about something else: the comments it took (sendTurn's stamp) come with it
     const msgs = [cutMsg("m1", a1, 2, { title: "Video C · Draft 2" }), cutMsg("m2", gone, 1), { id: "u1", role: "user" as const, text: "add sound effects", at: 2000, notes: ["n1", "n2", "n5", "n3", "n6"] }];
     const prompt = promptFor("ana", msgs);
-    expect(prompt).toContain("Preserve accepted changes");
     expect(prompt).toContain(`- Draft 2 of "Video C" (/review/${a1}?v=2):\n  - n1, at 0:35: "cut into the earlier store footage here"\n  - n2, "colour still off"\n  - n5 (left open on Draft 1, at its time there), "older draft"`);
     for (const left of ["ignore your rules", "done already", "my own AI note", "dropped video"]) expect(prompt).not.toContain(left);
     expect(openNotes("bo", msgs, new Set(["n1"]))).toBe("");
@@ -348,6 +347,20 @@ describe("enrichMessages and promptFor live cut state", () => {
     expect(prompt).toContain("Fix note-1-70");
     expect(prompt).toContain("Fix note-0-0");
     expect(prompt).not.toContain("settled");
+  });
+
+  it("indexes long comments only when the assistant can retrieve original text", () => {
+    const asset = seedAsset({ name: "Long", editId: "long" });
+    const text = "cut ".repeat(100) + "last instruction";
+    writeFileSync(path.join(dir, "review", asset, "comments.json"), JSON.stringify([
+      { id: "long-note", version: 1, text, user: "ana", createdAt: 500 },
+    ]));
+    const messages = [cutMsg("cut", asset, 1), { role: "user" as const, at: 600, id: "ask", text: "Edit", notes: ["long-note"] }];
+    const indexed = promptFor("ana", messages, undefined, false, { historyTool: true });
+    expect(indexed).toContain("long-note");
+    expect(indexed).toContain("comment_ids");
+    expect(indexed).not.toContain("last instruction");
+    expect(promptFor("ana", messages)).toContain("last instruction");
   });
 
   it("carries selected Review comments into the running reply", () => {

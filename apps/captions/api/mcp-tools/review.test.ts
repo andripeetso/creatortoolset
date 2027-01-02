@@ -74,6 +74,11 @@ describe("review_comment", () => {
     await video("ana", "TinyReel_B.mp4", id);
     const timed = (await tool(anaKey, "review_comment", { link: id, text: "Cut the pause", at: 2.5, end: 4 })).value;
     expect(timed).toEqual({ id: expect.any(String), version: 2, author: "ana", video: "TinyReel_B", at: "0:02.50–0:04.00", page: `/review/${id}?v=2&c=${timed.id}` });
+    const linked = (await tool(anaKey, "review_comment", { link: `http://localhost/review/${id}?v=1`, text: "Only in the opening" })).value;
+    expect(linked.version).toBe(1);
+    const original = (await tool(anaKey, "get_review", { link: id, comment_ids: [linked.id], frames: 0 })).value;
+    expect(original.comments).toHaveLength(1);
+    expect(original.comments[0].text).toBe("Only in the opening");
     const old = (await tool(anaKey, "review_comment", { link: `http://localhost/review/${id}`, text: "Start on the jump", version: 1, at: 0 })).value;
     expect(old).toMatchObject({ version: 1, at: "0:00.00" });
     // the reply names no version: it goes where its comment is, and the page opens the thread by its first comment

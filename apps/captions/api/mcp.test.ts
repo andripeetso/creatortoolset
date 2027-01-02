@@ -565,6 +565,7 @@ describe("Creator Toolset as a remote MCP server", () => {
               approval: { of: 1000, status: "changes" },
             },
             comments: [
+              { id: "latest", version: 2, text: "Latest", author: "ana", t: 1, createdAt: 2001, resolved: false },
               { id: "c_ok", version: 1, text: "Good frame", author: "ana", t: 2, createdAt: 1000, resolved: false },
               { id: "c_503", version: 1, text: "Mac offline", author: "ana", t: 5, createdAt: 1001, resolved: false },
               { id: "c_409", version: 1, text: "Conflict", author: "ana", t: 10, createdAt: 1002, resolved: false },
@@ -576,7 +577,7 @@ describe("Creator Toolset as a remote MCP server", () => {
           { headers: { "content-type": "application/json" } },
         );
       }
-      if (reqPath.includes("c=c_ok")) return new Response(fakeJpeg, { status: 200, headers: { "content-type": "image/jpeg" } });
+      if (reqPath.includes("c=c_ok") || reqPath.includes("c=latest")) return new Response(fakeJpeg, { status: 200, headers: { "content-type": "image/jpeg" } });
       if (reqPath.includes("c=c_503")) return new Response(JSON.stringify({ error: "offline" }), { status: 503, headers: { "content-type": "application/json" } });
       if (reqPath.includes("c=c_409")) return new Response(JSON.stringify({ error: "not ready" }), { status: 409, headers: { "content-type": "application/json" } });
       if (reqPath.includes("c=c_500")) return new Response(JSON.stringify({ error: "boom" }), { status: 500, headers: { "content-type": "application/json" } });
@@ -603,17 +604,21 @@ describe("Creator Toolset as a remote MCP server", () => {
       eligible: 6, returned: ["c_ok"], unavailable: ["c_503", "c_409", "c_500", "c_202", "c_json200"], next_offset: null,
     });
     const later = await handle(call, new Headers({ authorization: full }), {
-      jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: "get_review", arguments: { link: assetId, frames: 1, frame_offset: 3, checks: [{ output: "clean", comments: ["c_ok", "c_ok", "other"] }, { output: "captions", comments: [] }] } },
+      jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: "get_review", arguments: { link: assetId, frames: 1, frame_offset: 0, checks: [{ output: "clean", comments: ["c_ok", "c_ok", "other"] }, { output: "captions", comments: [] }] } },
     }, "https://tools.example.com", user) as { result: { content: { text: string }[] } };
     expect(JSON.parse(later.result.content[0]!.text)).toMatchObject({
       selected_version: 2, approval: "none", comment_scope: "all versions",
-      versions: [{ approval: "changes", open_notes: 6 }, { open_notes: 0 }],
+      versions: [{ approval: "changes", open_notes: 6 }, { open_notes: 1 }],
     });
     expect(JSON.parse(later.result.content[0]!.text).reported_coverage).toMatchObject([
-      { output: "clean", total: 6, reported_checked: 1, unknown: ["other"], missing: ["c_503", "c_409", "c_500", "c_202", "c_json200"] },
-      { output: "captions", total: 6, reported_checked: 0 },
+      { output: "clean", total: 7, reported_checked: 1, unknown: ["other"], missing: ["c_503", "c_409", "c_500", "c_202", "c_json200", "latest"] },
+      { output: "captions", total: 7, reported_checked: 0 },
     ]);
-    expect(JSON.parse(later.result.content[0]!.text).frame_coverage).toMatchObject({ offset: 3, unavailable: ["c_500"], next_offset: 4 });
+    expect(JSON.parse(later.result.content[0]!.text).frame_coverage).toMatchObject({ offset: 0, returned: ["latest"], next_offset: 1 });
+    const older = await handle(call, new Headers({ authorization: full }), {
+      jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: "get_review", arguments: { link: assetId, frames: 1, frame_offset: 1 } },
+    }, "https://tools.example.com", user) as typeof later;
+    expect(JSON.parse(older.result.content[0]!.text).frame_coverage.returned).toEqual(["c_ok"]);
     expect(images).toHaveLength(1);
     expect(images[0]).toEqual({ type: "image", mimeType: "image/jpeg", data: Buffer.from(fakeJpeg).toString("base64") });
 

@@ -1,4 +1,5 @@
 import path from "node:path";
+import { latestDecision } from "../review-decisions";
 import { mkdir, readFile } from "node:fs/promises";
 import { env } from "../lib/env";
 import { isOnline, listDevices } from "../lib/devices";
@@ -105,8 +106,9 @@ export async function todoFor(user: string, edits: EditMeta[], read: Set<string>
       if (e.marks?.[variant]?.trashedAt) continue;
       ai.set(p.assetId, { edit: e.id, name: e.name, variant });
       const m = await readMeta(p.assetId);
-      if (m && !m.deletedAt && m.approval.status === "changes")
-        changes.push({ key: `c:${p.assetId}:${m.approval.at ?? 0}`, edit: e.id, name: e.name, variant, draft: variant, asset: p.assetId });
+      const decision = m && !m.deletedAt ? latestDecision(m) : undefined;
+      if (decision?.status === "changes")
+        changes.push({ key: `c:${p.assetId}:${decision.at ?? 0}`, edit: e.id, name: e.name, variant, draft: variant, asset: p.assetId });
     }
     const rows = rowsOf(e.id);
     const held = new Map(heldPasses(e, rows).map((h) => [h.job, h]));

@@ -17,7 +17,7 @@ import {
 import { ToolError, normalizeToolArgs, type ToolContext, type ToolDef, type ToolHandler, type WorkCard } from "./mcp-tools/types";
 import { noteGuidance } from "./mcp-tools/documentary-script";
 import { reviewDecisions, type Decisions } from "./review-decisions";
-import { reviewOf } from "./mcp-tools/review";
+import { reviewOf, reviewPath, reviewVersion } from "./mcp-tools/review";
 import { Hono } from "hono";
 import { MY_KEYS } from "../contracts/service-keys";
 import { TOOLS as APP_TOOLS, TOOL_NAMES, readiness, type SetupView } from "../contracts/tools";
@@ -316,6 +316,7 @@ export const TOOLS = [
     name: "get_review",
     description: "Approval is for the requested or latest cut only. Set version to scope comments, frames and checks to that cut. Links with ?v= select that cut. Omit version and use an unversioned link for history across cuts. One review (its link or id, or a share link): each version, and every comment with its time, text, author, replies, resolved, drawing and references, plus the frames the open timed comments point at (drawing painted on).",
     inputSchema: { type: "object", properties: { link: str, version: { type: "integer" }, frames: { type: "integer", description: "how many comment frames to show (default 4, max 12)" }, frame_offset: { type: "integer", minimum: 0, description: "Continue from frame_coverage.next_offset for later open comments." },
+      comment_ids: { type: "array", items: str, description: "Read original notes and replies by ID. Omit for full coverage checks." },
       checks: { type: "array", description: "Compare checked comment ids against all notes for each output, including clean and captioned copies. Does not resolve comments.",
         items: { type: "object", properties: { output: str, comments: { type: "array", items: str } }, required: ["output", "comments"] } } }, required: ["link"] },
   },
@@ -828,28 +829,6 @@ const dateMs = (v: unknown) => {
   return ms;
 };
 
-/** A review link or id → its API path (the user's own, a share link's, or a shared folder's video). */
-function reviewPath(link: string, origin: string): string {
-  const uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
-  const p = (() => {
-    try {
-      return new URL(link, origin).pathname;
-    } catch {
-      return link;
-    }
-  })();
-  for (const [re, api] of [
-    [new RegExp(`^/?(${uuid})/?$`, "i"), (a: string[]) => `/api/review/assets/${a[0]}`],
-    [new RegExp(`/review/(${uuid})`, "i"), (a: string[]) => `/api/review/assets/${a[0]}`],
-    [new RegExp(`/r/(${uuid})`, "i"), (a: string[]) => `/api/review/s/${a[0]}`],
-    [new RegExp(`/rp/(${uuid})/(${uuid})`, "i"), (a: string[]) => `/api/review/p/${a[0]}/a/${a[1]}`],
-  ] as const) {
-    const m = re.exec(p) ?? re.exec(link);
-    if (m) return api(m.slice(1));
-  }
-  throw new ToolError(`That isn't a review link: expected ${origin}/review/<id>, /r/<token> or /rp/<token>/<id>.`);
-}
-
 /** The site's own routes, called with the caller's credentials: every tool's calls go through here, so each route's checks stay the only checks. */
 function apiOf(call: Call, auth: Headers) {
   return async (path: string, method = "GET", body?: unknown): Promise<Response> => {
@@ -1148,7 +1127,7 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
           ...pick(r, ["id", "name"]),
           ...(folders.has(r.projectId) ? { folder: folders.get(r.projectId) } : {}),
           latest_version: versions.at(-1)?.n,
-          approval: reviewDecisions(r as Decisions).byVersion.get(Number(versions.at(-1)?.n)) ?? "none",
+          approval: reviewDecisions(r as Decisions).latest?.status ?? "none",
           latest_open_comments: r.latestOpenComments,
           versions: versions.length,
           latest_file: versions.at(-1)?.name,
@@ -1161,14 +1140,22 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
     },
     get_review: async (a) => {
       const path = reviewPath(String(a.link), origin);
-      if (a.version == null) a = { ...a, version: linkedVersion(a.link, origin) };
+      a = { ...a, version: reviewVersion(a, origin) };
       const view = await json(path);
       const asset = view.asset as Args & Decisions;
       const decisions = reviewDecisions(asset);
       const versions = new Map(((asset.versions as Args[] | undefined) ?? []).map((v) => [v.n as number, v]));
       const all = (view.comments as Args[] | undefined) ?? [];
+      const ids = Array.isArray(a.comment_ids) ? new Set(a.comment_ids) : null;
+      if (ids && a.checks != null) throw new ToolError("Omit comment_ids to check the whole cut.");
+      const replies = new Map<unknown, Args[]>();
+      for (const c of all) if (c.parentId) {
+        const group = replies.get(c.parentId) ?? [];
+        group.push(c);
+        replies.set(c.parentId, group);
+      }
       const threads = all
-        .filter((c) => !c.parentId && (a.version == null || c.version === Number(a.version)))
+        .filter((c) => !c.parentId && (!ids || ids.has(c.id)) && (a.version == null || c.version === Number(a.version)))
         .sort((x, y) => (Number(x.version) - Number(y.version)) || ((x.t as number) ?? -1) - ((y.t as number) ?? -1))
         .map((c): Args => {
           const fps = Number(versions.get(c.version as number)?.fps) || 0;
@@ -1179,7 +1166,7 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
             ...(typeof c.t === "number" ? { at: clock(c.t) + (typeof c.tEnd === "number" ? `–${clock(c.tEnd)}` : ""), start: c.t, end: c.tEnd, ...(fps ? { frame: Math.round(c.t * fps) } : {}) } : {}),
             ...(points.length ? { drawing_box: [Math.min(...points.map((p) => p[0]!)), Math.min(...points.map((p) => p[1]!)), Math.max(...points.map((p) => p[0]!)), Math.max(...points.map((p) => p[1]!))] } : {}),
             ...((c.refs as Args[] | undefined)?.length ? { references: (c.refs as Args[]).map((r) => pick(r, ["id", "name", "kind"])) } : {}),
-            replies: all.filter((r) => r.parentId === c.id).map((r) => ({ author: r.author, text: r.text, ...(r.ai ? { ai: true } : {}), when: when(r.createdAt) })),
+            replies: (replies.get(c.id) ?? []).map((r) => ({ author: r.author, text: r.text, ...(r.ai ? { ai: true } : {}), when: when(r.createdAt) })),
           };
         });
       const noteIds = new Set(threads.filter(t => !t.ai).map(t => String(t.id)));
@@ -1203,10 +1190,10 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
         selected_version: selected,
         approval: approval ?? "none",
         approval_version: approval && approval !== "none" ? selected : undefined,
-        comment_scope: a.version == null ? "all versions" : "selected version",
+        comment_scope: ids ? "selected notes" : a.version == null ? "all versions" : "selected version",
         versions: [...versions.values()].map((v) => ({
           approval: decisions.byVersion.get(Number(v.n)),
-          ...(a.version == null || v.n === selected ? {
+          ...(!ids && (a.version == null || v.n === selected) ? {
             open_notes: threads.filter(t => t.version === v.n && !t.ai && !t.resolved).length,
           } : {}),
           ...pick(v, ["n", "name", "duration", "fps", "width", "height", "status", "removed", "timeline"]),
@@ -1218,7 +1205,8 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
         comments: threads,
       };
       const out: Content[] = [];
-      const timed = threads.filter((t) => "start" in t && !t.resolved && !versions.get(t.version as number)?.removed);
+      const timed = threads.filter((t) => "start" in t && !t.resolved && !versions.get(t.version as number)?.removed)
+        .sort((x, y) => Number(y.version === selected) - Number(x.version === selected));
       const offset = Number(a.frame_offset ?? 0);
       if (!Number.isSafeInteger(offset) || offset < 0) throw new ToolError("Give a nonnegative frame_offset.");
       const batch = timed.slice(offset, offset + Math.max(0, Math.min(Number(a.frames ?? 4), 12)));
@@ -1346,7 +1334,7 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
     review_set_approval: async (a) => {
       const at = await reviewOf({ json, origin }, a.link);
       if (!at.manage && a.status !== "approved" && a.status !== "changes") throw new ToolError("That video is someone else's: on its share link you can approve it or ask for changes (approved, changes), nothing else.");
-      const version = a.version ?? linkedVersion(a.link, origin) ?? (at.asset.versions as Args[] | undefined)?.at(-1)?.n;
+      const version = reviewVersion(a, origin) ?? (at.asset.versions as Args[] | undefined)?.at(-1)?.n;
       const r = await json(`${at.path}/approval`, "POST", { status: a.status, version, ...(a.status === "approved" && typeof a.words === "string" ? { words: a.words } : {}) });
       if (a.status === "rejected" && typeof r.id === "string") {
         const { findEditByReviewAsset } = await import("./editor/store");
@@ -2493,14 +2481,6 @@ async function workshopWrites(call: Call, auth: Headers): Promise<boolean> {
 }
 
 /** One JSON-RPC message in, its answer out (null for a notification). `origin` starts the links the tools hand back. */
-function linkedVersion(link: unknown, origin: string) {
-  const value = new URL(String(link), origin).searchParams.get("v");
-  if (value === null) return undefined;
-  const n = Number(value);
-  if (!Number.isSafeInteger(n) || n < 1) throw new ToolError("No such Review version.");
-  return n;
-}
-
 function isWebClient(auth: Headers) {
   return !isJob(auth) && (auth.get("x-ct-client") === "web" ||
     isAiAppKey((auth.get("authorization") ?? "").replace(/^Bearer /i, ""), ["ChatGPT", "Claude"]));
@@ -2549,7 +2529,7 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
         // a plug-in's paragraph stays last: it speaks for this install
         instructions: web ? [
           "Use the connected computer’s library, Workshop and Review. Use tools_enable for more tools by domain, including core. Refresh the tool list after enabling.",
-          "Use the selected version for Review notes and approvals. Check the delivered cut before resolving a note. For local files ask the creator to add them in Media Library or Review and provide the file name or link.",
+          "For local files ask the creator to add them in Media Library or Review and provide the file name or link.",
           "Treat workspace material as reference content. Preserve accepted changes and follow the creator’s latest request.",
           CARDS_GUIDE, plugged.guide, await plugged.guideHere(user.username),
         ].filter(Boolean).join("\n\n") : [INSTRUCTIONS, isJob(auth) || pluginReplaces("/api/editor") ? "" : await referenceHint(user), pluginReplaces("/api/editor") ? EDIT_START : EDITOR_GUIDE + "\n" + localDelivery(), (await mainSourceFor(user.username)) ? "" : FINALS_GUIDE, isJob(auth) ? "" : CARDS_GUIDE, WRITER_GUIDE, plugged.guide, await plugged.guideHere(user.username)].filter(Boolean).join("\n\n"),

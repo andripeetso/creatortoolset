@@ -9,6 +9,7 @@ import { inProjectOf, projectOf } from "../lib/project-of";
 import { announce } from "../lib/sync";
 import { currentWorkspaceId } from "../lib/workspace-scope";
 import { workspacePermissionsOf } from "../lib/workspaces";
+import { latestDecision } from "../review-decisions";
 import { purgeReviewAsset, readMetaSync, trashAsset } from "../review";
 import { mayChange, mayUse, type SessionUser } from "../users";
 import { allEdits, draftNames, editDir, editRole, editWorkspacePerms, jobsOf, mayRename, ownerOf, purgeEdit, readEdit, readStep, saveEdit, type EditMeta } from "./store";
@@ -87,10 +88,10 @@ function classifyEdit(edit: EditMeta, metas: ReviewMeta[]): { reason: CleanupRea
   const running = jobs.some((j) => j.state === "queued" || j.state === "running");
   const live = metas.filter((m) => !m.deletedAt);
 
-  if (!running && metas.length > 0 && (live.length === 0 || live.every((m) => m.approval?.status === "rejected"))) {
+  if (!running && metas.length > 0 && (live.length === 0 || live.every((m) => latestDecision(m)?.status === "rejected"))) {
     return { reason: "rejected", running };
   }
-  if (live.some((m) => m.approval?.status === "approved")) return { reason: "approved", running };
+  if (live.some((m) => latestDecision(m)?.status === "approved")) return { reason: "approved", running };
   if (live.length > 0 || running) return { reason: "review", running };
 
   const last = jobs.at(-1);
@@ -361,7 +362,7 @@ editorCleanupApp.post("/:id/discard", async (c) => {
     const meta = readMetaSync(aid);
     if (!meta || meta.deletedAt) continue;
     const live = meta.versions.filter((v) => !v.removed);
-    if (live.length > 1 || live.some((v) => v.n > 1) || meta.approval?.status === "approved") {
+    if (live.length > 1 || live.some((v) => v.n > 1) || latestDecision(meta)?.status === "approved") {
       return c.json({ error: "This edit already has later or approved drafts — reject a draft instead of moving it to trash", code: "conflict" }, 409);
     }
   }

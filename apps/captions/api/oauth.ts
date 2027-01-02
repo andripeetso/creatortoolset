@@ -227,8 +227,18 @@ oauthApp.post("/oauth/authorize", async (c) => {
  * that key's id. Refreshing replaces only the refreshed key (`replaceKeyId`); a new sign-in replaces only this client's own
  * earlier key, so the same app's session on another device keeps working.
  */
-const issueToken = (user: UserRecord, clientId: string, clientName: string, replaceKeyId?: string) => {
-  const { id, key } = newAiKey(user, clientName, true, replaceKeyId, clientId);
+export function installGrant(user: UserRecord, app: string, computer: string) {
+  const client = sign("client", { n: app, r: [], m: "none", i: "connect:" + computer } satisfies Client);
+  const previous = user.aiKeys?.find(k => k.client === `connect:${computer}:${app}`);
+  const made = newAiKey(user, app, true, previous?.id, client);
+  const token = tokenFor(user, client, made);
+  return { ...made, renewal: { client, refresh: token.refresh_token, expiresIn: token.expires_in } };
+}
+
+const issueToken = (user: UserRecord, clientId: string, clientName: string, replaceKeyId?: string) =>
+  tokenFor(user, clientId, newAiKey(user, clientName, true, replaceKeyId, clientId));
+
+function tokenFor(user: UserRecord, clientId: string, { id, key }: { id: string; key: string }) {
   const entry = user.aiKeys?.find((k) => k.id === id);
   const expiresIn = entry?.expires ? Math.max(1, Math.round((entry.expires - Date.now()) / 1000)) : undefined;
   const refreshToken = sign("refresh", { u: user.username, c: clientId, k: id, e: Date.now() + REFRESH_MS } satisfies Refresh);
@@ -238,7 +248,7 @@ const issueToken = (user: UserRecord, clientId: string, clientName: string, repl
     ...(expiresIn !== undefined ? { expires_in: expiresIn } : {}),
     refresh_token: refreshToken,
   };
-};
+}
 
 oauthApp.post("/api/oauth/token", async (c) => {
   c.header("Cache-Control", "no-store");

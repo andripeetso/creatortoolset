@@ -1,4 +1,4 @@
-import { decisionCut, latestDecision } from "./review-decisions";
+import { decisionCut, latestDecision, reviewDecisions } from "./review-decisions";
 import { attachMap, MapError, productionHistory, type Production } from "./editor/production-map";
 import { Hono, type Context } from "hono";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -1534,7 +1534,7 @@ const approvedVersion = (m: Meta): Version | undefined => {
 wantCopies("review", async ([id, createdAt], pushedAt) => {
   const m = await readMeta(id ?? "");
   const v = m?.versions.find((x) => String(x.createdAt) === createdAt);
-  if (!m || !v || v.removed || m.approval?.status === "rejected") return false;
+  if (!m || !v || v.removed || latestDecision(m)?.status === "rejected") return false;
   return approvedVersion(m) === v || copyIsFresh(pushedAt);
 });
 
@@ -2634,9 +2634,10 @@ reviewApp.on(["GET", "POST"], "/assets/:id/production", async (c) => {
         if (selected.map?.revision !== rev) selected.map = await load(selected.version.n, rev);
         if (!selected.map) return c.json({ error: "No such production revision" }, 404);
       }
-      const approved = approvedVersion(v.meta);
+      const version = selected?.version ?? v.meta.versions.at(-1);
+      const decision = version && reviewDecisions(v.meta).decisions.get(version.n);
       return c.json({ ...productionHistory(cuts, query, comments, id), ...(selected && { revisions }),
-        approval: { status: v.meta.approval?.status, at: v.meta.approval?.at, version: approved?.n, version_id: approved?.versionId } });
+        approval: { status: decision?.status ?? "none", at: decision?.at, version: version?.n, version_id: version?.versionId } });
     } catch (e) {
       if (e instanceof MapError) return c.json({ error: e.message }, 400);
       throw e;
@@ -3136,7 +3137,7 @@ reviewApp.post("/trash/:id/restore", async (c) => {
   });
   if (!restored) return c.json({ error: "Already restored" }, 409);
   await syncLibrary(m.id);
-  emitEvent("review.approval", { asset: m.id, owner: m.owner, status: m.approval.status });
+  emitEvent("review.approval", { asset: m.id, owner: m.owner, status: latestDecision(m)?.status ?? "none" });
   return c.json(publicAsset(m, true));
 });
 
@@ -3193,7 +3194,10 @@ export async function purgeStaleUploads(now = Date.now()): Promise<number> {
 }
 
 /** A video Rejected before `before` and not changed since. */
-export const rejectedBefore = (m: Meta, before: number) => m.approval?.status === "rejected" && (m.approval.at ?? Infinity) < before && m.updatedAt < before;
+export const rejectedBefore = (m: Meta, before: number) => {
+  const decision = latestDecision(m);
+  return decision?.status === "rejected" && (decision.at ?? Infinity) < before && m.updatedAt < before;
+};
 /** When a video's comments last changed (a comment counts as a change), 0 without any. */
 const commentedAt = async (id: string) => (await stat(commentsPath(id)).catch(() => null))?.mtimeMs ?? 0;
 
@@ -3763,8 +3767,9 @@ export async function notifyWorkshopOwner(owner: string, note: { kind: "producin
 export async function setApproval(id: string, status: Approval, by: string, only?: Approval): Promise<Meta | null> {
   let moved = false;
   const meta = await updateMeta(id, (m) => {
-    if (only && m.approval.status !== only) return;
-    if (!canMove(APPROVAL_MOVES, m.approval.status, status)) return;
+    const current = latestDecision(m)?.status ?? "none";
+    if (only && current !== only) return;
+    if (!canMove(APPROVAL_MOVES, current, status)) return;
     m.approval = { status, by, at: Date.now(), of: m.versions.at(-1)?.createdAt };
     m.approvals = [
       ...(m.approvals ?? []),
@@ -3877,17 +3882,16 @@ export async function waitingFor(owner: string): Promise<{ asset: string; name: 
   const here = await inWorkspace(owner);
   const all = await allMetas();
   const visible = await Promise.all(
-    all.map(async (m) => (!m.deletedAt && m.approval.status === "needs_review" && (await here.canSeeVideo(m)) ? m : null)),
+    all.map(async (m) => (!m.deletedAt && latestDecision(m)?.status === "needs_review" && (await here.canSeeVideo(m)) ? m : null)),
   );
   return visible
     .filter((m): m is Meta => !!m)
-    .sort((a, b) => (b.approval.at ?? b.updatedAt) - (a.approval.at ?? a.updatedAt))
     .map((m) => ({
       asset: m.id,
       name: m.name,
       ...(m.projectId && projects.get(m.projectId) ? { project: projects.get(m.projectId) } : {}),
-      at: m.approval.at ?? m.updatedAt,
-    }));
+      at: latestDecision(m)?.at ?? m.updatedAt,
+    })).sort((a, b) => b.at - a.at);
 }
 
 /**

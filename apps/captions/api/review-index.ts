@@ -1,3 +1,4 @@
+import { latestDecision, type Decisions } from "./review-decisions";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -21,6 +22,8 @@ export interface IndexedReviewMeta {
   workspaceId?: string | null;
   share?: { token: string; enabled?: boolean; download?: boolean } | null;
   shareToken?: string | null;
+  versions?: Decisions["versions"];
+  approvals?: Decisions["approvals"];
   approval?: { status: string; by?: string; at?: number; of?: number } | null;
   status?: string | null;
   /** `review.ts` stores `deletedAt`; callers may also pass `trashedAt`. */
@@ -134,11 +137,9 @@ function normalizeReviewRow(meta: IndexedReviewMeta) {
     : typeof meta.shareToken === "string" && meta.shareToken.length > 0
       ? meta.shareToken
       : null;
-  const status = typeof meta.approval?.status === "string" && meta.approval.status.length > 0
-    ? meta.approval.status
-    : typeof meta.status === "string" && meta.status.length > 0
-      ? meta.status
-      : null;
+  const status = meta.versions
+    ? latestDecision({ versions: meta.versions, approvals: meta.approvals, approval: meta.approval ?? undefined })?.status ?? "none"
+    : meta.approval?.status || meta.status || null;
   const trashedAt = typeof meta.deletedAt === "number" && Number.isFinite(meta.deletedAt)
     ? meta.deletedAt
     : typeof meta.trashedAt === "number" && Number.isFinite(meta.trashedAt)

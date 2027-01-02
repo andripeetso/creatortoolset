@@ -132,9 +132,9 @@ export function accountOfToken(token: string): string {
  * BrokerError(404, "unknown_computer") when the account no longer has this computer, and 404 "not_found" on a broker
  * that does not take AI apps yet.
  */
-export async function sendAiGrant(s: ConnectState, app: string, key: string | null): Promise<void> {
+export async function sendAiGrant(s: ConnectState, app: string, key: string | null, renewal?: { client: string; refresh: string; expiresIn?: number }): Promise<void> {
   const k = computerKey();
-  const payload = JSON.stringify({ purpose: "ai-grant", computer_id: s.computerId, at: Math.floor(Date.now() / 1000), jti: randomUUID(), app, key });
+  const payload = JSON.stringify({ purpose: "ai-grant", computer_id: s.computerId, at: Math.floor(Date.now() / 1000), jti: randomUUID(), app, key, renewal });
   await call(s.brokerUrl, `/v1/computers/${s.computerId}/ai-grant`, {
     body: {
       public_key: k.publicKey.export({ type: "spki", format: "der" }).toString("base64"),

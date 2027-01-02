@@ -55,7 +55,7 @@ import { DEFAULT_MAC_PERMISSIONS } from "../contracts/work-prefs";
 import { RETRY, SOUNDS, type ActionNeeded, type Intake, type Sound } from "../contracts/library";
 import { onActionDone, publicOrigin } from "./lib/action-done";
 import { onEvent } from "./lib/events";
-import { decisionCut, latestDecision } from "./review-decisions";
+import { reviewDecisions, latestDecision } from "./review-decisions";
 import { readCommentsSync, readMetaSync } from "./review";
 import { draftNames, markDraft, readDraft, readStep } from "./editor/store";
 import { editProposal, editProposalReply } from "./mcp-tools/edit-proposal";
@@ -2415,22 +2415,23 @@ export const projectLine = (project: { id: string; name: string }) =>
  * marks, and a reply that only did what the message named made a draft that ignored them. A video a reply only showed
  * (cut.shown) is another chat's work: its comments stay there.
  */
-function ownOpenNotes(username: string, messages: AssistantMessage[]) {
+function reviewSnapshot(username: string, messages: AssistantMessage[]) {
   const assets = [...new Set(messages.flatMap((m) => (m.media ?? []).flatMap((v) => (v.cut && !v.cut.shown ? [v.cut.asset] : []))).reverse())];
-  const out: Array<{ asset: string; name: string; n: number; own: ReturnType<typeof readCommentsSync> }> = [];
+  const out: Array<{ asset: string; name: string; n: number; status: string; open: number; own: ReturnType<typeof readCommentsSync> }> = [];
   for (const asset of assets) {
     const meta = readMetaSync(asset);
     if (!meta || meta.deletedAt) continue;
-    // A decision settles earlier comments on its own version only.
-    // (four written on an approved video minutes before a message never reached the AI with it)
-    const settled = meta.approval?.status === "rejected" || meta.approval?.status === "approved" ? (meta.approval.at ?? Infinity) : 0;
-    const kept = new Set(meta.versions.filter((x) => !x.removed).map((x) => x.n));
+    const { decisions, latest } = reviewDecisions(meta);
+    const kept = new Set(meta.versions.filter(v => !v.removed).map(v => v.n));
     const n = Math.max(0, ...kept);
-    const decided = decisionCut(meta.versions, meta.approval)?.n ?? (meta.approval?.of === undefined ? n : undefined);
-    const own = readCommentsSync(asset).filter((c) => kept.has(c.version) && !c.parentId && !c.resolved && c.user === username && !c.ai && c.text.trim() &&
-      (c.version !== decided || Math.max(c.createdAt, c.editedAt ?? 0) > settled));
-    if (!own.length) continue;
-    out.push({ asset, name: meta.name, n, own });
+    const threads = readCommentsSync(asset).filter(c => kept.has(c.version) && !c.parentId && !c.resolved && !c.ai && c.text.trim());
+    const own = threads.filter(c => {
+      if (c.user !== username) return false;
+      const decision = decisions.get(c.version);
+      return !decision || !["approved", "rejected"].includes(decision.status) ||
+        Math.max(c.createdAt, c.editedAt ?? 0) > (decision.at ?? Infinity);
+    });
+    out.push({ asset, name: meta.name, n, own, status: latest?.status ?? "", open: threads.filter(c => c.version === n).length });
   }
   return out;
 }
@@ -2448,7 +2449,7 @@ function noteSplit(username: string, messages: AssistantMessage[]) {
   });
   const fresh: string[] = [];
   const told: string[] = [];
-  for (const v of ownOpenNotes(username, messages)) for (const c of v.own) (at.has(c.id) && at.get(c.id)! >= (c.editedAt ?? 0) ? told : fresh).push(c.id);
+  for (const v of reviewSnapshot(username, messages)) for (const c of v.own) (at.has(c.id) && at.get(c.id)! >= (c.editedAt ?? 0) ? told : fresh).push(c.id);
   return { fresh, told };
 }
 
@@ -2464,23 +2465,29 @@ export function noteStamp(username: string, messages: AssistantMessage[], want: 
 }
 
 /** The comments the person's last own message took (`only`), as a turn is told them, and one line for the others still open. */
-export function openNotes(username: string, messages: AssistantMessage[], only: ReadonlySet<string>): string {
+export function openNotes(username: string, messages: AssistantMessage[], only: ReadonlySet<string>, reviews = reviewSnapshot(username, messages), canFetch = false): string {
   let earlier = 0;
-  const out = ownOpenNotes(username, messages).flatMap(({ asset, name, n, own: every }) => {
+  let abbreviated = false;
+  const out = reviews.flatMap(({ asset, name, n, own: every }) => {
     const own = every.filter((c) => only.has(c.id));
     earlier += every.length - own.length;
     return !own.length ? [] : [
     `- Draft ${n} of ${JSON.stringify(name)} (/review/${asset}?v=${n}):`,
     ...own.map((c) => {
       const at = typeof c.t === "number" && Number.isFinite(c.t) ? `at ${Math.floor(c.t / 60)}:${String(Math.floor(c.t % 60)).padStart(2, "0")}: ` : "";
-      return `  - ${c.id}${c.version === n ? "" : ` (left open on Draft ${c.version}, at its time there)`}, ${at}${JSON.stringify(c.text.trim())}`;
+      const text = c.text.trim();
+      const brief = canFetch && text.length > 280;
+      if (brief) abbreviated = true;
+      return `  - ${c.id}${c.version === n ? "" : ` (left open on Draft ${c.version}, at its time there)`}, ${at}${JSON.stringify(brief ? text.slice(0, 280) : text)}${brief ? " [excerpt]" : ""}`;
     }),
     ];
   });
   // not said again word for word, and not forgotten: a draft that ignored the open ones was the bug this section fixed
   const rest = earlier ? `${earlier} more of the user's Review comments on this chat's videos are still open and not repeated here (given earlier in this chat, or not sent yet): get_review lists them. Check which still apply to the requested cut before changing it.` : "";
   if (!out.length) return rest;
-  return [`The user's open comments in Review on the videos this chat made: respect the latest request, including requests to wait or inspect only. Approval of a sample is not approval of a full cut. Match older notes to the current scene (feedback_trace when available), not the old timecode. Preserve accepted changes. For repeated problems inspect similar moments throughout the cut. If wording changed, reconcile the script, performance and captions. Verify the affected range in each requested export, including sound and adjacent cuts, before resolving a note. Report outstanding items and link each delivered version.\n${out.join("\n")}`, rest].filter(Boolean).join("\n");
+  return ["The user's open comments in Review on the videos this chat made:",
+    abbreviated && "Before acting on excerpts, read their full text with get_review using the asset ID and comment_ids.",
+    out.join("\n"), rest].filter(Boolean).join("\n");
 }
 
 /** The most a prompt says of what the user wrote before its window. */
@@ -2505,22 +2512,16 @@ const STANDS: Record<string, string> = { approved: "approved", changes: "sent ba
  * latest few, and a video the user turned down has to stay out: a new session listed all eight episodes again, two of
  * them rejected days before, and the user rejected one a second time.
  */
-function videosNow(messages: AssistantMessage[]): string {
-  const assets = [...new Set(messages.flatMap((m) => (m.media ?? []).flatMap((v) => (v.cut && !v.cut.shown ? [v.cut.asset] : []))))];
+function videosNow(reviews: ReturnType<typeof reviewSnapshot>): string {
   let rejected = false;
-  const lines = assets.flatMap((asset) => {
-    const meta = readMetaSync(asset);
-    if (!meta || meta.deletedAt) return [];
-    const at = `- ${JSON.stringify(meta.name)} (/review/${asset})`;
-    const status = latestDecision(meta)?.status ?? "";
+  const lines = reviews.map(({ asset, name, n, status, open }) => {
+    const at = `- ${JSON.stringify(name)} (/review/${asset})`;
     if (status === "rejected") {
       rejected = true;
-      return [`${at}: rejected`];
+      return `${at}: rejected`;
     }
-    const kept = meta.versions.filter((x) => !x.removed).map((x) => x.n);
-    const open = readCommentsSync(asset).filter((c) => c.version === kept.at(-1) && !c.parentId && !c.resolved && !c.ai && c.text.trim()).length;
-    return [`${at}: Draft ${Math.max(0, ...kept)}, ${STANDS[status] ?? "waiting for the user's review"}${open ? `, ${open} open comment${open === 1 ? "" : "s"}` : ""}`];
-  });
+    return `${at}: Draft ${n}, ${STANDS[status] ?? "waiting for the user's review"}${open ? `, ${open} open comment${open === 1 ? "" : "s"}` : ""}`;
+  }).reverse();
   if (lines.length < 2) return "";
   const out = rejected ? "\nA rejected video is out: the user turned it down. Never make a new draft of it, bring its parts back into another video, or count it among their videos, unless they ask for it by name." : "";
   const again = lines.some((l) => l.includes(", approved")) ? "\nAn approved video stays as it is. When the user asks for a change to one, set it to changes (review_set_approval) before you start, so Review says it is being reworked, and say in your reply that it will need their review again." : "";
@@ -2533,7 +2534,7 @@ export function promptFor(
   messages: AssistantMessage[],
   input?: TurnInput,
   folder = false,
-  opts?: { ledger?: ChatLedger; hasReadTool?: boolean; historyTool?: boolean; all?: AssistantMessage[] },
+  opts?: { ledger?: ChatLedger; hasReadTool?: boolean; historyTool?: boolean; reviews?: ReturnType<typeof reviewSnapshot>; all?: AssistantMessage[] },
 ): string {
   const newest = input ? [...messages].reverse().find((m) => m.role === "user") : undefined;
   const done = messages.filter((m) => m.status !== "thinking");
@@ -2558,7 +2559,8 @@ export function promptFor(
   // after its last reply, and a comment on any other video was dropped without a word
   const whole = (opts?.all ?? messages).filter((m) => m.status !== "thinking");
   const continuing = newest?.woke && !newest.resumeOf ? latestJob(whole) : undefined;
-  const notes = openNotes(username, whole, new Set(plain ? [] : asked?.notes));
+  const reviews = opts?.reviews ?? reviewSnapshot(username, whole);
+  const notes = openNotes(username, whole, new Set(plain ? [] : asked?.notes), reviews, opts?.historyTool);
   const sections = [
     earlier,
     older > 0 ? saidBefore(username, done.slice(0, -HISTORY), folder) : "",
@@ -2568,7 +2570,7 @@ export function promptFor(
       ? [`Original request: ${promptWords(username, continuing.original, folder)}`, marks(username, continuing.original, folder)].filter(Boolean).join("\n") : "",
     continuing && checkpointNote(continuing.history),
     editProposalReply(whole, newest),
-    videosNow(whole),
+    videosNow(reviews),
     notes && plain ? "The user sent their last message without their open Review comments: leave those comments for later, unless the message asks for them." : notes,
     facts.length ? facts.join("\n") : "",
     clock ? `${clock}\n\nAnswer the user's last message.` : "Answer the user's last message.",
@@ -3781,12 +3783,13 @@ function startHeld(
   const ownerChat = chatForList(conv, list);
   const hasReadTool = route.instance.driver === "claude";
   const separate = chat.length < i + 1;
-  const full = promptFor(username, chat, input, keeps, { ledger: separate ? undefined : ownerChat?.ledger, hasReadTool, historyTool: hasTools(route) });
+  const reviews = reviewSnapshot(username, chat);
+  const full = promptFor(username, chat, input, keeps, { reviews, ledger: separate ? undefined : ownerChat?.ledger, hasReadTool, historyTool: hasTools(route) });
   // the CLI keeps the chat in a session on the Mac: a turn that reopens it is sent only what came after its last reply
   const keeping = keepsSession(route);
   const again = keeping ? reopen(ownerChat?.session, route, chat, reply.id) : undefined;
   const session = keeping ? { key: separate ? chat[0]!.id : ownerChat?.id ?? reply.id, resume: again?.id, fork: again?.fork, full } : undefined;
-  const prompt = again ? promptFor(username, again.since, input, keeps, { hasReadTool, all: chat }) : full;
+  const prompt = again ? promptFor(username, again.since, input, keeps, { reviews, historyTool: hasTools(route), hasReadTool, all: chat }) : full;
   void runTurn(username, reply.id, route, h.url, prompt, knows, filesFor(username, chat, asked.id, input, keeps), !!asked.internal, session).then(() => {
     // a usage limit stopped it: what it needs to carry on when the limit resets (pump)
     if (!messageOf(username, reply.id)?.limit?.until) return;
@@ -4017,11 +4020,12 @@ export async function runInChat(
   save(username);
   tell(username, reply.id);
   const hasReadTool = o.route.instance.driver === "claude";
-  const full = `${o.preface}\n\n${promptFor(username, o.fresh ? [asked] : chat.messages, undefined, false, { ledger: o.fresh ? undefined : chat.ledger, hasReadTool, historyTool: hasTools(o.route) })}`;
+  const reviews = reviewSnapshot(username, o.fresh ? [asked] : chat.messages);
+  const full = `${o.preface}\n\n${promptFor(username, o.fresh ? [asked] : chat.messages, undefined, false, { reviews, ledger: o.fresh ? undefined : chat.ledger, hasReadTool, historyTool: hasTools(o.route) })}`;
   // a run that carries the chat on keeps its session as a dock turn does; a fresh one (its prompt alone) keeps none
   const keeping = !o.fresh && keepsSession(o.route);
   const again = keeping ? reopen(chat.session, o.route, chat.messages, reply.id) : undefined;
-  const prompt = again ? `${o.preface}\n\n${promptFor(username, again.since, undefined, false, { hasReadTool, all: chat.messages })}` : full;
+  const prompt = again ? `${o.preface}\n\n${promptFor(username, again.since, undefined, false, { reviews: o.fresh ? undefined : reviews, historyTool: hasTools(o.route), hasReadTool, all: chat.messages })}` : full;
   const session = keeping ? { key: chat.id, resume: again?.id, fork: again?.fork, full } : undefined;
   const stop = new AbortController();
   // the task's own Stop (automations.ts) stops it as the dock's Stop does

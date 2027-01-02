@@ -3,7 +3,8 @@ import { getConnInfo } from "@hono/node-server/conninfo";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { env } from "../lib/env";
-import { dropAiKey, findUser, newAiKey, type SessionUser } from "../users";
+import { installGrant } from "../oauth";
+import { dropAiKey, findUser, type SessionUser } from "../users";
 import { viaTunnel, type AuthVars } from "../auth";
 import { BrokerError, accountOfToken, linkThisComputer, pollDeviceGrant, sendAiGrant, startDeviceGrant } from "./broker";
 import { startConnector, stopConnector, unlinkConnector } from "./connector";
@@ -105,9 +106,9 @@ connectApp.post("/ai", async (c) => {
 
   // the key is made here and the broker is told; if the broker refuses, this key is taken back, so none works unannounced
   // one key per app per computer: a press again on this computer replaces its key, another computer's stays
-  const made = newAiKey(user, app, true, undefined, `connect:${s.computerId}:${app}`);
+  const made = installGrant(user, app, s.computerId);
   try {
-    await sendAiGrant(s, app, made.key);
+    await sendAiGrant(s, app, made.key, made.renewal);
   } catch (e) {
     dropAiKey(user, made.id);
     if (e instanceof BrokerError && e.code === "unknown_computer") return c.json({ error: "This computer isn't linked to your account any more. Link it again." }, 502);

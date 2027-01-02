@@ -33,7 +33,7 @@ let pc: Awaited<ReturnType<typeof fakeComputer>>;
 /** A person's computer as the broker reaches it: the app's sign-in for AI apps, its MCP route and a card's picture. */
 async function fakeComputer() {
   // host: the tunnel hostname this computer is reached at (a real one reads it from the request)
-  const state = { key: `ctk_${'a'.repeat(48)}`, down: false, challenge: '', host: `pc.${ZONE}`, seen: [] as { path: string; auth: string | null; body: string }[] };
+  const state = { pause: undefined as undefined | ((path: string) => Promise<void>), key: `ctk_${'a'.repeat(48)}`, down: false, challenge: '', host: `pc.${ZONE}`, seen: [] as { path: string; auth: string | null; body: string }[] };
   const http = createServer(async (req, res) => {
     let body = '';
     for await (const c of req) body += c;
@@ -43,11 +43,13 @@ async function fakeComputer() {
       res.writeHead(status, { 'content-type': type });
       res.end(typeof value === 'string' ? value : JSON.stringify(value));
     };
+    await state.pause?.(path);
     if (state.down) return send(502, '<html>Bad gateway</html>', 'text/html');
     if (path === '/api/oauth/register') return send(201, { client_id: 'computer-client-1' });
     if (path === '/api/oauth/token') {
       const p = new URLSearchParams(body);
       if (p.get('grant_type') === 'refresh_token' && p.get('refresh_token') === 'first' && p.get('client_id') === 'computer-client-1') {
+        if (state.key !== `ctk_${'a'.repeat(48)}`) return send(400, { error: 'invalid_grant' });
         state.key = `ctk_${'b'.repeat(48)}`;
         return send(200, { access_token: state.key, refresh_token: 'second', expires_in: 3600 });
       }
@@ -162,6 +164,51 @@ async function connected(account = 'acct-1') {
   const a = await approve(s.req, c.id, acct(account));
   const t = await tokenFrom(a.json.redirect!, s);
   return { c, s, token: t.json.access_token! };
+}
+
+async function installed() {
+  const c = addComputer();
+  const renewal = { client: 'computer-client-1', refresh: 'first', expiresIn: 301 };
+  const r = await post(`/v1/computers/${c.id}/ai-grant`, c.signed({ purpose: 'ai-grant', computer_id: c.id, at: clock, app: 'ChatGPT', key: pc.state.key, renewal }));
+  assert.equal(r.status, 200);
+  const s = await startSignIn();
+  const a = await approve(s.req, c.id);
+  return { c, token: (await tokenFrom(a.json.redirect!, s)).json.access_token! };
+}
+
+test('Mac installs renew once at five minutes remaining after an outage', async () => {
+  const { token } = await installed();
+  const ping = () => mcp(token, rpc('ping'));
+  const refreshes = () => pc.state.seen.filter(r => r.body.includes('grant_type=refresh_token')).length;
+  assert.equal((await ping()).status, 200);
+  assert.equal(refreshes(), 0);
+  clock++;
+  pc.state.down = true;
+  await ping();
+  assert.equal(refreshes(), 1);
+  pc.state.down = false;
+  const replies = await Promise.all([ping(), ping(), ping()]);
+  for (const r of replies) assert.deepEqual(await r.json(), { jsonrpc: '2.0', id: 1, result: { echo: 'ping' } });
+  assert.equal(refreshes(), 2);
+});
+
+for (const path of ['/api/mcp', '/api/oauth/token']) {
+  test('a reconnect survives a delayed response from ' + path, async () => {
+    const { c, token } = await installed();
+    if (path.endsWith('token')) clock++;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let entered!: () => void;
+    const ready = new Promise<void>(resolve => { entered = resolve; });
+    pc.state.pause = async p => { if (p === path) { entered(); await gate; } };
+    const pending = mcp(token, rpc('ping'));
+    await ready;
+    pc.state.key = `ctk_${'c'.repeat(48)}`;
+    try { assert.equal((await c.allow('ChatGPT')).status, 200); } finally { release(); }
+    await pending;
+    pc.state.pause = undefined;
+    assert.deepEqual(await (await mcp(token, rpc('ping'))).json(), { jsonrpc: '2.0', id: 1, result: { echo: 'ping' } });
+  });
 }
 
 test('without its secret the broker has none of this', async () => {

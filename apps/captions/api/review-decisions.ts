@@ -1,9 +1,10 @@
 /** The last decision on each cut. New events follow the cut even when versions are reordered. */
 type Cut = { n: number; createdAt: number };
-export type Decisions = {
+type Decision<S extends string> = { status: S; by?: string; of?: number; at?: number };
+export type Decisions<S extends string = string> = {
   versions: Cut[];
-  approval?: { status: string; of?: number; at?: number };
-  approvals?: { status: string; version?: number; of?: number; at: string }[];
+  approval?: Decision<S>;
+  approvals?: { status: S; by?: string; version?: number; of?: number; at: string }[];
 };
 
 export function decisionCut<T extends Cut>(versions: T[], decision?: { of?: number; at?: number }) {
@@ -12,23 +13,23 @@ export function decisionCut<T extends Cut>(versions: T[], decision?: { of?: numb
   return versions.filter(v => v.createdAt <= (decision.at ?? Infinity)).at(-1);
 }
 
-/** Older records sometimes lack both the cut identity and its creation time. */
-export function latestDecision<T extends Decisions["approval"]>(asset: { versions: Cut[]; approval?: T }) {
-  const latest = asset.versions.at(-1);
-  const cut = decisionCut(asset.versions, asset.approval);
-  if (cut) return cut === latest ? asset.approval : undefined;
-  return asset.approval?.of == null && !latest?.createdAt ? asset.approval : undefined;
+export function reviewDecisions<S extends string>({ versions = [], approval, approvals }: Decisions<S>) {
+  const decisions = new Map<number, Decision<S>>();
+  const byTime = new Map(versions.map(v => [v.createdAt, v]));
+  const byNumber = new Map(versions.map(v => [v.n, v]));
+  for (const entry of approvals ?? []) {
+    const at = Date.parse(entry.at);
+    const cut = entry.of !== undefined ? byTime.get(entry.of) : entry.version == null ? undefined : byNumber.get(entry.version);
+    if (!cut || (entry.of === undefined && !(cut.createdAt <= at))) continue;
+    decisions.set(cut.n, { status: entry.status, by: entry.by, of: cut.createdAt, at });
+  }
+  const latest = versions.at(-1);
+  const cut = decisionCut(versions, approval) ?? (approval?.of == null && !latest?.createdAt ? latest : undefined);
+  if (cut && approval) decisions.set(cut.n, approval);
+  const byVersion = new Map([...decisions].map(([n, d]) => [n, d.status]));
+  return { decisions, byVersion, latest: latest && decisions.get(latest.n) };
 }
 
-export function reviewDecisions({ versions = [], approval, approvals }: Decisions) {
-  const byVersion = new Map<number, string>();
-  for (const entry of approvals ?? []) {
-    const cut = entry.of !== undefined
-      ? decisionCut(versions, { of: entry.of })
-      : versions.find(v => v.n === entry.version && v.createdAt <= Date.parse(entry.at));
-    if (cut) byVersion.set(cut.n, entry.status);
-  }
-  const current = decisionCut(versions, approval)?.n;
-  if (current !== undefined && approval) byVersion.set(current, approval.status);
-  return { byVersion, current };
+export function latestDecision<S extends string>(asset: Decisions<S>) {
+  return reviewDecisions(asset).latest;
 }

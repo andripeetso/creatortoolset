@@ -464,11 +464,19 @@ describe("review", () => {
     const names = (x: { versions: { n: number; name: string }[] }) => x.versions.map((v) => `${v.n}:${v.name}`);
     const source = (n: number) => readFileSync(path.join(dataDir, "review", s1.id, `v${n}`, "source"), "utf-8");
 
+    const approve = (status: string) => app.request(`/assets/${s1.id}/approval`, json({ status }));
+    expect((await approve("approved")).status).toBe(200);
+
     // every version exactly once, or nothing moves
     expect((await app.request(`/assets/${s1.id}/order`, json({ order: [1, 1, 2] }))).status).toBe(400);
     // s2 to the top: it leads and names the video, its file and comment go with it
     const moved = await read(app.request(`/assets/${s1.id}/order`, json({ order: [1, 3, 2] })));
     expect(moved.name).toBe("s2");
+    expect(moved.approval.status).toBe("none");
+    expect((await approve("changes")).status).toBe(200);
+    const reorder = () => read(app.request(`/assets/${s1.id}/order`, json({ order: [1, 3, 2] })));
+    expect((await reorder()).approval.status).toBe("approved");
+    expect((await reorder()).approval.status).toBe("changes");
     expect(names(moved)).toEqual(["1:s1.mp4", "2:s3.mp4", "3:s2.mp4"]);
     expect([source(2), source(3)]).toEqual(["s3.mp4", "s2.mp4"]);
     expect((await read(app.request(`/assets/${s1.id}`))).comments).toMatchObject([{ version: 3, text: "on s2" }]);

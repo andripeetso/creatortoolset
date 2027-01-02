@@ -327,6 +327,22 @@ describe("OAuth refresh tokens", () => {
       body: new URLSearchParams({ grant_type: "refresh_token", ...body }),
     });
 
+  it("renews a Mac installation and invalidates its previous key", async () => {
+    const { installGrant } = await import("./oauth");
+    const owner = findUser("oauthowner")!;
+    const legacy = newAiKey(owner, "Claude", true, undefined, "connect:test-computer:Claude");
+    const { key, renewal } = installGrant(owner, "Claude", "test-computer");
+    expect((await mcp("Bearer " + legacy.key)).status).toBe(401);
+    expect(renewal.expiresIn).toBeGreaterThan(0);
+    const res = await refresh({ client_id: renewal.client, refresh_token: renewal.refresh });
+    expect(res.status).toBe(200);
+    const next = await res.json() as { access_token: string };
+    expect((await mcp("Bearer " + key)).status).toBe(401);
+    expect((await mcp("Bearer " + next.access_token)).status).toBe(200);
+    installGrant(owner, "Claude", "test-computer");
+    expect((await mcp("Bearer " + next.access_token)).status).toBe(401);
+  });
+
   it("advertises refresh_token, rotates access and refresh tokens cleanly, and revokes on replay or Settings removal", async () => {
     const meta = (await (await app.request("/.well-known/oauth-authorization-server")).json()) as { grant_types_supported: string[] };
     expect(meta.grant_types_supported).toEqual(["authorization_code", "refresh_token"]);
