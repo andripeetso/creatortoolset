@@ -200,7 +200,7 @@ export async function directorPass(edit: EditMeta, variant: string, start = true
           now,
           directorPrompt(now.name, variant, rhythmContext(now.id, variant, policy), cardsMissNote(now, variant), policy, settings),
           isAdminHere(now.createdBy),
-          { queueIfBusy: true },
+          { queueIfBusy: true, variant },
         )
       : null;
     const next: EditMeta = { ...now, ...(started ? { directed: true } : {}) };

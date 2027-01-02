@@ -1,4 +1,4 @@
-import { insight, recordCheck, renderIdentity, savePreferences } from "./insight";
+import { checkSummary, insight, recordCheck, renderIdentity, savePreferences } from "./insight";
 import { Hono, type Context } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { defaultTrackName, EDIT_FEEDBACK_TEXT_MAX, EDIT_MODES, EDIT_SLOTS, EDIT_STEPS, TRACKS, hasLocalSources, isLocalSource, isStillSource, isTrackId, mergeEditPolicy, resolveEditPolicy, type AnyTrackId, type EditMode, type EditPolicyPatch, type EditSlot, type EditStep, type EditSummary, type Item, type Renders, type Timeline, type VersionMark, type VersionPlan } from "../../contracts/editor";
@@ -1620,7 +1620,7 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
           r.e,
           prompt,
           admin,
-          attachments.images.length ? { images: attachments.images } : undefined,
+          { variant: name, images: attachments.images },
         );
         if (chatId) {
           await serialFor(r.e.id, () =>
@@ -1695,7 +1695,7 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
         await saveCutDraft(c, r, name, d, applied.timeline, `in Review: ${count} on version ${got.at.n} (${describeEdits(applied.edits, got.tl.fps)})`);
         await syncCardsAfterCut(r.e.id, name, applied.timeline);
       }
-      const chatId = startEditTurn(r.user, r.e, prompt, admin, attachments.images.length ? { images: attachments.images } : undefined);
+      const chatId = startEditTurn(r.user, r.e, prompt, admin, { variant: name, images: attachments.images });
       if (chatId) return c.json({ ...viewFor(r), chatId, revisedBy: "chat" as const });
       if (needsSave) {
         await markDraft(r.e.id, name, d);
@@ -3424,6 +3424,7 @@ editorApp.post("/render-check", async (c) => {
     expectAudio?: unknown;
     artifact?: unknown;
     framesOnly?: unknown;
+    summaryOnly?: unknown;
     timestamps?: unknown;
     frameWidth?: unknown;
     expectedScript?: unknown;
@@ -3483,15 +3484,18 @@ editorApp.post("/render-check", async (c) => {
         ...(speechSpans.length ? { speechSpans } : {}),
         ...(expectedScript ? { expectedScript, actualWords: words } : {}),
       });
-      if (identity && mayChange(userObj, "editor", perms)) {
-        await recordCheck(e.id, variant, draft.rev ?? 0, resolved, identity, result)
-          .catch(err => console.warn("[editor] Could not save render checks", err));
-      }
+      const evidence = checkSummary(draft.rev ?? 0, result);
+      const saved = !!identity && mayChange(userObj, "editor", perms) &&
+        await recordCheck(e.id, variant, resolved, identity, evidence).catch(err => {
+          console.warn("[editor] Could not save render checks", err);
+          return false;
+        });
+      if (b?.summaryOnly === true) return c.json({ evidence: { ...evidence, current: saved }, saved });
       if (serverKind() !== "mac") {
         const { path: _path, ...safe } = result;
-        return c.json({ ...safe, speechEdges: edges });
+        return c.json({ ...safe, saved, speechEdges: edges });
       }
-      return c.json({ ...result, speechEdges: edges });
+      return c.json({ ...result, saved, speechEdges: edges });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err), code: "invalid" }, 400);
     }

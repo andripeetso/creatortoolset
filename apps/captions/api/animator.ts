@@ -1269,7 +1269,7 @@ export async function reviseAnimatorFromSymbolic(
       escapeUntrusted(feedbackText),
       UNTRUSTED_END,
     ].join("\n");
-    const chatId = startEditTurn(owner, edit, prompt, admin, images?.length ? { images } : undefined);
+    const chatId = startEditTurn(owner, edit, prompt, admin, { variant, images });
     if (chatId) return;
   }
   throw new Error(

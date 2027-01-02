@@ -393,14 +393,16 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
       if (!draftRef.current) return;
       const symbolicChanged = isSymbolicUnmaterialized(draftRef.current.symbolic) !== isSymbolicUnmaterialized(d.symbolic);
       if (!showWebEditor) {
-        if (symbolicChanged && !isSymbolicUnmaterialized(d.symbolic)) {
-          setDraft(d);
-          setNativeRetry((n) => n + 1);
-        }
+        setDraft(d);
+        if (symbolicChanged && !isSymbolicUnmaterialized(d.symbolic)) setNativeRetry((n) => n + 1);
         return;
       }
       const nextJson = JSON.stringify(d.timeline);
-      if (!symbolicChanged && (nextJson === JSON.stringify(draftRef.current.timeline) || nextJson === savedTimelineJsonRef.current)) return;
+      if (!symbolicChanged && (nextJson === JSON.stringify(draftRef.current.timeline) || nextJson === savedTimelineJsonRef.current)) {
+        // Keep the live editor's reset key, but publish the new revision, layer map and Review link together.
+        setDraft(d);
+        return;
+      }
       if (!unsavedRef.current) {
         savedTimelineJsonRef.current = null;
         setPendingDraft(null);

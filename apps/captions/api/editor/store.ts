@@ -1,7 +1,7 @@
 import { MAX_SCRIPT_CHARS } from "../../contracts/voice-direction";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { copyFile, link, mkdir, rm } from "node:fs/promises";
+import { copyFile, link, mkdir, readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { isLanguage } from "../../contracts/voice";
 import { BUILT_IN_BUNDLE, EDIT_FEEDBACK_MAX, EDIT_FEEDBACK_TEXT_MAX, EDIT_SLOTS, MAX_MOMENTS, MAX_VERSIONS, MOMENT_SHAPES, PIP_CORNERS, type DraftHistoryEntry, type MomentShape, type PipCorner, type EditIntro, type Edit, type EditBundle, type EditItem, type EditorDefaults, type EditSlot, type Timeline, type EditBrief, type EditVoice, type EditFeedback, type EditFlag, type EditJob, type EditSummary, type Line, type ReviewPreview, type Sentence, type VersionMark, type VersionPlan } from "../../contracts/editor";
@@ -129,6 +129,7 @@ export const defaultFlags = (): Record<string, boolean> => Object.fromEntries(al
 
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const root = () => path.join(env.dataDir, "editor");
+export const editPreferencesDir = () => path.join(env.dataDir, "editor-preferences");
 export const editDir = (id: string) => path.join(root(), id);
 const fileOf = (id: string) => path.join(editDir(id), "edit.json");
 export const MAX_SOURCES = 500;
@@ -1735,7 +1736,16 @@ export async function purgeEdits(before: number): Promise<number> {
 /** Deletes one edit for good, with its steps and files (stop its work first: worker.ts stopEdit). */
 export async function purgeEdit(id: string): Promise<void> {
   libraryDb().prepare("DELETE FROM edit_jobs WHERE edit_id = ?").run(id);
-  await rm(path.dirname(fileOf(id)), { recursive: true, force: true });
+  await serialFor(id, async () => {
+    // Personal notes are kept outside the shared editing folder. Erase only this edit's notes.
+    const dir = editPreferencesDir();
+    if (existsSync(dir)) {
+      for (const user of await readdir(dir, { withFileTypes: true })) {
+        if (user.isDirectory()) await rm(path.join(dir, user.name, id + ".json"), { force: true });
+      }
+    }
+    await rm(path.dirname(fileOf(id)), { recursive: true, force: true });
+  });
   try {
     deleteEditIndex(id);
   } catch {

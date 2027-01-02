@@ -2,15 +2,16 @@ import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { timelineFacts, type EditInsight, type RenderEvidence } from "../../contracts/edit-insight";
-import { env, hasTeam } from "../lib/env";
+import { EDIT_FEEDBACK_TEXT_MAX } from "../../contracts/editor";
+import { hasTeam } from "../lib/env";
 import { writeJsonAtomic } from "../lib/write-json";
 import { findUser, LOCAL_USER, mayUse } from "../users";
 import { currentPreview } from "./look";
 import type { LocalRenderCheckResult } from "./pack";
-import { draftNames, editDir, editRole, editWorkspacePerms, filedAs, newestDraft, readDraft, readEdit, seesEdit, serialFor, type EditMeta } from "./store";
+import { draftNames, editDir, editPreferencesDir, editRole, editWorkspacePerms, filedAs, newestDraft, readDraft, readEdit, seesEdit, serialFor, type EditMeta } from "./store";
 
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
-const noteFile = (id: string, user: string) => path.join(env.dataDir, "editor-preferences", digest(user), id + ".json");
+const noteFile = (id: string, user: string) => path.join(editPreferencesDir(), digest(user), id + ".json");
 const evidenceFile = (id: string, version: string) => path.join(editDir(id), "checks", digest(version) + ".json");
 
 async function stored<T>(file: string): Promise<T | undefined> {
@@ -20,6 +21,7 @@ async function stored<T>(file: string): Promise<T | undefined> {
 
 export async function savePreferences(id: string, user: string, before: string, text: string) {
   return serialFor(id, async () => {
+    if (!readEdit(id)) return false;
     const file = noteFile(id, user);
     if ((await stored<string>(file) ?? "") !== before) return false;
     await writeJsonAtomic(file, text);
@@ -34,10 +36,13 @@ export async function renderIdentity(file: string) {
 }
 type Saved = Omit<RenderEvidence, "current"> & { identity: string };
 
-export async function recordCheck(id: string, version: string, revision: number, file: string, identity: string, result: LocalRenderCheckResult) {
+export function checkSummary(revision: number, result: LocalRenderCheckResult): RenderEvidence {
   const { audio, anomalies } = result;
-  const report: Saved = {
-    identity, revision, at: Date.now(), video: result.video.ok, issues: result.issues.length,
+  return {
+    revision, at: Date.now(), current: false, video: result.video.ok, issues: result.issues.length,
+    // The script mismatch detail contains private words from a caller's expected script.
+    explanations: result.issues.map(issue => issue.startsWith("SCRIPT_COVERAGE:")
+      ? "The timeline words do not match the expected script." : issue),
     ...(!anomalies || anomalies.unchecked ? {} : { black: anomalies.blackFrames.length, freezes: anomalies.frozenFrames.length }),
     ...(audio && !audio.unchecked && { audio: { lufs: audio.integratedLufs, peak: audio.truePeakDbtp, sampled: audio.sampled } }),
     findings: [
@@ -50,10 +55,16 @@ export async function recordCheck(id: string, version: string, revision: number,
     scriptPercent: result.scriptCoverage?.coveragePct,
     frameSeconds: result.frames?.map(f => f.timeS) ?? [], scriptChecked: !!result.scriptCoverage,
   };
-  await serialFor(id, async () => {
+}
+
+export async function recordCheck(id: string, version: string, file: string, identity: string, evidence: RenderEvidence) {
+  return serialFor(id, async () => {
     const draft = readDraft(id, version);
-    if (!draft || (draft.rev ?? 0) !== revision || await renderIdentity(file) !== identity) return;
-    if (await currentPreview(id, version, draft.timeline) === file) await writeJsonAtomic(evidenceFile(id, version), report);
+    if (!draft || (draft.rev ?? 0) !== evidence.revision || await renderIdentity(file) !== identity) return false;
+    if (await currentPreview(id, version, draft.timeline) !== file) return false;
+    const { current: _, ...fields } = evidence;
+    await writeJsonAtomic(evidenceFile(id, version), { ...fields, identity });
+    return true;
   });
 }
 
@@ -91,9 +102,13 @@ export async function editReminder(username: string, workspace?: string, chatEdi
   const facts = await insight(edit, version, username);
   if (!facts) return "";
   // Keep the full report available on demand without repeating long time lists on each turn.
-  const evidence = facts.evidence && { ...facts.evidence, frameSeconds: undefined, findings: undefined,
+  const evidence = facts.evidence && { ...facts.evidence, frameSeconds: undefined, findings: undefined, explanations: undefined,
     framesExtracted: facts.evidence.frameSeconds.length };
-  const quoted = JSON.stringify({ ...facts, evidence }).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
+  const preferences = facts.preferences.slice(0, EDIT_FEEDBACK_TEXT_MAX);
+  const more = preferences.length < facts.preferences.length
+    ? " Preferences excerpt only. The complete notes are available through editor_guide with the edit and version."
+    : "";
+  const quoted = JSON.stringify({ ...facts, preferences, evidence }).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
   return "\nSaved edit context (" + (selected ? "open version" : "latest draft, not necessarily the requested version") +
-    "). Preferences are personal suggestions for this edit only. Current requests take precedence. Frame times mean extraction only. Old checks do not cover new edits.\n" + quoted;
+    "). Preferences are personal suggestions for this edit only. Current requests take precedence. Frame times mean extraction only. Old checks do not cover new edits." + more + "\n" + quoted;
 }

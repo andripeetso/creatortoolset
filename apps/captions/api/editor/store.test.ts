@@ -199,8 +199,20 @@ describe("AI Editor draft revisions", () => {
     expect(repaired?.variant).toBe("v2");
     expect(repaired?.preview.n).toBe(3);
 
-    // Purge removes review_video_index rows
+    // Purge removes review rows and each person's preferences, without touching other edits.
+    const { savePreferences } = await import("./insight");
+    const { existsSync, readdirSync } = await import("node:fs");
+    const personal = path.join(dir, "editor-preferences");
+    for (const user of ["alex", "sam"]) {
+      expect(await savePreferences(e1!.id, user, "", "Opening")).toBe(true);
+      expect(await savePreferences(e2!.id, user, "", "Other")).toBe(true);
+    }
     await purgeEdit(e1!.id);
+    for (const user of readdirSync(personal)) {
+      expect(existsSync(path.join(personal, user, e1!.id + ".json"))).toBe(false);
+      expect(existsSync(path.join(personal, user, e2!.id + ".json"))).toBe(true);
+    }
+    expect(await savePreferences(e1!.id, "alex", "", "Late save")).toBe(false);
     expect(findReviewVideoIndexEntries("rev_asset_1")).toEqual([]);
     expect(findEditByReviewAsset("rev_asset_1", "alex")).toBeNull();
   });

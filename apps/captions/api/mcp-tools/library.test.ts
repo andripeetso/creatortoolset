@@ -833,6 +833,10 @@ describe("media_inspect", () => {
     });
 
     // include_transcripts: false omits transcripts; invalid counts rejected
+    const small = (await tool(key, "media_inspect", { version_ids: ["clip-talk-v1"], reference_profile: true, transcript_chars_per_clip: 1 })).value.clips[0];
+    expect(small.transcript).toHaveLength(1);
+    expect(small.reference_profile.first_speech_s).toBe(0);
+    expect(JSON.stringify(small.reference_profile)).not.toContain("forward roll");
     const noText = (await tool(key, "media_inspect", { version_ids: ["clip-talk-v1"], include_transcripts: false })).value;
     expect(noText.clips[0].transcript).toBeUndefined();
     expect(noText.clips[0].shots).toBeUndefined();

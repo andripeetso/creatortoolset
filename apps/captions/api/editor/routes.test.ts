@@ -1974,8 +1974,9 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
       writeFileSync(sig, timelineSignature(readDraft(editorEdit, "s1")!.timeline));
       const qcRes = await call("maker", "POST", "/api/editor/render-check", { edit: editorEdit, version: "s1" });
       expect(qcRes.status).toBe(200);
-      const qcBody = await json<Record<string, unknown>>(qcRes);
+      const qcBody = await json<Omit<import("./pack").LocalRenderCheckResult, "path"> & { saved: boolean; path?: string }>(qcRes);
       expect(qcBody.version).toBe("s1");
+      expect(qcBody.saved).toBe(true);
       expect(qcBody.path).toBeUndefined();
       const details = "/api/editor/" + editorEdit + "/drafts/s1/insight";
       const preferences = "/api/editor/" + editorEdit + "/editing-preferences";
@@ -1986,12 +1987,30 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
       expect((await call("maker", "PUT", preferences, { before: "", text: "Stale" })).status).toBe(409);
       expect((await json(call("maker", "GET", details))).preferences).toBe("Keep the wide shot");
       const { readEdit } = await import("./store");
-      const { insight, editReminder } = await import("./insight");
+      const { insight, editReminder, checkSummary } = await import("./insight");
+      const summary = checkSummary(saved.revision, { ...qcBody, path: mp4,
+        issues: ["Picture repetition could not be checked.", "SCRIPT_COVERAGE: missing private words"] });
+      expect(summary.explanations).toEqual(["Picture repetition could not be checked.", "The timeline words do not match the expected script."]);
       expect((await insight(readEdit(editorEdit)!, "s1", "another"))?.preferences).toBe("");
       expect(await editReminder("maker", "unrelated", editorEdit)).toBe("");
       expect(await editReminder("maker", wsEditor, editorEdit, "/editor/" + editorEdit + "/s1")).toContain("Keep the wide shot");
       expect((await json(call("teammate", "GET", details))).preferences).toBe("");
       expect((await call("maker", "PUT", preferences, { before: "Keep the wide shot", text: "" })).status).toBe(200);
+      const longNote = "A".repeat(4000) + "Private ending";
+      await call("maker", "PUT", preferences, { before: "", text: longNote });
+      const excerpt = await editReminder("maker", wsEditor, editorEdit, "/editor/" + editorEdit + "/s1");
+      expect(excerpt).toContain("editor_guide");
+      expect(excerpt).not.toContain("Private ending");
+      expect((await json(call("maker", "GET", details))).preferences).toBe(longNote);
+      const persist = vi.spyOn(await import("./insight"), "recordCheck").mockRejectedValueOnce(new Error("Disk full"));
+      try {
+        const fresh = await json(call("maker", "POST", "/api/editor/render-check",
+          { edit: editorEdit, version: "s1", summaryOnly: true, timestamps: [0.5] }));
+        expect(fresh.saved).toBe(false);
+        expect(fresh.evidence.frameSeconds).toEqual([0.5]);
+        expect(fresh.evidence.current).toBe(false);
+        expect((await json(call("maker", "GET", details))).evidence.frameSeconds).toEqual([]);
+      } finally { persist.mockRestore(); }
       writeFileSync(sig, "a previous draft");
       expect((await json(call("maker", "GET", details))).evidence.current).toBe(false);
       expect((await call("maker", "POST", "/api/editor/render-check", { edit: editorEdit, version: "s1" })).status).toBe(400);

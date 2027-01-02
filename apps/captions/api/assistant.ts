@@ -4414,6 +4414,8 @@ export function forgetEditChat(username: string, edit: string): void {
 export const sendEditTurn = (c: Context<{ Variables: AuthVars }>, chatId: string, about: string) => sendTurn(c, chatId, about);
 
 export interface StartEditTurnOpts {
+  /** The draft this request targets, even if a different timeline was open in chat. */
+  variant?: string;
   images?: AssistantImage[];
   pasted?: AssistantPaste[];
   files?: string[];
@@ -4472,7 +4474,11 @@ export function startEditTurn(
   };
   const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, status: "thinking" };
   chat.messages.push(asked, reply);
-  const context = chatContextOf(chat) ?? { path: `/editor/${encodeURIComponent(edit.id)}`, title: edit.name };
+  const previous = chatContextOf(chat);
+  const editPath = "/editor/" + encodeURIComponent(edit.id);
+  const context = opts?.variant
+    ? { ...previous, path: editPath + "/" + encodeURIComponent(opts.variant), title: edit.name }
+    : previous ?? { path: editPath, title: edit.name };
   (conv.held ??= {})[reply.id] = {
     ask: asked.id,
     files: fileIds,

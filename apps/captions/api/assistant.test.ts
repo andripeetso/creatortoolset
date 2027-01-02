@@ -1320,7 +1320,7 @@ describe("enrichMessages symbolic guards & edit-turn pendingRevision cleanup", (
 
     vi.stubEnv("PUBLIC_ORIGIN", "http://localhost");
     try {
-      const chatId = startEditTurn("ana", { id: edit!.id, name: edit!.name }, "Revise from comments", true);
+      const chatId = startEditTurn("ana", { id: edit!.id, name: edit!.name }, "Revise from comments", true, { variant: "v1" });
       expect(chatId).toBeTruthy();
 
       const job = (await (await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, { authorization: `Bearer ${mac.token}` }) })).json()) as {
@@ -1329,7 +1329,7 @@ describe("enrichMessages symbolic guards & edit-turn pendingRevision cleanup", (
       };
       const { jobTurn } = await import("./auth");
       const turnId = jobTurn(`Bearer ${job.mcp!.token}`);
-      expect(pageOfTurn(turnId)?.path).toBe(`/editor/${encodeURIComponent(edit!.id)}`);
+      expect(pageOfTurn(turnId)?.path).toBe(`/editor/${encodeURIComponent(edit!.id)}/v1`);
 
       // AI finishes without filing v2 -> stranded pendingRevision is cleared
       await app.request(`/api/devices/relay/${job.id}/done`, {

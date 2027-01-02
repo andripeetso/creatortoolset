@@ -296,7 +296,7 @@ describe.skipIf(rootReplaced)("Symbolic draft routes (/cut 409 guard & /revise s
       expect.objectContaining({ id: extId }),
       expect.stringContaining("symbol=sym_scene_1"),
       expect.any(Boolean),
-      undefined,
+      expect.objectContaining({ variant: "v1" }),
     );
 
     // Security regression: foreign asset ID must be rejected with 403
@@ -812,11 +812,12 @@ describe.skipIf(rootReplaced)("Symbolic draft routes (/cut 409 guard & /revise s
     // REM-16: syncReviewMaterializingFlag and cancelPendingMaterialize clear the Review meta flag
     await syncReviewMaterializingFlag(existingEditId, "v1", true);
     cancelPendingMaterialize(existingEditId, "v1");
-    await new Promise((r) => setTimeout(r, 25));
-    const metaAfterCancel = JSON.parse(readFileSync(path.join(revDir, "meta.json"), "utf8")) as {
-      versions: Array<{ symbolic?: { materializing?: boolean } }>;
-    };
-    expect(metaAfterCancel.versions[0]!.symbolic?.materializing).toBe(false);
+    await vi.waitFor(() => {
+      const metaAfterCancel = JSON.parse(readFileSync(path.join(revDir, "meta.json"), "utf8")) as {
+        versions: Array<{ symbolic?: { materializing?: boolean } }>;
+      };
+      expect(metaAfterCancel.versions[0]!.symbolic?.materializing).toBe(false);
+    });
   });
 
   it("reviseStep forwards direct ReviewEdits deltas when 0 open comments exist and skips Queued reply when dispatch fails", async () => {

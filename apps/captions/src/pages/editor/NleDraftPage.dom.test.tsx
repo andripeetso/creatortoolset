@@ -54,6 +54,8 @@ vi.mock("@/lib/editor", async (orig) => ({
     return { id, name: "Rolls", ...(fake.projectId ? { projectId: fake.projectId } : {}), jobs: fake.jobs, plans: [], lines: [], drafts: [], previews: {}, marks: {} } as unknown as Edit;
   },
   getDraft: async () => fake.draft,
+  editInsight: async () => ({ revision: 2, sources: 1, durationSeconds: 5, feedbackCount: 0,
+    preferences: "", review: { assetId: "render", n: 1 } }),
   saveTimeline: async (id: string, name: string, tl: NleTimeline) => (fake.saved.push([id, name, tl]), { id: "e1", name: "Rolls", jobs: [], plans: [], lines: [], drafts: [], previews: {}, marks: {} }),
   ensureEditProxies: async (editId: string, versions?: string[], opts?: { check?: boolean; retry?: boolean }) => {
     fake.proxyCalls.push([editId, versions, opts]);
@@ -157,6 +159,56 @@ describe("the public timeline page on the editor", () => {
     expect(back.tracks.V1.items[0]).toMatchObject({ len: 125, line: "Roll forward", link: "l" });
     expect(back.tracks.A1.items[0]).toMatchObject({ len: 125 });
     act(() => root.unmount());
+  });
+
+  it("keeps the editor open through save and selects the new shot at an exact cut on the finished render", async () => {
+    const { useAssistant } = await import("@/lib/assistant");
+    const { useAuth } = await import("@/lib/auth");
+    const prevMe = useAuth.getState().me;
+    useAuth.setState({ me: { username: "edit-details" } as never });
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<MemoryRouter initialEntries={["/editor/e1/v1"]}><NleDraftPage id="e1" name="v1" /></MemoryRouter>));
+      await flush();
+      await deliver({ id: "extend", commands: [{ id: "setLength", params: { seconds: 5 } }] });
+      await act(async () => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "s", code: "KeyS", metaKey: true, bubbles: true })));
+      await flush();
+      const saved = fromNle(fake.saved[0]![2]);
+      fake.draft = { ...fake.draft, rev: 2, timeline: saved, filed: { assetId: "render", n: 1 },
+        view: { tracks: [{ items: [
+          { rec: 0, len: 29, track: "V2", key: "V2:0", label: "First" },
+          { rec: 29, len: 96, track: "V2", key: "V2:29", label: "Second" },
+        ] }] } } as unknown as Draft;
+      fake.jobs = [{ id: 2, kind: "render", variant: "v1", state: "done" }];
+      act(() => fake.topics.get("editor")!(999));
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)); });
+      const click = (label: string) => act(async () => {
+        const button = Array.from(document.querySelectorAll("button")).find(b => b.textContent === label || b.getAttribute("aria-label") === label);
+        expect(button, label).toBeTruthy();
+        button!.click();
+      });
+      await click("Edit details");
+      const dialog = document.querySelector('[role="dialog"]')!;
+      const video = dialog.querySelector("video")!;
+      expect(video, dialog.textContent ?? "").toBeTruthy();
+      Object.defineProperty(video, "currentTime", { value: 1.16 });
+      await click("Mark a point");
+      const picker = dialog.querySelector<HTMLButtonElement>('[aria-label="Select point in frame"]')!;
+      picker.getBoundingClientRect = () => new DOMRect(10, 20, 400, 200);
+      await act(async () => { picker.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1, clientX: 110, clientY: 170 })); });
+      const select = dialog.querySelector("select")!;
+      expect(select.textContent).not.toContain("First");
+      await act(async () => { select.value = "V2:29"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+      await click("Ask about this");
+      const note = useAssistant.getState().quote!;
+      expect(JSON.parse(note.slice(note.indexOf("{")))).toMatchObject({ revision: 2, frame: 29, layer: "V2:29", point: { x: .25, y: .75 } });
+    } finally {
+      useAssistant.getState().setQuote(null);
+      act(() => root.unmount());
+      useAuth.setState({ me: prevMe });
+      host.remove();
+    }
   });
 
   it("a planned edit opens on its render (Rendered), so its texts and effects show; an unsaved edit goes back to the timeline", async () => {

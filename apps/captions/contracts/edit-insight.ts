@@ -11,6 +11,7 @@ export interface RenderEvidence {
   audio?: { lufs: number | null; peak: number | null; sampled: boolean };
   frameSeconds: number[];
   issues: number;
+  explanations?: string[];
   findings: { label: string; seconds?: number }[];
   scriptPercent?: number;
   scriptChecked: boolean;
@@ -41,8 +42,8 @@ export function timelineFacts(timeline: Timeline) {
 }
 
 export function editTarget(id: string, version: string, revision: number, seconds: number,
-  point: { x: number; y: number }, fps: number, layer?: { key: string; label: string }) {
-  return { edit: id, version, revision, seconds, frame: Math.floor(seconds * fps),
+  point: { x: number; y: number }, frame: number, layer?: { key: string; label: string }) {
+  return { edit: id, version, revision, seconds, frame,
     point: { x: point.x, y: point.y, units: "fraction of image from top left" },
     ...(layer && { layer: layer.key, label: layer.label }) };
 }

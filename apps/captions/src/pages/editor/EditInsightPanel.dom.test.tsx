@@ -7,6 +7,9 @@ import { useAssistant } from "@/lib/assistant";
 import type { EditorDraft } from "@/lib/editor";
 
 vi.mock("@/lib/editor", () => ({
+  checkDraft: async () => ({ saved: false, evidence: {
+    revision: 3, current: false, at: 2, frameSeconds: [1], issues: 1, explanations: ["Picture repetition could not be checked."],
+  } }),
   editInsight: async () => ({
     revision: 3, sources: 2, durationSeconds: 6, feedbackCount: 1, preferences: "Wide shots",
     review: { assetId: "render", n: 1 }, evidence: { current: false, at: 1, frameSeconds: [], issues: 0 },
@@ -30,6 +33,9 @@ it("keeps old checks distinct and quotes the exact moment and selected layer", a
     await click("Edit details");
     expect(document.body.textContent).toContain("Previous render only");
     expect(document.querySelector("textarea")?.value).toBe("Wide shots");
+    await click("Check render");
+    expect(document.body.textContent).toContain("Picture repetition could not be checked.");
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("could not be saved");
     const video = document.querySelector("video")!;
     Object.defineProperty(video, "currentTime", { value: 2 });
     await click("Mark a point");

@@ -230,7 +230,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
           e.preventDefault();
           (e.currentTarget as HTMLElement).focus();
         }}
-        className="flex h-dvh w-full max-w-none flex-col gap-0 overflow-hidden rounded-none border-0 p-0 shadow-none sm:h-[min(60rem,calc(100dvh-3rem))] sm:w-[min(80rem,calc(100vw-3rem))] sm:max-w-none sm:rounded-2xl sm:border sm:shadow-2xl lg:h-[min(60rem,calc(100dvh-5rem))] lg:w-[min(80rem,calc(100vw-5rem))]"
+        className="flex h-dvh w-full max-w-none flex-col gap-0 overflow-hidden rounded-none border-0 p-0 shadow-none sm:max-w-none sm:rounded-2xl sm:border"
       >
         <div className="relative flex min-h-0 flex-1">
           <nav

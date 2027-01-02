@@ -168,7 +168,8 @@ export const editInsight = (id: string, name: string) =>
 export const saveEditingNotes = (id: string, before: string, text: string) =>
   send(base(id) + "/editing-preferences", "PUT", { before, text });
 export const checkDraft = (edit: string, version: string) =>
-  send("/api/editor/render-check", "POST", { edit, version });
+  send<{ evidence: import("@contracts/edit-insight").RenderEvidence; saved: boolean }>(
+    "/api/editor/render-check", "POST", { edit, version, summaryOnly: true });
 export const getDraft = (id: string, name: string) => send<EditorDraft>(`${base(id)}/drafts/${encodeURIComponent(name)}`);
 /** The version's timeline as a new version (no AI); its preview is made. */
 export const duplicateVersion = (id: string, name: string) => send<{ name: string }>(`${base(id)}/drafts/${name}/duplicate`, "POST");

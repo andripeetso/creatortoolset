@@ -509,7 +509,7 @@ export async function reviseSandboxFromSymbolic(opts: {
       opts.edit,
       prompt,
       admin,
-      opts.images?.length ? { images: opts.images } : undefined,
+      { variant: opts.variant, images: opts.images },
     );
     if (chatId) return;
   }

@@ -31,7 +31,7 @@ export function referenceProfile(stretches: Stretch[], segments: Speech[], durat
     pause_seconds: distribution(gaps),
     transcript_tokens_per_minute: lines.length && duration && duration > 0
       ? round(60 * lines.reduce((n, s) => n + s.text.trim().split(/\s+/).length, 0) / duration) : null,
-    opening: { first_stretch: shots[0] ?? null, first_line: lines[0] ?? null },
+    opening: { first_stretch: shots[0] ?? null },
     ...(duration && duration > 0 && { thirds: [0, 1, 2].map(i => {
       const from = duration * i / 3, to = duration * (i + 1) / 3;
       return { start_s: round(from), end_s: round(to),

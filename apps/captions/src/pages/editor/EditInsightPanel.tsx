@@ -3,7 +3,7 @@ import { ScanEye } from "lucide-react";
 import { editTarget, type EditInsight } from "@contracts/edit-insight";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
-import { reviewApi, type ReviewVersion } from "@/lib/review";
+import { frameAt, reviewApi, type ReviewVersion } from "@/lib/review";
 import { ReviewCompare } from "@/pages/ReviewCompare";
 import { askAbout } from "@/lib/assistant";
 import { editInsight, saveEditingNotes, checkDraft, type EditorDraft } from "@/lib/editor";
@@ -26,7 +26,8 @@ export function EditInsightPanel(props: Props) {
 
 function Details({ id, name, draft, url, dirty, close }: Props & { close: () => void }) {
   const [facts, set] = useState<EditInsight>();
-  const [text, edit] = useState("");
+  const [notes, edit] = useState<{ before: string; text: string }>();
+  const [unsavedReport, setUnsavedReport] = useState(false);
   const [error, fail] = useState("");
   const [busy, wait] = useState("");
   const [retry, reload] = useState(0);
@@ -38,16 +39,23 @@ function Details({ id, name, draft, url, dirty, close }: Props & { close: () => 
   const [loadError, setLoadError] = useState(false);
   useEffect(() => {
     let active = true;
+    mark(undefined);
+    pick(false);
+    select("");
+    compare(undefined);
+    setLoadError(false);
+    setUnsavedReport(false);
     editInsight(id, name).then(value => {
-      if (active) { set(value); edit(value.preferences); }
+      if (active) set(value);
     }, () => { if (active) fail("Could not load edit details"); });
     return () => { active = false; };
-  }, [id, name, retry]);
+  }, [id, name, retry, draft.rev, draft.filed?.assetId, draft.filed?.n]);
   if (!facts) return error ? <div role="alert">{error} <Button onClick={() => { fail(""); reload(retry + 1); }}>Retry</Button></div> : <p>Loading…</p>;
 
+  const text = notes?.text ?? facts.preferences;
   const report = facts.evidence;
-  const current = report?.current && facts.revision === (draft.rev ?? 0);
-  const frame = point ? Math.floor(point.time * draft.timeline.fps) : -1;
+  const current = report?.current && report.revision === (draft.rev ?? 0);
+  const frame = point ? frameAt(point.time, draft.timeline.fps) : -1;
   const layers = draft.view?.tracks.flatMap(t => t.items.filter(i => i.rec <= frame && frame < i.rec + i.len)) ?? [];
   const matched = !dirty && facts.revision === (draft.rev ?? 0) && facts.review && facts.review.assetId === draft.filed?.assetId && facts.review.n === draft.filed.n;
   const save = async (checking: boolean) => {
@@ -55,13 +63,14 @@ function Details({ id, name, draft, url, dirty, close }: Props & { close: () => 
     fail("");
     try {
       if (checking) {
-        await checkDraft(id, name);
-        const fresh = await editInsight(id, name);
-        set({ ...fresh, preferences: facts.preferences });
-        if (!fresh.evidence?.current) fail("No current report. Check that the latest render is available.");
+        const { evidence, saved } = await checkDraft(id, name);
+        set(previous => previous && { ...previous, evidence });
+        setUnsavedReport(!saved);
+        if (!saved) fail("Check complete. The report could not be saved. Check the current revision and available storage.");
       } else {
-        await saveEditingNotes(id, facts.preferences, text);
-        set({ ...facts, preferences: text });
+        await saveEditingNotes(id, notes?.before ?? facts.preferences, text);
+        set(previous => previous && { ...previous, preferences: text });
+        edit(undefined);
       }
     } catch (e) { fail(e instanceof Error ? e.message : "Could not update edit details"); }
     finally { wait(""); }
@@ -115,7 +124,7 @@ function Details({ id, name, draft, url, dirty, close }: Props & { close: () => 
             {layers.map(i => <option key={i.key} value={i.key}>{i.track} · {i.label}</option>)}
           </select>
           <Button size="sm" onClick={() => {
-            const target = editTarget(id, name, facts.revision, point.time, point, draft.timeline.fps, layers.find(i => i.key === key));
+            const target = editTarget(id, name, facts.revision, point.time, point, frame, layers.find(i => i.key === key));
             askAbout("Selected point on saved cut " + JSON.stringify(target));
             close();
           }}>Ask about this</Button>
@@ -126,10 +135,13 @@ function Details({ id, name, draft, url, dirty, close }: Props & { close: () => 
       <div className="flex items-center justify-between"><h3 className="font-medium">Render checks</h3>
         <Button size="sm" variant="secondary" disabled={!!busy} onClick={() => void save(true)}>Check render</Button></div>
       {!report ? <p>No saved checks</p> : <>
-        <p>{current ? "Current render" : "Previous render only"} · {new Date(report.at).toLocaleString()}</p>
+        <p>{unsavedReport ? "Latest check · Not saved" : current ? "Current render" : "Previous render only"} · {new Date(report.at).toLocaleString()}</p>
         <p>Video · {report.video ? "File passed" : "Check failed"} · {report.black == null ? "Frame scan unavailable" : report.black + " black segments · " + report.freezes + " freezes"}</p>
         <p>Audio · {report.audio ? (report.audio.lufs ?? "—") + " LUFS · " + (report.audio.peak ?? "—") + " dBTP" + (report.audio.sampled ? " · Sampled" : "") : "No measurements"}</p>
         <p>{report.frameSeconds.length} frames extracted · {report.issues} issues{report.scriptChecked && " · Script coverage " + report.scriptPercent + "%"}</p>
+        {!!report.explanations?.length && <ul className="list-disc space-y-1 ps-5">
+          {report.explanations.map((message, i) => <li key={i}>{message}</li>)}
+        </ul>}
         {!!report.findings?.length && <details>
           <summary className="cursor-pointer">Findings</summary>
           <ul className="max-h-40 overflow-auto">{report.findings.map(({ label, seconds }, i) =>
@@ -143,8 +155,8 @@ function Details({ id, name, draft, url, dirty, close }: Props & { close: () => 
     <section className="space-y-2 border-t pt-4">
       <label htmlFor="edit-notes" className="font-medium">My editing preferences</label>
       <p className="text-muted-foreground">The assistant uses these suggestions across versions of this edit. Clear and save to remove them.</p>
-      <textarea id="edit-notes" className="min-h-20 w-full rounded-lg border p-3" value={text} disabled={!!busy} onChange={e => edit(e.target.value)} />
-      <Button size="sm" disabled={!!busy || text === facts.preferences} onClick={() => void save(false)}>Save preferences</Button>
+      <textarea id="edit-notes" className="min-h-20 w-full rounded-lg border p-3" value={text} disabled={!!busy} onChange={e => edit({ before: notes?.before ?? facts.preferences, text: e.target.value })} />
+      <Button size="sm" disabled={!!busy || text === (notes?.before ?? facts.preferences)} onClick={() => void save(false)}>Save preferences</Button>
     </section>
     {busy && <p role="status">{busy}</p>}
     {error && <p role="alert" className="text-destructive">{error}</p>}
