@@ -29,8 +29,8 @@ The app follows your phone’s light or dark appearance. The five tabs show what
 - **Media** opens the Media Library. Tap **Upload** to pick clips from Photos. Transfers continue with the phone
   locked. With Live Activities enabled, the Lock Screen shows the upload stage, files left and progress.
   Each file counts equally, including files still in Photos. The last percent waits for server confirmation.
-  iOS 26 and later can give the app extra time to prepare clips while locked. If iOS suspends preparation,
-  the next background wake or opening the app resumes it. Swiping the app away stops background transfers
+  iOS 26 and later can give the app extra time to prepare clips while locked. If you cancel that task or iOS
+  ends its processing time, tap **Try again** in Activity to resume the paused uploads. Swiping the app away stops background transfers
   until you reopen it. If your server uses a plug-in for the Media Library, your clips go there with the same sign-in.
   A file the server holds for its blur says in Activity how far it is, as in a chat, until it is ready (read every 5
   seconds while it changes, up to a minute apart while it doesn't, and not at all once it failed, until Retry). A file to
@@ -131,6 +131,6 @@ sign-in), in App Store Connect's sign-in fields, never in this repository. The n
 - Native screens: Chats, Projects with a prompter camera, Media with background uploads, Publish, Tools,
   Face Blur, Story Splitter, Caption Studio. Tools with no screen of their own open the server's web pages.
 - Background modes: `audio` keeps a video playing in Picture in Picture and the read-aloud of a reply going with the
-  phone locked; `fetch` resumes a waiting upload and looks for what is waiting on the person.
+  phone locked. `fetch` checks for waiting work. `processing` prepares selected clips and retries uploads.
 - Account: Sign in with Apple, Google or GitHub makes a creatortoolset.com account. Tools → Account → Delete account
   deletes it; Tools → Settings links the Privacy Policy and Terms.

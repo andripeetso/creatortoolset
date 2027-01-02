@@ -52,7 +52,9 @@ final class UploadProgressTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let store = UploadStore(file: folder.appendingPathComponent("queue.json"))
-        let display = UploadProgress(store: store)
+        let engine = UploadEngine(transfers: Transfers(configuration: .ephemeral), store: store)
+        defer { engine.transfers.session.invalidateAndCancel() }
+        let display = UploadProgress(engine: engine)
         let clip = file(.sending)
         store.add(clip)
         display.begin(userInitiated: false)

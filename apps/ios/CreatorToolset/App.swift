@@ -443,13 +443,10 @@ enum BackgroundRefresh {
 
     @MainActor static func schedulePreparation() {
         let engine = UploadEngine.shared
-        let pending = engine.store.items.filter {
-            $0.isWorking && $0.state != .confirming && engine.transfers.onTheWay[$0.id] == nil
-        }
-        if !pending.isEmpty {
+        if let due = engine.nextPreparation() {
             let prepare = BGProcessingTaskRequest(identifier: preparation)
             prepare.requiresNetworkConnectivity = true
-            prepare.earliestBeginDate = pending.map { $0.nextAttemptAt ?? Date() }.min()
+            prepare.earliestBeginDate = due
             try? BGTaskScheduler.shared.submit(prepare)
         } else {
             BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: preparation)

@@ -14,7 +14,7 @@ import UIKit
 final class UploadEngine: ObservableObject {
     static let shared: UploadEngine = {
         let engine = UploadEngine()
-        engine.display = UploadProgress(store: engine.store)
+        engine.display = UploadProgress(engine: engine)
         return engine
     }()
     private var display: UploadProgress?
@@ -37,6 +37,9 @@ final class UploadEngine: ObservableObject {
     private var handoff: UIBackgroundTaskIdentifier = .invalid
     private var wakes: [UUID: () -> Void] = [:]
     private var timer: Timer?
+    private var foreground = false
+    private var processing = false
+    var checkInterval: TimeInterval = 15
     /// A smaller request when the proxy or available storage limits the upload.
     private let maxChunk: Int64 = 32 << 20
     var availableBytes: () -> Int64? = {
@@ -205,7 +208,8 @@ final class UploadEngine: ObservableObject {
     /// uploaded (the camera roll's green check is `LibraryIndex`'s). On launch, and once nothing is on its way, so a
     /// batch's "Uploading 5 · 2 left" still counts the ones that landed.
     func clearDone(now: Date = Date()) {
-        let done = store.items.filter { $0.state == .done && $0.edit == nil }
+        let active = Set(store.items.filter(\.isWorking).compactMap(\.batchId))
+        let done = store.items.filter { $0.state == .done && $0.edit == nil && $0.batchId.map(active.contains) != true }
             .sorted { ($0.finishedAt ?? .distantPast) > ($1.finishedAt ?? .distantPast) }
         var kept: [String: Int] = [:]
         var gone: Set<UUID> = []
@@ -321,20 +325,54 @@ final class UploadEngine: ObservableObject {
         reconciling = Task {
             await runQueue()
             reconciling = nil
+            if Task.isCancelled && reconcileAgain { kick() }
             endHandoffIfIdle()
         }
     }
 
-    /// While the app is open, waiting uploads are looked at every 15 seconds.
     func setActive(_ active: Bool) {
-        timer?.invalidate()
-        timer = nil
+        foreground = active
+        updateTimer()
         guard active else { return }
         display?.begin(userInitiated: false)
-        timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in
-            MainActor.assumeIsolated { UploadEngine.shared.kick() }
-        }
         kick()
+    }
+
+    func setProcessing(_ active: Bool) {
+        processing = active
+        updateTimer()
+        if active { kick() }
+    }
+
+    /// Ticket requests and library confirmations still need the app while iOS grants runtime.
+    private func updateTimer() {
+        timer?.invalidate()
+        timer = nil
+        guard foreground || processing else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: checkInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.kick() }
+        }
+    }
+
+    func pauseProcessing() async {
+        setProcessing(false)
+        let ids = store.items.filter(\.isWorking).map(\.id)
+        reconciling?.cancel()
+        store.pauseUploads()
+        for id in ids { cancelSigning(id) }
+        await transfers.cancelPaused(ids, store: store)
+        await store.persist()
+    }
+
+    func nextPreparation(now: Date = Date()) -> Date? {
+        let pending = store.items.filter {
+            $0.isWorking && $0.state != .confirming && transfers.onTheWay[$0.id] == nil
+        }
+        let slotsFull = pending.contains { $0.waitingForSlot == true } && copiesHeld(besides: nil) >= Self.copiesAtOnce
+        return pending.compactMap { item -> Date? in
+            if slotsFull && item.waitingForSlot == true { return nil }
+            return max(now, item.nextAttemptAt ?? now)
+        }.min()
     }
 
     /// Pull to refresh and periodic app refresh join the current queue pass.
@@ -348,6 +386,7 @@ final class UploadEngine: ObservableObject {
         repeat {
             reconcileAgain = false
             for listed in store.items where listed.isWorking {
+                if Task.isCancelled { return }
                 // asked fresh for each clip: the one before may have taken a while (a copy out of Photos), and a
                 // clip that started sending meanwhile must not be started twice
                 guard let item = store.item(listed.id), item.isWorking else { continue }
@@ -359,6 +398,7 @@ final class UploadEngine: ObservableObject {
                 default: item.route == .catalog ? await catalogResume(item.id) : await resume(item.id)
                 }
             }
+            if Task.isCancelled { return }
             await catalogConfirm()
         } while reconcileAgain
     }
@@ -377,16 +417,26 @@ final class UploadEngine: ObservableObject {
         guard var item = store.item(id) else { return }
         guard let api = api(for: item) else { return fail(id, "Its server was removed") }
         do {
-            if !FileManager.default.fileExists(atPath: AppFiles.upload(id).path) {
+            let file = AppFiles.upload(id)
+            // The export can have landed just before termination, ahead of the queue write.
+            if item.assetId != nil, FileManager.default.fileExists(atPath: file.path) {
+                let bytes = try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber
+                if item.size <= 0 || bytes?.int64Value != item.size {
+                    try FileManager.default.removeItem(at: file)
+                }
+            }
+            if !FileManager.default.fileExists(atPath: file.path) {
                 // a file from Files or a New edit clip has nothing to copy it again from
                 guard let assetId = item.assetId else { return fail(id, "The copy on the phone is gone: pick the file again") }
                 // its turn comes when a clip holding a copy lands or fails (both kick the queue)
                 guard copiesHeld(besides: id) < Self.copiesAtOnce else {
                     let waiting = "Waiting for the clips before it"
-                    if item.note != waiting { note(id, waiting) }
+                    if item.waitingForSlot != true {
+                        store.update(id) { $0.waitingForSlot = true; $0.note = waiting }
+                    }
                     return
                 }
-                note(id, "Getting it from Photos…")
+                store.update(id) { $0.waitingForSlot = nil; $0.note = "Getting it from Photos…" }
                 exporting.insert(id)
                 defer { exporting.remove(id) }
                 // An interrupted iCloud download must never look like an upload-ready original on relaunch.
@@ -412,12 +462,19 @@ final class UploadEngine: ObservableObject {
                 let route = try await route(for: item, api: api)
                 store.update(id) { $0.route = route }
             }
+            guard !Task.isCancelled else { return }
             guard let fresh = store.item(id) else {
                 try? FileManager.default.removeItem(at: AppFiles.upload(id))
                 return
             }
             item = fresh
-            if item.route == .catalog { return await catalogPrepare(id, api) }
+            if item.route == .catalog {
+                if item.catalog?.ingestId != nil {
+                    guard store.move(id, to: .sending) else { return }
+                    return await catalogResume(id)
+                }
+                return await catalogPrepare(id, api)
+            }
             guard store.move(id, to: .sending, { $0.note = nil }) else { return }
             await resume(id)
         } catch APIError.signedOut {
@@ -433,7 +490,7 @@ final class UploadEngine: ObservableObject {
     }
 
     /// Clips on their way with a copy on the phone, or being copied out of Photos now.
-    func copiesHeld(besides id: UUID) -> Int {
+    func copiesHeld(besides id: UUID?) -> Int {
         store.items.filter { item in
             item.id != id && (exporting.contains(item.id)
                 || item.isWorking && FileManager.default.fileExists(atPath: AppFiles.upload(item.id).path))
@@ -695,7 +752,7 @@ final class UploadEngine: ObservableObject {
     /// on its way. Its body file is written only after, as the file of a step can be the one being sent (a patch's
     /// has one name at every offset): a refused start writes nothing and changes nothing.
     func newStep(_ id: UUID, _ kind: TransferStep.Kind, offset: Int64 = 0, part: Int = 0) -> TransferStep? {
-        guard signing[id] == nil else { return nil }
+        guard !Task.isCancelled, signing[id] == nil, store.item(id)?.isWorking == true else { return nil }
         let step = TransferStep(itemId: id, kind: kind, offset: offset, part: part)
         return transfers.refuses(step) ? nil : step
     }
@@ -985,7 +1042,7 @@ final class UploadEngine: ObservableObject {
     }
 
     func fail(_ id: UUID, _ why: String) {
-        guard store.move(id, to: .failed, { $0.note = why }) else { return }
+        guard !Task.isCancelled, store.item(id)?.isWorking == true, store.move(id, to: .failed, { $0.note = why }) else { return }
         // a camera-roll clip's copy goes with it: Try again copies it out of Photos again (`prepare`)
         if let item = store.item(id), item.assetId != nil, item.edit == nil {
             try? FileManager.default.removeItem(at: AppFiles.upload(id))
@@ -1069,6 +1126,13 @@ final class Transfers: NSObject, URLSessionDataDelegate, URLSessionDownloadDeleg
     @MainActor func cancel(itemId: UUID) async {
         await recall()
         onTheWay.removeValue(forKey: itemId)?.cancel()
+    }
+
+    @MainActor func cancelPaused(_ ids: [UUID], store: UploadStore) async {
+        await recall()
+        for id in ids where store.item(id)?.paused == true {
+            onTheWay.removeValue(forKey: id)?.cancel()
+        }
     }
 
     /// A task has ended: only its own entry goes. A cancelled task ends after its clip may have a new one.

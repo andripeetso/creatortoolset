@@ -75,6 +75,9 @@ struct UploadItem: Codable, Identifiable, Hashable {
     let server: String
     /// Changed by `UploadStore.move` only.
     fileprivate(set) var state: State = .picked
+    var batchId: UUID?
+    var waitingForSlot: Bool?
+    var paused: Bool?
     var sent: Int64 = 0
     /// The server's upload (POST /api/library/here/uploads).
     var uploadId: String?
@@ -211,7 +214,7 @@ final class UploadStore: ObservableObject {
     }
 
     func update(_ id: UUID, _ change: (inout UploadItem) -> Void) {
-        guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+        guard !Task.isCancelled, let i = items.firstIndex(where: { $0.id == id }) else { return }
         let before = items[i]
         change(&items[i])
         save(soon: Self.onlyProgress(before, items[i]))
@@ -223,10 +226,11 @@ final class UploadStore: ObservableObject {
     /// upload on its way, which would mean a move is missing from the list.
     @discardableResult
     func move(_ id: UUID, to next: UploadItem.State, _ change: (inout UploadItem) -> Void = { _ in }) -> Bool {
-        guard let i = items.firstIndex(where: { $0.id == id }) else { return false }
+        guard !Task.isCancelled, let i = items.firstIndex(where: { $0.id == id }) else { return false }
         let before = items[i]
         var item = before
         guard Self.move(&item, to: next, change) else { return false }
+        if !before.isWorking && item.isWorking { item.batchId = activeBatch ?? UUID() }
         items[i] = item
         save(soon: Self.onlyProgress(before, item))
         return true
@@ -244,20 +248,44 @@ final class UploadStore: ObservableObject {
         return true
     }
 
+    private var activeBatch: UUID? {
+        items.first { $0.isWorking && $0.batchId != nil }?.batchId
+    }
+
+    /// Expiration and Cancel share a callback. Preserve originals and upload IDs for Try again.
+    func pauseUploads() {
+        var batch = items
+        for i in batch.indices where batch[i].isWorking {
+            _ = Self.move(&batch[i], to: .failed) {
+                $0.note = "Upload paused. Try again to resume."
+                $0.paused = true
+                $0.nextAttemptAt = nil
+                $0.waitingForSlot = nil
+            }
+        }
+        items = batch
+        liveBytes = [:]
+        save()
+    }
+
     static func resetRetry(_ item: inout UploadItem) {
+        item.waitingForSlot = nil
         item.attempts = 0
         item.nextAttemptAt = nil
         item.note = nil
-        item.catalog = nil
+        if item.paused != true { item.catalog = nil }
+        item.paused = nil
     }
 
     /// Publish, reindex and save once for the whole selection, including any failed clips.
     func prepareUploads(blur: Bool?, server: String?, workspace: String?) -> Bool {
         var batch = items
         var changed = false
+        let batchId = activeBatch ?? UUID()
         for i in batch.indices where batch[i].edit == nil && (batch[i].state == .picked || batch[i].state == .failed) {
             let applyBlur = batch[i].state == .picked && batch[i].server == server && batch[i].workspace == workspace
             if Self.move(&batch[i], to: .preparing, { item in
+                item.batchId = batchId
                 if applyBlur { item.blur = blur }
                 Self.resetRetry(&item)
             }) { changed = true }

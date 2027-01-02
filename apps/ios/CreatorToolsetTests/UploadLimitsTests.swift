@@ -1,3 +1,4 @@
+import ActivityKit
 import XCTest
 @testable import CreatorToolset
 
@@ -179,6 +180,86 @@ final class UploadLimitsTests: XCTestCase {
         XCTAssertNotNil(engine.store.item(clip.id)?.nextAttemptAt)
     }
 
+    func testExportMovedBeforeQueueWasSavedIsRecovered() async throws {
+        let clip = clips(1, state: .preparing)[0]
+        try JSONEncoder().encode([clip]).write(to: file)
+        try Data("unexpected".utf8).write(to: AppFiles.upload(clip.id))
+        let engine = engine()
+        await engine.reconcile()
+        XCTAssertEqual(engine.store.item(clip.id)?.size, 14)
+        XCTAssertEqual(try Data(contentsOf: AppFiles.upload(clip.id)), Data("tinyacrobatics".utf8))
+    }
+
+    func testBatchProgressSurvivesRelaunchAndHistoryCleanup() async throws {
+        let store = UploadStore(file: file)
+        let selection = clips(40)
+        store.add(selection)
+        XCTAssertTrue(store.prepareUploads(blur: nil, server: server.id, workspace: nil))
+        for item in selection.prefix(36) { store.move(item.id, to: .done) { $0.finishedAt = Date() } }
+        await store.persist()
+        let restored = engine()
+        var batch = UploadBatch()
+        let status = batch.status(restored.store.items, live: [:])
+        XCTAssertEqual(status?.remaining, 4)
+        XCTAssertEqual(status?.percent, 90)
+    }
+
+    func testProcessingRetriesWhileInactiveThenCancelStopsTheTransferOnce() async throws {
+        let engine = engine()
+        engine.checkInterval = 0.05
+        var clip = clips(1, state: .preparing)[0]
+        clip.nextAttemptAt = Date().addingTimeInterval(0.3)
+        engine.store.add(clip)
+        var expire: (() -> Void)?
+        var outcomes: [Bool] = []
+        let display = UploadProgress(engine: engine) { _, _, start, stop in
+            expire = stop
+            start(.init(report: { _ in }, finish: { outcomes.append($0) }))
+        }
+        display.begin(userInitiated: true)
+        engine.setActive(false)
+        try await wait("retry ran without reopening") { self.hasCopy(clip.id) }
+        await engine.reconcile()
+        engine.store.update(clip.id) { $0.uploadId = "saved"; $0.nextAttemptAt = nil }
+        engine.startPatch(clip.id, from: 0)
+        let task = try XCTUnwrap(transfers.onTheWay[clip.id])
+        try XCTUnwrap(expire)()
+        expire?()
+        await display.flush()
+        XCTAssertEqual(outcomes, [false])
+        XCTAssertNil(transfers.onTheWay[clip.id])
+        XCTAssertNotEqual(task.state, .running)
+        XCTAssertTrue(hasCopy(clip.id))
+        XCTAssertEqual(try saved().first?.state, .failed)
+        XCTAssertEqual(engine.store.item(clip.id)?.uploadId, "saved")
+        XCTAssertNil(engine.nextPreparation())
+    }
+
+    func testRefusalFallsBackAndAnotherUploadCanGetProcessingTime() async throws {
+        guard ActivityAuthorizationInfo().areActivitiesEnabled, Activity<UploadActivity>.activities.isEmpty else {
+            throw XCTSkip("Live Activities unavailable or already in use")
+        }
+        let engine = engine()
+        var clip = clips(1, state: .preparing)[0]
+        clip.nextAttemptAt = .distantFuture
+        engine.store.add(clip)
+        var requests = 0
+        var outcomes: [Bool] = []
+        let display = UploadProgress(engine: engine) { _, _, start, _ in
+            requests += 1
+            if requests == 1 { throw CancellationError() }
+            start(.init(report: { _ in }, finish: { outcomes.append($0) }))
+        }
+        display.begin(userInitiated: true)
+        XCTAssertEqual(Activity<UploadActivity>.activities.count, 1)
+        display.begin(userInitiated: true)
+        display.begin(userInitiated: true)
+        XCTAssertEqual(requests, 2)
+        await display.flush()
+        engine.store.move(clip.id, to: .done)
+        XCTAssertEqual(outcomes, [true])
+    }
+
     func testTenPickedClipsHoldThreeCopiesAndTheRestWaitInPhotos() async throws {
         let engine = engine()
         let picked = clips(10)
@@ -188,6 +269,11 @@ final class UploadLimitsTests: XCTestCase {
         try await wait("three copies") { copies() == 3 }
         func waiting() -> [UploadItem] { picked.filter { !hasCopy($0.id) }.compactMap { engine.store.item($0.id) }.filter { $0.state == .preparing } }
         XCTAssertEqual(waiting().count, 7)
+        let due = Date().addingTimeInterval(120)
+        for item in picked.prefix(3) { engine.store.update(item.id) { $0.nextAttemptAt = due } }
+        XCTAssertEqual(engine.nextPreparation(), due)
+        var batch = UploadBatch()
+        XCTAssertEqual(batch.status(engine.store.items, live: [:])?.phase, .waiting)
         XCTAssertTrue(waiting().allSatisfy { $0.assetId != nil }, "the rest are Photos references")
 
         // one lands: the next is copied
