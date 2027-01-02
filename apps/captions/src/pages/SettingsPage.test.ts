@@ -45,7 +45,7 @@ describe("Settings redirects", () => {
     expect(resolveSection("nope", local)).toEqual({ kind: "redirect", to: "/settings/general" });
   });
 
-  it("opens the account page, which the sidebar does not list", () => {
+  it("opens the account page from its dedicated link", () => {
     expect(resolveSection("account", localMember)).toEqual({ kind: "page", id: "account" });
   });
 });

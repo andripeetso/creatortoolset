@@ -23,7 +23,7 @@ const cut = { edit: "first", version: "v1", start_s: 0, end_s: 1 };
 const review = { review: "cut", n: 1, start_s: 4, end_s: 5 };
 const original = { version_id: "original", start_s: 1, end_s: 2 };
 const inspect = (args: Args, ctx = {}) => sceneInspectTools.handlers.scene_inspect(args, ctx as ToolContext) as Promise<{
-  ranges: { complete: boolean; frames: Args[] }[]; next_offset?: number; _images: { jpeg: string }[]; between_ranges_rgb_delta?: number[];
+  ranges: { reference_profile?: Args; complete: boolean; frames: Args[] }[]; next_offset?: number; _images: { jpeg: string }[]; between_ranges_rgb_delta?: number[];
 }>;
 
 describe("scene_inspect", () => {
@@ -47,7 +47,8 @@ describe("scene_inspect", () => {
       individual: true, source: "composited", tiles: [0, 1 / 3, 2 / 3].map(t => ({ t, key: "V1:0" })),
       images: [a, b, b].map(buf => buf.toString("base64")),
     }).mockResolvedValueOnce({ asset: { versions: [{ n: 1, duration: 10 }] } });
-    const result = await inspect({ ranges: [cut, review], samples: 3 }, { api, json });
+    const result = await inspect({ ranges: [cut, review], samples: 3, reference_profile: true }, { api, json });
+    expect(result.ranges[0].reference_profile).toMatchObject({ luma_0_255: { count: 3 }, change: { count: 2 }, grid_shift_px: { mean: 4 } });
     expect(json.mock.calls[0][0]).toContain("/api/editor/first/drafts/v1/look?rendered=1");
     expect(api).toHaveBeenCalledWith("/api/review/assets/cut/v/1/frame?w=480&t=4");
     expect(result.ranges[0].frames[1]).toMatchObject({ from_previous: { shift: { dx: 4, dy: 0 } } });

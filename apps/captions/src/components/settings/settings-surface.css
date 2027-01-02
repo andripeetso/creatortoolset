@@ -1,0 +1,76 @@
+/* Only the settings dialog owns this palette. Popovers keep the app theme. */
+[data-settings-surface] {
+  --background: 60 11% 99%;
+  --foreground: 48 8% 12%;
+  --card: 60 7% 97%;
+  --secondary: 40 7% 94%;
+  --muted: var(--secondary);
+  --muted-foreground: 40 4% 39%;
+  --sidebar-background: var(--card);
+  --sidebar-accent: 40 6% 91%;
+  --settings-rule: hsl(var(--foreground) / .10);
+  --settings-gutter: clamp(1.25rem, 4vw, 3rem);
+  background: hsl(var(--background));
+  color: hsl(var(--foreground));
+  border-color: var(--settings-rule);
+}
+.dark [data-settings-surface] {
+  --background: 60 3% 7%;
+  --foreground: 45 10% 94%;
+  --card: 60 2% 10%;
+  --secondary: 60 2% 15%;
+  --muted-foreground: 45 4% 69%;
+  --sidebar-accent: 45 3% 18%;
+}
+[data-settings-surface] nav[aria-label="Settings sections"] {
+  background: hsl(var(--card));
+  border-color: var(--settings-rule);
+}
+[data-settings-surface] header.settings-heading:has(> [data-slot="dialog-title"]) {
+  height: auto;
+  padding: 1.75rem 1rem 1rem var(--settings-gutter);
+  flex-wrap: wrap;
+}
+[data-settings-surface] .settings-body {
+  padding: 1rem var(--settings-gutter) 4rem;
+  max-width: calc(42rem + 2 * var(--settings-gutter));
+}
+[data-settings-surface] .settings-body[data-wide] { max-width: none; }
+[data-settings-surface] .settings-body section:has(> [data-settings-card]) > div:has(> h2) {
+  border-bottom: 1px solid var(--settings-rule);
+  padding-bottom: .75rem;
+}
+[data-settings-surface] .settings-body [data-settings-card]:has([data-settings-field]) {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+}
+[data-settings-surface] .settings-body [data-settings-card]:has([data-settings-field]) > * {
+  padding-inline: 0;
+  border-color: var(--settings-rule);
+}
+[data-settings-surface] .settings-body [data-settings-field] { padding-block: 1rem; }
+[data-settings-surface] [data-settings-field] button[data-variant="outline"] {
+  background: hsl(var(--secondary));
+  border-color: transparent;
+  box-shadow: none;
+}
+[data-settings-surface] [data-settings-field] button[data-variant="outline"]:hover {
+  background: hsl(var(--foreground) / .11);
+}
+[data-settings-surface] [data-settings-field] button[data-variant="destructive"] {
+  background: hsl(var(--destructive) / .12);
+  color: hsl(var(--destructive));
+}
+@media (max-width: 639px) {
+  [data-settings-surface] header.settings-heading:has(> [data-slot="dialog-title"]) { padding-block: .875rem .25rem; gap: .5rem; }
+  [data-settings-surface] .settings-heading > [data-slot="dialog-title"] { flex-basis: 50%; }
+}
+@media (min-width: 640px) {
+  [data-settings-surface][data-slot="dialog-content"] {
+    width: min(72rem, 100vw - 3rem);
+    height: min(52.5rem, 100dvh - 3rem);
+    box-shadow: 0 16px 64px -12px rgb(24 21 17 / .24);
+  }
+}

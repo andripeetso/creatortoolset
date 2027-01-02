@@ -2943,11 +2943,16 @@ async function turnKnows(username: string, reply: string): Promise<{ memory: str
   const ws = await workspaceOfTurn(username, reply);
   const inWs = <T,>(fn: () => Promise<T>) => (ws ? workspaceScope.run({ id: ws }, fn) : fn());
   const { skills, learning } = await inWs(() => dockSkillContext(username));
+  const chatEdit = chatWithTurn(username, reply)?.edit;
+  const page = pageOfTurn(reply)?.path;
+  const editNote = chatEdit || page?.includes("editor/")
+    ? await inWs(async () => (await import("./editor/insight")).editReminder(username, ws, chatEdit, page)).catch(() => "")
+    : "";
   const hint = ws && learning?.enabled && !unattended(username, reply)
     ? "Skill suggestions are on here. During relevant video work you can check skill_propose for repeated feedback on approved edits. Leave one-off fixes in the project."
     : "";
   return {
-    memory: (await inWs(() => memoryBlock({ username } as SessionUser))) + (await workspaceNote(username, ws, reply)),
+    memory: (await inWs(() => memoryBlock({ username } as SessionUser))) + (await workspaceNote(username, ws, reply)) + editNote,
     skills: [skillLines(skills, "tool"), hint].filter(Boolean).join("\n"),
   };
 }

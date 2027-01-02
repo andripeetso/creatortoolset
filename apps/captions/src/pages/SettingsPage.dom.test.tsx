@@ -69,6 +69,12 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("shows the account directly and labels the active settings scope", async () => {
+  await openSettings("/settings/assistant");
+  expect(document.querySelector('nav a[href="/settings/account"]')?.textContent).toContain("sam");
+  expect(document.querySelector(".settings-heading")?.textContent).toContain("Your account");
+});
+
 it("opens the exact provider on Return, restores focus on Back and saves a switch without opening the editor", async () => {
   const { view } = await openSettings("/settings/assistant");
   const search = document.querySelector<HTMLInputElement>('input[aria-label="Search settings"]')!;

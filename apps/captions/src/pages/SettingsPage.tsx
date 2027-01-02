@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentType, type KeyboardEvent } from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router";
-import { ChevronsUpDown, ScreenShare, Search, X } from "lucide-react";
+import { LogOut, ScreenShare, Search, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogPortal, DialogTitle } from "@/components/ui/dialog";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import "@/components/settings/settings-surface.css";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { MacSettingsNavigation } from "@/components/settings/MacSettingsNavigation";
 import { macSearchIndex, macSettingsDestination } from "@/components/settings/mac-settings";
@@ -33,7 +33,7 @@ const menuOpen = () => !!document.querySelector('[role="menu"][data-state="open"
 /** One sidebar item. The active one is the only one with a background; hover and focus never look selected. */
 const itemCls = (on: boolean, railOpen: boolean) =>
   cn(
-    "flex h-8 w-full shrink-0 items-center gap-2 rounded-md px-2.5 text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
+    "flex h-8 w-full shrink-0 items-center gap-2 rounded-md px-2.5 text-[13px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
     on ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground" : "text-sidebar-foreground/80 hover:bg-sidebar-accent/60 hover:text-sidebar-foreground",
     !railOpen && "max-md:justify-center max-md:px-0",
   );
@@ -204,10 +204,11 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
   return (
     <Dialog open modal={false} onOpenChange={(open) => !open && onClose()}>
       <DialogPortal>
-        <div aria-hidden data-slot="dialog-overlay" className="fixed inset-0 z-50 bg-black/50 motion-safe:animate-in motion-safe:fade-in-0" />
+        <div aria-hidden data-slot="dialog-overlay" className="fixed inset-0 z-50 bg-black/[.35] backdrop-blur-sm dark:bg-black/70 motion-safe:animate-in motion-safe:fade-in-0" />
       </DialogPortal>
       <DialogContent
         showCloseButton={false}
+        data-settings-surface=""
         data-mac-settings={desktop ? "" : undefined}
         data-mac-window={desktop ? "settings" : undefined}
         aria-describedby={undefined}
@@ -242,6 +243,13 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
             )}
           >
             {desktop && <div className="mac-settings-name">Settings</div>}
+            <Link data-nav-item to="/settings/account" replace aria-label={`Account: ${name}`}
+              aria-current={current.id === "account" ? "page" : undefined}
+              onClick={() => { setRailOpen(false); setQuery(""); }}
+              className={cn(itemCls(current.id === "account", railOpen), "mb-3 mt-1")}>
+              <AccountAvatar picture={me?.picture} initial={initial} className="size-5 text-[11px]" />
+              <span className={cn("min-w-0 truncate", !railOpen && !desktop && "max-md:sr-only")}>{name}</span>
+            </Link>
             <button
               type="button"
               aria-label="Search settings"
@@ -341,59 +349,24 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
               </div>
             )}
 
-            {/* The account: its entry is this button (the Account page is not in the list) */}
-            <div className="mt-auto shrink-0 border-t border-border/50 pt-2">
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <button
-                    type="button"
-                    data-nav-item
-                    tabIndex={current.id === "account" ? 0 : -1}
-                    aria-label={`Account: ${name}`}
-                    aria-current={current.id === "account" ? "page" : undefined}
-                    className={itemCls(current.id === "account", railOpen)}
-                  >
-                    <AccountAvatar picture={me?.picture} initial={initial} className="size-5 text-[11px]" />
-                    <span className={cn("min-w-0 truncate", !railOpen && !desktop && "max-md:sr-only")}>{name}</span>
-                    {desktop && <ChevronsUpDown aria-hidden className="ml-auto size-3.5 text-muted-foreground" />}
-                  </button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent side="top" align="start" className="w-64">
-                  <DropdownMenuLabel className="flex items-center gap-3 px-2 py-2 font-normal">
-                    <AccountAvatar picture={me?.picture} initial={initial} className="size-8 text-xs" />
-                    <span className="min-w-0">
-                      <span className="block truncate text-sm font-medium text-foreground">{name}</span>
-                      {/* the account's own name, for someone who signs in with it: never the one the Mac app made up */}
-                      {!me?.noPassword && <span className="block truncate text-xs text-muted-foreground">{me?.username}</span>}
-                    </span>
-                  </DropdownMenuLabel>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem onSelect={() => navigate("/settings/account", { replace: true })} className="text-sm">
-                    Manage account
-                  </DropdownMenuItem>
-                  {signsIn(required, me) && (
-                    <>
-                      <DropdownMenuSeparator />
-                      <DropdownMenuItem onSelect={() => void logout()} className="text-sm">
-                        Sign out
-                      </DropdownMenuItem>
-                    </>
-                  )}
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </div>
+            {signsIn(required, me) && (
+              <div className="mt-auto shrink-0 border-t border-border/50 pt-2">
+                <button type="button" aria-label="Sign out" onClick={() => void logout()} className={itemCls(false, railOpen)}>
+                  <LogOut className="size-4" /><span className={cn(!railOpen && !desktop && "max-md:sr-only")}>Sign out</span>
+                </button>
+              </div>
+            )}
           </nav>
 
           {/* a div, not <main>: chat mode lays out and hides every <main> as the page beside the chats, and this dialog
               covers the whole window (blank in only chats, owner 11-14) */}
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <header className="flex h-12 shrink-0 items-center gap-3 border-b ps-5 pe-2">
-              <DialogTitle className="min-w-0 flex-1 truncate text-sm font-normal">
-                {!desktop && <>
-                  <span className="text-muted-foreground">Settings</span>{" "}
-                  <span aria-hidden className="text-muted-foreground/60">›</span>{" "}
-                </>}
-                <span className={desktop ? "text-lg font-semibold tracking-tight" : "font-medium text-foreground"}>{title}</span>
+            <header className="settings-heading flex shrink-0 items-center gap-3">
+              <DialogTitle className="min-w-0 flex-1">
+                <span className="block truncate text-xs font-medium text-muted-foreground">
+                  {current.id === "account" || current.group === "You" ? "Your account" : current.group || "Settings"}
+                </span>
+                <span className="mt-1 block truncate text-xl font-semibold tracking-tight">{title}</span>
               </DialogTitle>
               <div ref={setActionEl} className="flex shrink-0 items-center gap-2 empty:hidden" />
               <SaveMark page={pathname} />
@@ -412,7 +385,7 @@ export default function SettingsPage({ onClose }: { onClose: () => void }) {
               {/* the header above says the page's name once: a section named the same prints no title (kit-rows.tsx Section) */}
               <PageTitleContext.Provider value={title}>
                 <div ref={contentRef} className={cn("min-h-0 flex-1 overflow-y-scroll", desktop && "mac-settings-content")}>
-                  <div className="mx-auto max-w-4xl space-y-8 px-5 pt-6 pb-24 sm:px-6 sm:pb-12">{body}</div>
+                  <div className="settings-body space-y-10" data-wide={["providers", "storage", "team", "tools", "library"].includes(current.id) || undefined}>{body}</div>
                 </div>
               </PageTitleContext.Provider>
             </PageActionContext.Provider>

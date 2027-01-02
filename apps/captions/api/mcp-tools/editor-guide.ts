@@ -24,6 +24,7 @@ export const guideTool: ToolDef = {
       workspace: { type: "string", description: "Workspace id from workshop_projects. Defaults to this chat, edit or current workspace." },
       edit: { type: "string", description: "Resume an edit with its saved brief, target and dated feedback." },
       skills: { type: "array", items: { type: "string" }, description: "Open these names or ids. Use [] to list only. Omit to match whole names in the brief." },
+      version: { type: "string", description: "With edit, include saved timeline facts, personal preferences and the last full render checks for this draft." },
       history: { type: "boolean", description: "Include this workspace’s Review index to find earlier episodes and feedback." },
       format: editFormatArg,
       target_s: { type: "number", minimum: 0 },

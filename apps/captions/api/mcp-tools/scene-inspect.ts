@@ -1,3 +1,4 @@
+import { pictureProfile } from "../editor/reference-profile";
 import type { LookResult } from "../editor/look";
 import { libraryDb } from "../library/db";
 import { wordsOf } from "../library/transcribe";
@@ -247,6 +248,7 @@ export const sceneInspectTools: ToolModule = {
               properties: Object.fromEntries(regionKeys.map(key => [key, { ...number, maximum: 1 }])) },
           }, required: ["start_s", "end_s"],
         } },
+        reference_profile: { type: "boolean", description: "Summarize each range’s sample page with palette, brightness, motion and times of strongest changes. Compare a reference to a draft at the same sampling interval." },
         audition: { type: "boolean", description: "Hear each pictured range as a separately labeled MP3, e.g. the original and edited join. Audio pages cover up to 30 seconds per range." },
         audition_offset_s: { ...number, description: "Seconds into each range. Resume with next_audition_offset_s." },
         samples: { type: "integer", minimum: 2, description: "Equally spaced samples per range, default 8. For frame steps use duration × fps. Up to 12 per page." },
@@ -256,7 +258,7 @@ export const sceneInspectTools: ToolModule = {
     },
   }],
   handlers: {
-    scene_inspect: async ({ ranges, samples = 8, offset = 0, audition, audition_offset_s = 0 }, ctx) => {
+    scene_inspect: async ({ ranges, reference_profile, samples = 8, offset = 0, audition, audition_offset_s = 0 }, ctx) => {
       if (!Array.isArray(ranges) || !ranges.length || ranges.length > 2) throw new ToolError("Give one or two ranges.");
       if (typeof samples !== "number" || !Number.isSafeInteger(samples) || samples < 2 ||
           typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 || offset >= samples)
@@ -269,7 +271,7 @@ export const sceneInspectTools: ToolModule = {
       const report = {
         samples, offset,
         ...(offset + PAGE < samples ? { next_offset: offset + PAGE - 1 } : {}),
-        ranges: pages.map(p => p.report),
+        ranges: pages.map(p => reference_profile === true ? { ...p.report, reference_profile: pictureProfile(p.report.frames, p.grids) } : p.report),
         ...(b ? { between_ranges_rgb_delta: a.grids.map((g, i) => g && b.grids[i] ? difference(g, b.grids[i]) : null) } : {}),
         measurement: "Ordered by sample index, aligned by fraction of each range. Library decoded_s is the frame timestamp. Review and draft seek_s are seek targets. RGB delta is mean absolute channel change (0–255) on a 64×48 crop grid. Low values only indicate similar samples. Shift matches the central area within ±8 horizontal and ±6 vertical grid cells, positive right/down. A tie gives null. Check the match error and images before interpreting a shift across cuts, zooms or occlusions.",
         _images: pages.flatMap((p, i) => p.images.map(jpeg => ({ text: `Range ${i + 1} in sample order`, jpeg }))),

@@ -796,6 +796,7 @@ describe("media_inspect", () => {
       await tool(key, "media_inspect", {
         version_ids: ["clip-talk-v1", "clip-portrait-v1", "clip-photo-v1", "clip-audio-v1", "clip-nico-v1"],
         include_shots: true,
+        reference_profile: true,
         transcript_chars_per_clip: 200,
       })
     ).value;
@@ -810,6 +811,7 @@ describe("media_inspect", () => {
     expect(talk.probe).toMatchObject({ width: 1920, height: 1080, orientation: "landscape", hasVideo: true, hasAudio: true });
 
     const portrait = out.clips[1];
+    expect(portrait.reference_profile).toMatchObject({ stretch_seconds: { median: 5 }, cameras: { static: 1, "pan-left": 1 } });
     expect(portrait.probe).toMatchObject({ width: 1080, height: 1920, orientation: "portrait", isHdr: true, hasAudio: false });
     expect(portrait.speechShare).toBe(0);
     expect(portrait.shots).toEqual([

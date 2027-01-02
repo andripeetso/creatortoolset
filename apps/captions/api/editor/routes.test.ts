@@ -1977,7 +1977,23 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
       const qcBody = await json<Record<string, unknown>>(qcRes);
       expect(qcBody.version).toBe("s1");
       expect(qcBody.path).toBeUndefined();
+      const details = "/api/editor/" + editorEdit + "/drafts/s1/insight";
+      const preferences = "/api/editor/" + editorEdit + "/editing-preferences";
+      const saved = await json(call("maker", "GET", details));
+      expect(saved.evidence).toMatchObject({ current: true, revision: saved.revision });
+      expect(saved.evidence.identity).toBeUndefined();
+      expect((await call("maker", "PUT", preferences, { before: "", text: "Keep the wide shot" })).status).toBe(200);
+      expect((await call("maker", "PUT", preferences, { before: "", text: "Stale" })).status).toBe(409);
+      expect((await json(call("maker", "GET", details))).preferences).toBe("Keep the wide shot");
+      const { readEdit } = await import("./store");
+      const { insight, editReminder } = await import("./insight");
+      expect((await insight(readEdit(editorEdit)!, "s1", "another"))?.preferences).toBe("");
+      expect(await editReminder("maker", "unrelated", editorEdit)).toBe("");
+      expect(await editReminder("maker", wsEditor, editorEdit, "/editor/" + editorEdit + "/s1")).toContain("Keep the wide shot");
+      expect((await json(call("teammate", "GET", details))).preferences).toBe("");
+      expect((await call("maker", "PUT", preferences, { before: "Keep the wide shot", text: "" })).status).toBe(200);
       writeFileSync(sig, "a previous draft");
+      expect((await json(call("maker", "GET", details))).evidence.current).toBe(false);
       expect((await call("maker", "POST", "/api/editor/render-check", { edit: editorEdit, version: "s1" })).status).toBe(400);
       expect((await call("maker", "POST", `/api/editor/${editorEdit}/evaluate`, { version: "s1" })).status).toBe(400);
     } finally {

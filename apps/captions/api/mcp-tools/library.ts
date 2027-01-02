@@ -1,3 +1,4 @@
+import { referenceProfile } from "../editor/reference-profile";
 import { storedVoiceWave } from "../editor/voice";
 import { joinTimings, timingEvidence, voiceTiming, type VoiceRange } from "../editor/voice-check";
 import { randomUUID } from "node:crypto";
@@ -372,6 +373,7 @@ export const libraryTools: ToolModule = {
           version_ids: { type: "array", items: str, minItems: 1, maxItems: INSPECT_MAX_IDS, description: "1 to 100 clip version_ids to inspect." },
           include_transcripts: { type: "boolean", description: "Include timestamped transcript preview per clip (default true)." },
           transcript_chars_per_clip: { type: "integer", description: "Max transcript preview characters per clip (default 1500, max 12000)." },
+          reference_profile: { type: "boolean", description: "Summarize a reference clip’s opening, camera labels, timing by thirds, pauses and transcript pace from existing analysis. Pair with scene_inspect for sampled motion, colour and sound." },
           include_shots: { type: "boolean", description: "Include shot stretches, flaws, and descriptions from stretches table (default false)." },
         },
         required: ["version_ids"],
@@ -594,7 +596,7 @@ export const libraryTools: ToolModule = {
         const segs = segmentsOf(db, r.version_id);
         const speechShare = computeSpeechShare(segs, probe?.durationS);
         const transcriptPage = includeTranscripts ? formatTimestampedTranscript(segs, 0, transcriptChars) : null;
-        const shots = includeShots
+        const shots = includeShots || a.reference_profile === true
           ? stretchesOf(db, r.version_id).map((s) => ({
               seg: s.seg,
               startS: s.a,
@@ -622,6 +624,7 @@ export const libraryTools: ToolModule = {
           speechShare,
           ...(r.description ? { description: r.description } : {}),
           tags,
+          ...(a.reference_profile === true && { reference_profile: referenceProfile(shots ?? [], includeTranscripts ? segs : [], probe?.durationS) }),
           ...(includeShots ? { shots: shots ?? [] } : {}),
           ...(transcriptPage ? { transcript: transcriptPage.text, ...(transcriptPage.hasMore ? { transcript_has_more: true } : {}) } : {}),
         });

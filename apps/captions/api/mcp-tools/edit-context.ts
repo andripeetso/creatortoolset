@@ -27,6 +27,9 @@ export async function editContext(a: Args, user: ToolContext["user"], json: Tool
   const id = scoped ?? asked ?? project;
   const workspace = id ? await explicitWorkspaceId(user, id) : await currentWorkspaceId(user);
   if ((id && !workspace) || (project && workspace !== project)) throw new ToolError("Choose an accessible workspace that contains the edit.");
+  if (a.version !== undefined && (!edit || typeof a.version !== "string" || !/^[\w-]+$/.test(a.version)))
+    throw new ToolError("Give the edit and draft version.");
+  const draft = a.version ? await json("/api/editor/" + a.edit + "/drafts/" + a.version + "/insight") : undefined;
   const { skills, own } = await dockSkillContext(user.username, workspace);
   const requested = a.skills === undefined ? [] : a.skills;
   if (!Array.isArray(requested) || requested.some(k => typeof k !== "string" || !k.trim()))
@@ -55,7 +58,7 @@ export async function editContext(a: Args, user: ToolContext["user"], json: Tool
     }));
   const reviews = a.history !== true ? undefined : workspace ? await workspaceScope.run({ ...workspaceScope.getStore(), id: workspace }, list) : await list();
   return {
-    workspace: workspace ?? null, references,
+    workspace: workspace ?? null, references, ...(draft && { draft }),
     ...(edit ? { edit: { id: edit.id, name: edit.name, brief: edit.brief, target_s: edit.targetS, feedback: edit.feedback ?? [],
       previews: Object.entries((edit.previews as Record<string, Args>) ?? {}).map(([variant, r]) => ({ variant, review: r.assetId, version: r.n })) } } : {}),
     ...(reviews ? { reviews } : {}),

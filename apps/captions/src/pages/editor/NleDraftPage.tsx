@@ -55,6 +55,7 @@ import { clientId, onTopic } from "@/lib/sync";
 import { undoable } from "@/lib/undo";
 import { describeChanges } from "@contracts/edit-summary";
 import { draftName } from "@/lib/editor-takes";
+import { EditInsightPanel } from "./EditInsightPanel";
 import { ChatFoot, Versions } from "./DraftChatBars";
 import { versionTitle } from "./ProjectView";
 import { TakePicker } from "./TakePicker";
@@ -841,6 +842,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
           )}
         </>
       ) : title}>
+        {editable && draft && <EditInsightPanel id={id} name={name} draft={draft} dirty={!!unsaved || nativeDirty} url={filedPlay.src || undefined} />}
         {editable && params.has("first") && (showNative || initial) && <>
           {!inNativeMode && <>
             <Button type="button" size="sm" variant="outline" onClick={() => control.current?.playFirstCut?.()}>Play first cut</Button>

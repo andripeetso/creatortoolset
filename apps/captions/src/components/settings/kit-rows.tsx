@@ -16,7 +16,7 @@ import type { SearchRowId } from "./search";
 /**
  * A section: `h2 text-base font-semibold`, an optional action on the right of the title (e.g. a `size="xs"` button "+ Add
  * computer"), then its cards or rows. Never text under the title. `id` lets a search result land on the section.
- * The page's header already prints the page's name ("Settings › Folders"), so a section named the same prints no title;
+ * The page's header already prints the page's name ("Folders"), so a section named the same prints no title;
  * its action stays at the right. Outside the Settings frame (a static render) the title is always printed.
  */
 export function Section({ id, title, action, children, className }: { id?: SearchRowId; title: ReactNode; action?: ReactNode; children: ReactNode; className?: string }) {
@@ -34,7 +34,7 @@ export function Section({ id, title, action, children, className }: { id?: Searc
   );
 }
 
-/** A rounded card of rows, with hairlines between its children. Rows, ListRows and EmptyRows go inside. */
+/** A group of rows, with hairlines between its children. Rows, ListRows and EmptyRows go inside. */
 export function Card({ children, className, style }: { children: ReactNode; className?: string; style?: CSSProperties }) {
   return (
     <div data-settings-card style={style} className={cn("rounded-xl border border-border/60 bg-card/40 text-foreground [&>*+*]:border-t [&>*+*]:border-border/50", className)}>
@@ -118,7 +118,7 @@ function RowBody({ id, title, tip, description, status, control, children, class
             {title}
             {tip && <InfoTip text={tip} label={typeof title === "string" ? title : undefined} />}
           </div>
-          {description && <div className="text-xs text-muted-foreground">{description}</div>}
+          {description && <div className="text-sm leading-5 text-muted-foreground">{description}</div>}
           {status && <div className="pt-0.5 text-xs text-muted-foreground">{status}</div>}
         </div>
         {control && <div className="flex min-w-0 shrink-0 items-center gap-2 sm:justify-end">{control}</div>}

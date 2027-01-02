@@ -162,7 +162,13 @@ export const ensureEditProxies = (editId: string, versions?: string[], opts?: { 
   send<EditProxies>(`${base(editId)}/proxies`, "POST", { ...(versions ? { versions } : {}), ...(opts?.check ? { check: true } : {}), ...(opts?.retry ? { retry: true } : {}) });
 /** The same check for someone who may only read the edit: nothing is queued. */
 export const editProxies = (editId: string, draft: string) => send<EditProxies>(`${base(editId)}/proxies?draft=${encodeURIComponent(draft)}`);
-export type EditorDraft = Draft & { symbolic?: SymbolicMeta };
+export type EditorDraft = Draft & { symbolic?: SymbolicMeta; rev?: number };
+export const editInsight = (id: string, name: string) =>
+  send<import("@contracts/edit-insight").EditInsight>(base(id) + "/drafts/" + encodeURIComponent(name) + "/insight");
+export const saveEditingNotes = (id: string, before: string, text: string) =>
+  send(base(id) + "/editing-preferences", "PUT", { before, text });
+export const checkDraft = (edit: string, version: string) =>
+  send("/api/editor/render-check", "POST", { edit, version });
 export const getDraft = (id: string, name: string) => send<EditorDraft>(`${base(id)}/drafts/${encodeURIComponent(name)}`);
 /** The version's timeline as a new version (no AI); its preview is made. */
 export const duplicateVersion = (id: string, name: string) => send<{ name: string }>(`${base(id)}/drafts/${name}/duplicate`, "POST");

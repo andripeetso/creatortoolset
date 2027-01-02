@@ -6,7 +6,7 @@ import { useCachedLoad } from "@/lib/local-cache";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { UserRound } from "lucide-react";
+import { Pencil, UserRound } from "lucide-react";
 import { PROVIDER_NAME, ProviderMark, type Provider } from "@/components/ProviderMark";
 import { hasAccountBridge, linkedOf, useMacAccount } from "@/components/setup/AccountStep";
 import { SignInCodeRow } from "@/components/SignInCode";
@@ -344,19 +344,19 @@ function MacAppAccount({ here }: { here?: { linked: Provider[]; unlink: (p: Prov
   );
 }
 
-/** The current value as text, with [Change] beside it; the change happens in a dialog. */
+/** Keep the value visible beside its edit action. */
 function Value({ text, label, onChange }: { text: string; label: string; onChange: () => void }) {
   return (
     <div className="flex min-w-0 items-center gap-3">
       <span className="min-w-0 truncate text-sm text-muted-foreground">{text}</span>
-      <Button size="sm" variant="outline" aria-label={label} onClick={onChange}>
-        Change
+      <Button size="icon-sm" variant="ghost" title={label} aria-label={label} onClick={onChange}>
+        <Pencil aria-hidden />
       </Button>
     </div>
   );
 }
 
-/** The name the app calls the person. One field, saved by its dialog. */
+/** The name the app calls the person. Edited in place. */
 function NameRow({ name, username, onSaved }: { name: string; username: string; onSaved: (name: string) => void }) {
   const [open, setOpen] = useState(false);
   const [value, setValue] = useState(name);
@@ -377,28 +377,18 @@ function NameRow({ name, username, onSaved }: { name: string; username: string; 
       setBusy(false);
     }
   };
-  return (
-    <>
-      <Row
-        id="name"
-        title="Name"
-        control={
-          <Value
-            text={name || username}
-            label="Change name"
-            onChange={() => {
-              setValue(name);
-              setError(null);
-              setOpen(true);
-            }}
-          />
-        }
-      />
-      <FormDialog open={open} onOpenChange={setOpen} title="Name" submitLabel="Save" busy={busy} error={error} onSubmit={save}>
-        <Input aria-label="Name" value={value} maxLength={60} placeholder={username} onChange={(e) => setValue(e.target.value)} autoFocus />
-      </FormDialog>
-    </>
-  );
+  return <Row id="name" title="Name" control={open ? (
+    <form onSubmit={e => { e.preventDefault(); void save(); }} className="space-y-2">
+      <Input aria-label="Name" value={value} disabled={busy} maxLength={60} placeholder={username} onChange={e => setValue(e.target.value)} autoFocus />
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      <div className="flex justify-end gap-2">
+        <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => setOpen(false)}>Cancel</Button>
+        <Button type="submit" size="sm" disabled={busy}>{busy ? "Saving…" : "Save"}</Button>
+      </div>
+    </form>
+  ) : <Value text={name || username} label="Change name" onChange={() => {
+    setValue(name); setError(null); setOpen(true);
+  }} />} />;
 }
 
 /**

@@ -1,3 +1,4 @@
+import { insight, recordCheck, renderIdentity, savePreferences } from "./insight";
 import { Hono, type Context } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { defaultTrackName, EDIT_FEEDBACK_TEXT_MAX, EDIT_MODES, EDIT_SLOTS, EDIT_STEPS, TRACKS, hasLocalSources, isLocalSource, isStillSource, isTrackId, mergeEditPolicy, resolveEditPolicy, type AnyTrackId, type EditMode, type EditPolicyPatch, type EditSlot, type EditStep, type EditSummary, type Item, type Renders, type Timeline, type VersionMark, type VersionPlan } from "../../contracts/editor";
@@ -3471,6 +3472,7 @@ editorApp.post("/render-check", async (c) => {
     }
     const { words, speechSpans, edges } = timelineSpeechInfo(draft.timeline);
     try {
+      const identity = await renderIdentity(resolved).catch(() => null);
       const result = await runRenderCheck(resolved, {
         version: variant,
         ...(typeof b?.expectAudio === "boolean" ? { expectAudio: b.expectAudio } : {}),
@@ -3481,6 +3483,10 @@ editorApp.post("/render-check", async (c) => {
         ...(speechSpans.length ? { speechSpans } : {}),
         ...(expectedScript ? { expectedScript, actualWords: words } : {}),
       });
+      if (identity && mayChange(userObj, "editor", perms)) {
+        await recordCheck(e.id, variant, draft.rev ?? 0, resolved, identity, result)
+          .catch(err => console.warn("[editor] Could not save render checks", err));
+      }
       if (serverKind() !== "mac") {
         const { path: _path, ...safe } = result;
         return c.json({ ...safe, speechEdges: edges });
@@ -3578,6 +3584,21 @@ async function serveEditMedia(c: C, absPath: string, contentType: string) {
  * A version's draft with its checks, run against the edit's other drafts as they are now; `view`, the draft as an editable
  * timeline (what /cut's edits name without a Review version), and `filed`, the Review version that is exactly this draft.
  */
+editorApp.get("/:id/drafts/:name/insight", async c => {
+  const r = await load(c, true);
+  const value = r && await insight(r.e, c.req.param("name"), r.user);
+  return value ? c.json(value) : notFound(c);
+});
+
+editorApp.put("/:id/editing-preferences", async c => {
+  const r = await load(c, true);
+  if (!r) return notFound(c);
+  const b = await c.req.json().catch(() => null);
+  if (typeof b?.text !== "string" || typeof b.before !== "string") return c.json({ error: "Expected editing notes" }, 400);
+  const ok = await savePreferences(r.e.id, r.user, b.before, b.text);
+  return ok ? c.json({ saved: true }) : c.json({ error: "These notes changed elsewhere. Reopen the panel to see them." }, 409);
+});
+
 editorApp.get("/:id/drafts/:name", async (c) => {
   const r = await load(c);
   const name = c.req.param("name");
