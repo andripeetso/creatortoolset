@@ -110,7 +110,7 @@ describe("an AI app through the Connect broker to this computer", () => {
 
     const init = (await (await mcp(token, "initialize", { protocolVersion: "2025-06-18" })).json()) as { result: { serverInfo: { name: string }; instructions: string } };
     expect(init.result.serverInfo.name).toBe("creator-toolset");
-    expect(init.result.instructions).toContain("Content Workshop");
+    expect(init.result.instructions).toContain("Workshop and Review");
     const tools = ((await (await mcp(token, "tools/list")).json()) as { result: { tools: { name: string; _meta?: unknown }[] } }).result.tools;
     expect(tools.find((t) => t.name === "media_search")?._meta).toBeDefined();
 

@@ -473,7 +473,7 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     // Review has that cut as approved: changing the cut says so there at once, not when the next draft lands
     const metaFile = path.join(dir, "review", "33333333-0000-4000-8000-0000000000a1", "meta.json");
     mkdirSync(path.dirname(metaFile), { recursive: true });
-    writeFileSync(metaFile, JSON.stringify({ id: "33333333-0000-4000-8000-0000000000a1", name: "Tiny Acrobatics", owner: "maker", createdAt: 1, updatedAt: 1, approval: { status: "approved" }, versions: [], links: [] }));
+    writeFileSync(metaFile, JSON.stringify({ id: "33333333-0000-4000-8000-0000000000a1", name: "Tiny Acrobatics", owner: "maker", createdAt: 1, updatedAt: 1, approval: { status: "approved", of: 2, at: 3 }, versions: [{ n: 2, createdAt: 2 }], links: [] }));
     const cut = (body: object) => call("maker", "POST", `/api/editor/${id}/drafts/v1/cut`, body);
     // the draft is what Review has: nothing to render without edits
     expect((await cut({ edits: [] })).status).toBe(400);

@@ -11,11 +11,12 @@ afterAll(() => rmSync(dataDir, { recursive: true, force: true }));
 const { rejectedBefore, purgeTrash } = await import("./review");
 const { upsertReviewIndex } = await import("./review-index");
 type Meta = Parameters<typeof rejectedBefore>[0];
-const video = (approval: Partial<Meta["approval"]>, updatedAt: number) => ({ approval, updatedAt }) as Meta;
+const video = (approval: Partial<Meta["approval"]>, updatedAt: number) => ({ approval, updatedAt, versions: [{ n: 1, createdAt: 1 }, { n: 2, createdAt: 2 }] }) as Meta;
 const DAY = 86_400_000;
 
 it("a video goes to the trash only when still Rejected and untouched since the cutoff", () => {
   const before = 1000;
+  expect(rejectedBefore(video({ status: "rejected", at: 10, of: 1 }, 20), before)).toBe(false); // another cut
   expect(rejectedBefore(video({ status: "rejected", at: 10 }, 20), before)).toBe(true);
   expect(rejectedBefore(video({ status: "rejected", at: 10 }, 2000), before)).toBe(false); // changed since
   expect(rejectedBefore(video({ status: "rejected", at: 2000 }, 2000), before)).toBe(false); // rejected recently
@@ -29,7 +30,7 @@ it("the sweep moves only videos Rejected 30+ days ago with no change or comment 
     const id = randomUUID();
     const dir = path.join(dataDir, "review", id);
     mkdirSync(dir, { recursive: true });
-    const meta = { id, owner: "tinyacrobatics", name: `${id}.mp4`, versions: [], createdAt: old, updatedAt: rejectedAt, approval: { status: "rejected", by: "x", at: rejectedAt } };
+    const meta = { id, owner: "tinyacrobatics", name: `${id}.mp4`, versions: [{ n: 1, createdAt: old }], createdAt: old, updatedAt: rejectedAt, approval: { status: "rejected", by: "x", at: rejectedAt } };
     writeFileSync(path.join(dir, "meta.json"), JSON.stringify(meta));
     upsertReviewIndex(meta); // as Review's own writes do
     if (commented) {
