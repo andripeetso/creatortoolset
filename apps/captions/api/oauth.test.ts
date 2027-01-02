@@ -149,13 +149,33 @@ describe("OAuth for the MCP server", () => {
     expect((await register({ redirect_uris: ["http://evil.example/cb"] })).status).toBe(400);
   });
 
+  it("rejects a resource for another server before granting access", async () => {
+    const reg = await (await register()).json() as { client_id: string };
+    const resource = "https://wrong.example/mcp";
+    const q = new URLSearchParams({ client_id: reg.client_id, redirect_uri: REDIRECT, resource });
+    const location = (await app.request(`/oauth/authorize?${q}`)).headers.get("location")!;
+    expect(new URL(location).searchParams.get("error")).toBe("invalid_target");
+    expect(await (await token({ resource })).json()).toMatchObject({ error: "invalid_target" });
+  });
+
+  it("starts web chats with creative context and Review, leaving local uploads to command line clients", async () => {
+    const owner = findUser("oauthowner")!;
+    const { key, id } = newAiKey(owner, "ChatGPT", true);
+    const tools = (await (await mcp(`Bearer ${key}`)).json() as { result: { tools: { name: string }[] } }).result.tools;
+    const names = tools.map(t => t.name);
+    expect(names).toEqual(expect.arrayContaining(["tools_enable", "editor_guide", "context_search", "get_review"]));
+    expect(names).not.toContain("upload_file");
+    expect(names).not.toContain("review_trash");
+    dropAiKey(owner, id);
+  });
+
   it("Cancel goes back with access_denied", async () => {
     const reg = (await (await register()).json()) as { client_id: string };
     const q = new URLSearchParams({ response_type: "code", client_id: reg.client_id, redirect_uri: REDIRECT, code_challenge: "a".repeat(43), code_challenge_method: "S256", state: "s" });
     const html = await (await app.request(`/oauth/authorize?${q}`, { headers: { cookie } })).text();
     const ask = /name="ask" value="([^"]+)"/.exec(html)![1]!;
     const r = await app.request("/oauth/authorize", { method: "POST", headers: { cookie, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ ask, do: "deny" }) });
-    expect(r.headers.get("location")).toBe(`${REDIRECT}?error=access_denied&state=s`);
+    expect(r.headers.get("location")).toBe(`${REDIRECT}?error=access_denied&state=s&iss=http%3A%2F%2Flocalhost`);
   });
 
   it("a client registered with a secret must send it", async () => {

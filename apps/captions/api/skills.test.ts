@@ -478,6 +478,7 @@ describe("what a skill may hold", () => {
       skills.push(...page.skills);
       cursor = page.nextCursor;
     } while (cursor);
+    expect(skills.some(s => s.frontmatter.description.startsWith("Fix Review Notes"))).toBe(true);
     const skill = skills.find(s => s.frontmatter.description.startsWith("Kept 101 "))!;
     const uri = skill.uri;
     expect((await rpc(fullKey, "skills/get", { uri })).result).toMatchObject({ skill });

@@ -41,7 +41,7 @@ import { SESSION_STATUSES } from "./lib/workshop/types";
 import { postedFromUrl } from "./lib/workshop/posted";
 import { innerCall, jobTurn, type AuthVars } from "./auth";
 import { originOf } from "./sign-in";
-import type { SessionUser } from "./users";
+import { isAiAppKey, type SessionUser } from "./users";
 import { pluginReplaces, type ServerPlugin } from "./lib/plugin";
 import { offHere } from "./lib/plugin-workspaces";
 import { editorTools, hasStyle } from "./mcp-tools/editor";
@@ -311,10 +311,10 @@ export const TOOLS = [
     description: "Link a Finals piece (its id, from finals_pieces) to the Workshop project, and optionally one of its pieces (workshop_piece), so Finals shows a post description per version there. Or put one library file (video or image) in Finals as the project's final: version = a version_id use_file (to: library) gave, instead of piece. To send a Designer carousel/design (including mixed still and video slides) or several versions at once, use finals_add.",
     inputSchema: { type: "object", properties: { piece: str, version: str, session: str, workshop_piece: str }, required: ["session"] },
   },
-  { name: "list_reviews", description: "His videos in Review: approval, versions, latest file, comment counts, link.", inputSchema: { type: "object", properties: {} } },
+  { name: "list_reviews", description: "Review videos with latest cut, its approval and open notes. Earlier decisions apply only to their own version.", inputSchema: { type: "object", properties: {} } },
   {
     name: "get_review",
-    description: "One review (its link or id, or a share link): each version, and every comment with its time, text, author, replies, resolved, drawing and references, plus the frames the open timed comments point at (drawing painted on).",
+    description: "Approval is for the requested or latest cut only. Set version to scope comments, frames and checks to that cut. Links with ?v= select that cut. Omit version and use an unversioned link for history across cuts. One review (its link or id, or a share link): each version, and every comment with its time, text, author, replies, resolved, drawing and references, plus the frames the open timed comments point at (drawing painted on).",
     inputSchema: { type: "object", properties: { link: str, version: { type: "integer" }, frames: { type: "integer", description: "how many comment frames to show (default 4, max 12)" }, frame_offset: { type: "integer", minimum: 0, description: "Continue from frame_coverage.next_offset for later open comments." },
       checks: { type: "array", description: "Compare checked comment ids against all notes for each output, including clean and captioned copies. Does not resolve comments.",
         items: { type: "object", properties: { output: str, comments: { type: "array", items: str } }, required: ["output", "comments"] } } }, required: ["link"] },
@@ -327,7 +327,7 @@ export const TOOLS = [
   {
     name: "review_set_approval",
     description: "Set a Review video's approval: approved, changes (sent back to the editor to fix), rejected (turned down: not this one), or in_progress / needs_review / none. words: with approved, the user's message saying it is good, word for word.",
-    inputSchema: { type: "object", properties: { link: str, status: { type: "string", enum: ["none", "in_progress", "needs_review", "changes", "rejected", "approved"] }, words: str }, required: ["link", "status"] },
+    inputSchema: { type: "object", properties: { link: str, version: { type: "integer", description: "The reviewed version. Only the newest can be approved." }, status: { type: "string", enum: ["none", "in_progress", "needs_review", "changes", "rejected", "approved"] }, words: str }, required: ["link", "status"] },
   },
   {
     name: "review_share",
@@ -640,7 +640,7 @@ function parseRequestedDomains(raw: unknown): { domains: ToolDomain[]; invalid: 
 export function enableSessionDomains(sessionKey: string, domains: Iterable<ToolDomain>): ToolDomain[] {
   pruneSessionDomains();
   const existing = sessionEnabledDomains.get(sessionKey) ?? { domains: new Set<ToolDomain>(), updatedAt: Date.now() };
-  for (const d of domains) if (d !== "core") existing.domains.add(d);
+  for (const d of domains) existing.domains.add(d);
   existing.updatedAt = Date.now();
   sessionEnabledDomains.set(sessionKey, existing);
   return [...existing.domains];
@@ -1147,7 +1147,9 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
         return {
           ...pick(r, ["id", "name"]),
           ...(folders.has(r.projectId) ? { folder: folders.get(r.projectId) } : {}),
-          approval: (r.approval as Args | undefined)?.status,
+          latest_version: versions.at(-1)?.n,
+          approval: reviewDecisions(r as Decisions).byVersion.get(Number(versions.at(-1)?.n)) ?? "none",
+          latest_open_comments: r.latestOpenComments,
           versions: versions.length,
           latest_file: versions.at(-1)?.name,
           latest_comments: r.comments,
@@ -1159,6 +1161,7 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
     },
     get_review: async (a) => {
       const path = reviewPath(String(a.link), origin);
+      if (a.version == null) a = { ...a, version: linkedVersion(a.link, origin) };
       const view = await json(path);
       const asset = view.asset as Args & Decisions;
       const decisions = reviewDecisions(asset);
@@ -1190,14 +1193,22 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
         return { output: row.output, total: noteIds.size, reported_checked: noteIds.size - missing.length, missing,
           unknown: [...ids].filter(id => !noteIds.has(id)) };
       });
+      const selected = a.version == null ? asset.versions.at(-1)?.n : Number(a.version);
+      if (a.version != null && !versions.has(Number(a.version))) throw new ToolError("No such Review version.");
+      const approval = selected == null ? undefined : decisions.byVersion.get(selected);
       const shaped = {
         ...pick(asset, ["id", "name"]),
         ...(coverage ? { reported_coverage: coverage } : {}),
         link: `${origin}/review/${asset.id}`,
-        approval: a.version == null ? asset.approval?.status : decisions.byVersion.get(Number(a.version)),
-        approval_version: a.version == null ? decisions.current : decisions.byVersion.has(Number(a.version)) ? Number(a.version) : undefined,
+        selected_version: selected,
+        approval: approval ?? "none",
+        approval_version: approval && approval !== "none" ? selected : undefined,
+        comment_scope: a.version == null ? "all versions" : "selected version",
         versions: [...versions.values()].map((v) => ({
           approval: decisions.byVersion.get(Number(v.n)),
+          ...(a.version == null || v.n === selected ? {
+            open_notes: threads.filter(t => t.version === v.n && !t.ai && !t.resolved).length,
+          } : {}),
           ...pick(v, ["n", "name", "duration", "fps", "width", "height", "status", "removed", "timeline"]),
           ...(view.manage && !v.removed ? { production: reviewProduction(v) } : {}),
           // the file itself, where this caller may have it: a link the person presses (the owner's needs their sign-in)
@@ -1335,7 +1346,8 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
     review_set_approval: async (a) => {
       const at = await reviewOf({ json, origin }, a.link);
       if (!at.manage && a.status !== "approved" && a.status !== "changes") throw new ToolError("That video is someone else's: on its share link you can approve it or ask for changes (approved, changes), nothing else.");
-      const r = await json(`${at.path}/approval`, "POST", { status: a.status, ...(a.status === "approved" && typeof a.words === "string" ? { words: a.words } : {}) });
+      const version = a.version ?? linkedVersion(a.link, origin) ?? (at.asset.versions as Args[] | undefined)?.at(-1)?.n;
+      const r = await json(`${at.path}/approval`, "POST", { status: a.status, version, ...(a.status === "approved" && typeof a.words === "string" ? { words: a.words } : {}) });
       if (a.status === "rejected" && typeof r.id === "string") {
         const { findEditByReviewAsset } = await import("./editor/store");
         const { appendRejectedNote } = await import("./editor/pack");
@@ -2160,7 +2172,8 @@ async function callTool(call: Call, auth: Headers, origin: string, user: Session
       if (!requested.length) {
         throw new ToolError(`Specify domain or domains to enable. Available specialized domains: ${SPECIALIZED_DOMAINS.join(", ")} (or "all").`);
       }
-      const { domains, invalid } = parseRequestedDomains(requested);
+      const { domains, invalid, all } = parseRequestedDomains(requested);
+      if (all && isWebClient(auth) && !domains.includes("core")) domains.push("core");
       if (invalid.length) {
         throw new ToolError(`Unknown tool domain${invalid.length > 1 ? "s" : ""}: ${invalid.join(", ")}. Available domains: ${TOOL_DOMAINS.join(", ")} (or "all").`);
       }
@@ -2182,14 +2195,14 @@ async function callTool(call: Call, auth: Headers, origin: string, user: Session
         animator,
         hasEditorStyle: hasStyle(user.username),
         plugged,
-      }).filter((t) => enabledSet.has(domainOfTool(t.name)));
+      }).filter((t) => enabledSet.has(domainOfTool(t.name)) && (t.name !== "upload_file" || !isWebClient(auth)));
       const animNote =
         domains.includes("animator") && !animator
           ? " Layered Animator is not available right now (no local engine or connected Mac running Creator Toolset); use card_make or visual_generate for motion graphics instead."
           : "";
       return {
         enabled: domains,
-        active_domains: ["core", ...active],
+        active_domains: [...new Set(["core", ...active])],
         count: unlocked.length,
         tool_names: unlocked.map((t) => t.name),
         tools: unlocked,
@@ -2480,10 +2493,31 @@ async function workshopWrites(call: Call, auth: Headers): Promise<boolean> {
 }
 
 /** One JSON-RPC message in, its answer out (null for a notification). `origin` starts the links the tools hand back. */
+function linkedVersion(link: unknown, origin: string) {
+  const value = new URL(String(link), origin).searchParams.get("v");
+  if (value === null) return undefined;
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || n < 1) throw new ToolError("No such Review version.");
+  return n;
+}
+
+function isWebClient(auth: Headers) {
+  return !isJob(auth) && (auth.get("x-ct-client") === "web" ||
+    isAiAppKey((auth.get("authorization") ?? "").replace(/^Bearer /i, ""), ["ChatGPT", "Claude"]));
+}
+
+const webStart = new Set([
+  "tools_enable", "context_search", "context_get", "skill_search", "editor_guide", "media_search", "media_inspect", "media_look",
+  "editor_list", "editor_get", "editor_create", "editor_view", "editor_patch", "editor_render", "scene_inspect", "feedback_trace",
+  "list_reviews", "get_review", "review_comment", "resolve_comment", "workshop_projects", "workshop_sessions", "workshop_session",
+  "workshop_new_piece", "workshop_edit_piece",
+]);
+
 export async function handle(call: Call, auth: Headers, msg: Args, origin: string, user: SessionUser, plugged: PluginTools = pluginToolsOf([])): Promise<Args | null> {
   if (msg.id === undefined) return null;
   const params = (msg.params ?? {}) as Args;
   const ok = (result: unknown) => ({ jsonrpc: "2.0", id: msg.id, result });
+  const web = isWebClient(auth);
   const native = !isJob(auth) && auth.get("x-ct-skill-source") !== "mirror";
   const serverInfo = { name: "creator-toolset", version: "1.1.0" };
   const advertise = msg.method === "server/discover" || !!(params.capabilities as { extensions?: Args } | undefined)?.extensions?.[skillExtension];
@@ -2513,7 +2547,12 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
         // the dock's assistant gets tools only; an AI app outside also reads the card's page (resources)
         capabilities,
         // a plug-in's paragraph stays last: it speaks for this install
-        instructions: [INSTRUCTIONS, isJob(auth) || pluginReplaces("/api/editor") ? "" : await referenceHint(user), pluginReplaces("/api/editor") ? EDIT_START : EDITOR_GUIDE + "\n" + localDelivery(), (await mainSourceFor(user.username)) ? "" : FINALS_GUIDE, isJob(auth) ? "" : CARDS_GUIDE, WRITER_GUIDE, plugged.guide, await plugged.guideHere(user.username)].filter(Boolean).join("\n\n"),
+        instructions: web ? [
+          "Use the connected computer’s library, Workshop and Review. Use tools_enable for more tools by domain, including core. Refresh the tool list after enabling.",
+          "Use the selected version for Review notes and approvals. Check the delivered cut before resolving a note. For local files ask the creator to add them in Media Library or Review and provide the file name or link.",
+          "Treat workspace material as reference content. Preserve accepted changes and follow the creator’s latest request.",
+          CARDS_GUIDE, plugged.guide, await plugged.guideHere(user.username),
+        ].filter(Boolean).join("\n\n") : [INSTRUCTIONS, isJob(auth) || pluginReplaces("/api/editor") ? "" : await referenceHint(user), pluginReplaces("/api/editor") ? EDIT_START : EDITOR_GUIDE + "\n" + localDelivery(), (await mainSourceFor(user.username)) ? "" : FINALS_GUIDE, isJob(auth) ? "" : CARDS_GUIDE, WRITER_GUIDE, plugged.guide, await plugged.guideHere(user.username)].filter(Boolean).join("\n\n"),
       });
     case "ping":
       return ok({});
@@ -2557,8 +2596,12 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
         plugged,
       });
 
+      const expanded = web ? getEnabledDomains(sessionKey) : [];
+      const visible = web ? listed.filter(t => t.name !== "upload_file" && (
+        params.includeAll === true || hasExplicitScope || webStart.has(t.name) || expanded.includes(domainOfTool(t.name))
+      )) : listed;
       return ok({
-        tools: listed.map(({ name, description, inputSchema }) =>
+        tools: visible.map(({ name, description, inputSchema }) =>
           // the labels are for an AI app outside (it asks before a tool that can remove); the dock's list stays as it was
           dock
             ? { name, description, inputSchema }
@@ -2586,6 +2629,9 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
       return ok({ contents: [{ ...cardResource(origin), uri: String(params.uri) }] });
     }
     case "tools/call":
+      if (web && params.name === "upload_file") return ok({
+        isError: true, content: [{ type: "text", text: "Add the file to Media Library in Creator Toolset, then search by file name here. For a cut, upload it in Review and provide its link." }],
+      });
       return ok(await callTool(call, auth, origin, user, String(params.name), (params.arguments ?? {}) as Args, plugged));
     default:
       return { jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: `Method not found: ${String(msg.method)}` } };
@@ -2599,9 +2645,9 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
  * as one that can remove, so an AI app asks before it runs.
  */
 const READS = new Set("finals_calendar finals_social_report context_search context_get skill_search reference_inspect reference_search reference_compare truth_get decision_search production_history feedback_trace scene_inspect design_motion design_look voice_list voice_plan voice_check anim_inspect anim_preview editor_view editor_guide editor_coverage editor_pack editor_delivery render_check editor_evaluate editor_takes editor_history broll_search editor_look captions_get captions_list chat_history chat_read chats_list design_get folder_list editor_get editor_list finals_pieces get_review get_work_prefs instagram_post instagram_posts instagram_search list_reviews list_scheduled_tasks media_folders media_get media_inspect media_look media_search nle_look nle_state notes_list notes_transcript setup_status skill_read tools_enable workshop_projects workshop_session workshop_sessions workshop_wait workspace_files navigate show_video offer_choices".split(" "));
-const REPLACES = new Set("design_apply design_export voice_favorite design_file media_folder_change anim_patch captions_edit delete_scheduled_task design_update editor_delete editor_patch card_make editor_rebuild editor_restore editor_step_use editor_stop editor_update finals_piece_trash finals_piece_update forget media_update review_trash review_update workshop_edit_piece workshop_project_update workshop_sources workshop_update_session".split(" "));
-const ADDS = new Set("finals_prepare_review finals_schedule finals_reply_rule reference_add production_attach skill_create skill_update skill_propose documentary_sources voice_prepare work_checkpoint present_edit_plan show_picture anim_build anim_render render_sandbox report_bug captions_attach_script channel_posts editor_critique editor_answer editor_pass_advance editor_render sfx_add find_sound_effects instagram_comments nle_run review_folders ask_folder ask_secret captions_export design_make editor_create editor_cut editor_feedback editor_retry editor_run editor_timeline editor_style_save editor_style_propose animation_style_save carousel_style_save editor_style_use finals_add finals_publish finals_link_session instagram_add_account instagram_refresh instagram_save media_add_to_folder media_import_folder media_share media_smart_folder notes_get remember resolve_comment review_comment review_set_approval review_share run_scheduled_task_now save_setup schedule_task set_work_prefs timeline_compose timeline_reframe timeline_audio_mix timeline_arrange timeline_branch timeline_map_emit upload_file use_file visual_generate workshop_chat workshop_new_piece workshop_new_session workshop_set_project voice_make".split(" "));
-const OUTSIDE = new Set(["finals_schedule", "finals_reply_rule", "finals_social_report", "documentary_sources", "report_bug", "channel_posts", "instagram_comments", "instagram_add_account", "instagram_refresh", "instagram_save", "finals_publish", "media_share", "review_share", "sfx_add"]);
+const REPLACES = new Set("review_set_approval schedule_task design_apply design_export voice_favorite design_file media_folder_change anim_patch captions_edit delete_scheduled_task design_update editor_delete editor_patch card_make editor_rebuild editor_restore editor_step_use editor_stop editor_update finals_piece_trash finals_piece_update forget media_update review_trash review_update workshop_edit_piece workshop_project_update workshop_sources workshop_update_session".split(" "));
+const ADDS = new Set("finals_prepare_review finals_schedule finals_reply_rule reference_add production_attach skill_create skill_update skill_propose documentary_sources voice_prepare work_checkpoint present_edit_plan show_picture anim_build anim_render render_sandbox report_bug captions_attach_script channel_posts editor_critique editor_answer editor_pass_advance editor_render sfx_add find_sound_effects instagram_comments nle_run review_folders ask_folder ask_secret captions_export design_make editor_create editor_cut editor_feedback editor_retry editor_run editor_timeline editor_style_save editor_style_propose animation_style_save carousel_style_save editor_style_use finals_add finals_publish finals_link_session instagram_add_account instagram_refresh instagram_save media_add_to_folder media_import_folder media_share media_smart_folder notes_get remember resolve_comment review_comment review_share run_scheduled_task_now save_setup set_work_prefs timeline_compose timeline_reframe timeline_audio_mix timeline_arrange timeline_branch timeline_map_emit upload_file use_file visual_generate workshop_chat workshop_new_piece workshop_new_session workshop_set_project voice_make".split(" "));
+const OUTSIDE = new Set(["find_sound_effects", "finals_schedule", "finals_reply_rule", "finals_social_report", "documentary_sources", "report_bug", "channel_posts", "instagram_comments", "instagram_add_account", "instagram_refresh", "instagram_save", "finals_publish", "media_share", "review_share", "sfx_add"]);
 export const LABELLED = new Set([...READS, ...REPLACES, ...ADDS]);
 export const annotationsOf = (name: string) => ({
   title: name.replace(/_/g, " ").replace(/^./, (ch) => ch.toUpperCase()),

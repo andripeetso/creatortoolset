@@ -9,13 +9,15 @@ The address is your server followed by `/api/mcp`, e.g. `https://creatortoolset.
 ## ChatGPT and Claude
 
 They reach the app on your computer through your Creator Toolset account (the Connect service), so the computer must
-be linked to your account. Nothing of yours is kept on the way: each request goes to your computer and back.
+be linked to your account. Connect stores the connection credentials encrypted, counts requests and caches tool lists.
+Your computer handles the work. Keep it online while using the connection.
 
-1. In ChatGPT's or Claude's store, find Creator Toolset and add it.
+1. In Settings → Headless access, open **Connect ChatGPT or Claude by address**. Paste that address
+   in the AI app's custom connector setup if available, or use the Creator Toolset plugin when listed.
 2. Sign in to your Creator Toolset account, pick your computer, press **Allow**.
 3. Allow it once more on the computer: the page opens Creator Toolset there, where **Allow** finishes it.
 
-Or start on the computer: Settings → Headless access → **Install** on the ChatGPT or Claude row opens Creator
+When a store listing is available, you can also start on the computer. Settings → Headless access → **Install** on the ChatGPT or Claude row opens Creator
 Toolset's page in that store and allows it on the computer in the same press. The row says Installed once the app has
 used it. **Remove** in its menu ends the connection at once. While the computer is off, the app is told so.
 
@@ -39,10 +41,9 @@ In an AI app that draws them (ChatGPT, Claude), some answers show as a card inst
 
 - **A script** (`workshop_session` and the tools that write one): its lines, hooks and post description, and a
   Find footage button that asks for clips to go with it.
-- **Footage** (`media_search`): the clips with their pictures; a clip plays in the card, and Start an edit goes on from
-  there.
-- **A Review video** (`get_review`): the video, each comment with its time (a press jumps the video there) and the
-  frame it points at, and a Resolve button on every open comment.
+- **Footage** (`media_search`): the clips with their pictures; direct connections can play clips inline. Through Connect, open the clip from its thumbnail.
+- **A Review video** (`get_review`): the selected cut and its timed comments. Through Connect, open Review for playback.
+  Approval applies to that cut alone. Ask for a version number to focus on its notes.
 - **An edit** (`editor_get`, `editor_create`): its versions and where each stands; it asks again by itself while the
   edit runs, and a ready version opens in Review.
 - **An account's posts** (`instagram_posts`): each post with its plays, likes and comments.

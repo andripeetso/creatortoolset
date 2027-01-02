@@ -1,4 +1,4 @@
-import { decisionCut } from "./review-decisions";
+import { decisionCut, latestDecision } from "./review-decisions";
 import { attachMap, MapError, productionHistory, type Production } from "./editor/production-map";
 import { Hono, type Context } from "hono";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -1844,7 +1844,7 @@ function publicAsset(m: Meta, manage: boolean, download = manage || !!m.share?.d
   return {
     id: m.id,
     name: m.name,
-    approval: m.approval,
+    approval: latestDecision(m) ?? { status: "none" as const },
     approvals: m.approvals ?? [],
     lockOnApprove: !!m.lockOnApprove,
     lockedAt: m.lockedAt ?? null,
@@ -1932,6 +1932,7 @@ reviewApp.get("/", async (c) => {
         projectId: m.projectId ?? null,
         manage,
         comments: comments.filter((x) => x.version === latest?.n).length,
+        latestOpenComments: comments.filter((x) => x.version === latest?.n && !x.parentId && !x.resolved && !x.ai).length,
         newComments: comments.filter(
           (x) => x.user !== user.username && x.createdAt > seenMs,
         ).length,

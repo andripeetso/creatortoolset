@@ -199,19 +199,20 @@ export function cardFor(tool: string, args: Args, answer: Args, origin: string, 
     case "review": {
       if (!answer.id) return null;
       const versions = list(answer.versions).filter((v) => !v.removed);
-      const newest = versions.filter((v) => v.status === "ready").at(-1);
+      const selected = answer.selected_version ?? args.version;
+      const newest = versions.filter((v) => v.status === "ready" && (selected == null || v.n === selected)).at(-1);
       const poster = newest ? sign("rt", answer.id, newest.n) : undefined;
       return {
         kind: "review",
         title: text(answer.name, 200),
-        approval: answer.approval,
-        href: answer.link,
+        approval: newest?.approval ?? (newest?.n === answer.approval_version ? answer.approval : undefined),
+        href: selected != null && answer.link ? `${answer.link}?v=${selected}` : answer.link,
         open: "Open in Review",
         versions: versions.length,
         ...(newest ? { v: newest.n, poster, play: sign("rp", answer.id, newest.n) } : {}),
         // the frames the answer carries for its comments are shown only where pictures may leave this install
         frames: !!poster,
-        comments: list(answer.comments).slice(0, 40).map((c) => ({
+        comments: list(answer.comments).filter(c => selected == null || c.version === selected).map((c) => ({
           id: c.id,
           // a card shows whole seconds: 0:03.20–0:05.00 reads as 0:03–0:05
           at: typeof c.at === "string" ? c.at.replace(/\.\d+/g, "") : undefined,

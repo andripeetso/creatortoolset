@@ -512,9 +512,9 @@ export function dropAiKey(user: UserRecord, id: string): void {
 }
 
 /** Whether this key is one an AI app got by signing in (api/oauth.ts) or through Connect (api/connect/routes.ts). Such a key speaks MCP only (auth.ts getApiKeyUser). */
-export const isAiAppKey = (key: string): boolean => {
+export const isAiAppKey = (key: string, names?: readonly string[]): boolean => {
   const hash = sha256(key);
-  return users.some((u) => u.aiKeys?.some((k) => k.hash === hash && k.oauth));
+  return users.some((u) => u.aiKeys?.some((k) => k.hash === hash && k.oauth && (!names || names.includes(k.name))));
 };
 
 /** The AI apps' keys as the page lists them: never the hash. */

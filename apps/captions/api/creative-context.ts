@@ -1,3 +1,4 @@
+import { creatorWorkflows } from "../contracts/creator-workflows";
 import { createHash } from "node:crypto";
 import { configuredVideoSkill, videoFields, VIDEO_FIELDS, videoSkills } from "../contracts/video-skills";
 import { Hono } from "hono";
@@ -42,6 +43,12 @@ export async function contextItems(user: SessionUser, scope: Scope, kind?: strin
         const revision = createHash("sha256").update(JSON.stringify(s)).digest().readUIntBE(0, 6) + 1;
         items.push({ id: "skill:" + id, kind: "skill", title: s.name, reason: s.when, text, revision, updated: 0, origin: "video" });
       }
+    }
+    for (const flow of creatorWorkflows) {
+      if (!mayUse(user, flow.area, permissions)) continue;
+      const revision = createHash("sha256").update(JSON.stringify(flow)).digest().readUIntBE(0, 6) + 1;
+      items.push({ id: "skill:workflow-" + flow.name, kind: "skill", title: flow.title, reason: flow.description,
+        text: flow.body, revision, updated: 0, origin: "workflow" });
     }
     for (const s of await listSkills(username, workspace)) {
       if (!skillOn(s, workspace)) continue;

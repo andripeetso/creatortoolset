@@ -991,7 +991,7 @@ function AssetCard({
   const setStatus = (s: Approval) => {
     const was = a.approval.status;
     const put = (to: Approval): [Promise<unknown>, Now] => [
-      reviewApi(`/api/review/assets/${a.id}`).approve(to).then((r) => {
+      reviewApi(`/api/review/assets/${a.id}`).approve(to, undefined, undefined, a.versions.at(-1)?.n).then((r) => {
         if (r.finals && "error" in r.finals) toast.error(`Approved, not in Finals: ${r.finals.error}`);
       }),
       (l) => l.map((x) => (x.id === a.id ? { ...x, approval: { status: to } } : x)),

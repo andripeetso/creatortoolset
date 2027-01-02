@@ -12,6 +12,14 @@ export function decisionCut<T extends Cut>(versions: T[], decision?: { of?: numb
   return versions.filter(v => v.createdAt <= (decision.at ?? Infinity)).at(-1);
 }
 
+/** Older records sometimes lack both the cut identity and its creation time. */
+export function latestDecision<T extends Decisions["approval"]>(asset: { versions: Cut[]; approval?: T }) {
+  const latest = asset.versions.at(-1);
+  const cut = decisionCut(asset.versions, asset.approval);
+  if (cut) return cut === latest ? asset.approval : undefined;
+  return asset.approval?.of == null && !latest?.createdAt ? asset.approval : undefined;
+}
+
 export function reviewDecisions({ versions = [], approval, approvals }: Decisions) {
   const byVersion = new Map<number, string>();
   for (const entry of approvals ?? []) {

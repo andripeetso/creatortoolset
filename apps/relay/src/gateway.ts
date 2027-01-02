@@ -185,9 +185,11 @@ export function startAuthorize(gw: GatewayDeps, url: URL): Response {
   const client = clientOf(gw, id);
   if (!client || !client.r.includes(redirect)) return page(400, "The app asking to connect isn't one this service knows. Add Creator Toolset again in that app.");
   const state = q.get('state') ?? undefined;
+  if (q.getAll('resource').some(value => value !== `${self(gw)}/mcp`))
+    return go(back(redirect, { error: 'invalid_target', state, iss: self(gw) }));
   const challenge = q.get('code_challenge') ?? '';
   if (q.get('response_type') !== 'code' || q.get('code_challenge_method') !== 'S256' || !CHALLENGE.test(challenge)) {
-    return go(back(redirect, { error: 'invalid_request', error_description: 'PKCE (S256) is required', state }));
+    return go(back(redirect, { error: 'invalid_request', error_description: 'PKCE (S256) is required', state, iss: self(gw) }));
   }
   const ask: Ask = { c: id, r: redirect, ch: challenge, ...(state ? { s: state } : {}), e: gw.now() + REQ_TTL };
   return go(`${gw.publicUrl}/connect/ai?req=${seal(gw.secret, 'ask', ask)}`);
@@ -248,8 +250,46 @@ const done = (gw: GatewayDeps, grant: string, ask: Ask) => back(ask.r, { code: c
 const originOf = (gw: GatewayDeps, hostname: string) => (gw.originOf ? gw.originOf(hostname) : `https://${hostname}`);
 const callback = (gw: GatewayDeps) => `${self(gw)}/oauth/computer/callback`;
 
+type ComputerSession = { key: string; client: string; refresh: string; expires: number };
+type ComputerKey = string | ComputerSession;
+
+async function computerKey(gw: GatewayDeps, client: string, response: Response): Promise<ComputerKey | null> {
+  if (!response.ok) return null;
+  const body = await response.json() as { access_token?: string; refresh_token?: string; expires_in?: number };
+  const key = body.access_token;
+  if (!key || !COMPUTER_KEY.test(key)) return null;
+  if (!body.refresh_token || !body.expires_in) return key;
+  return { key, client, refresh: body.refresh_token, expires: gw.now() + body.expires_in };
+}
+
+// A rotating refresh token can only be used once, even when several tools start together.
+const renewing = new Map<string, Promise<ComputerKey | null>>();
+async function renewComputer(gw: GatewayDeps, grant: { id: string; hostname: string; key_sealed: string }, session: ComputerSession) {
+  const pending = renewing.get(grant.key_sealed);
+  if (pending) return pending;
+  const job = (async () => {
+    const response = await (gw.fetch ?? fetch)(`${originOf(gw, grant.hostname)}/api/oauth/token`, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', client_id: session.client, refresh_token: session.refresh }).toString(),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (response.status === 400) {
+      const body = await response.json() as { error?: string };
+      if (body.error === 'invalid_grant') return null;
+    }
+    const next = await computerKey(gw, session.client, response);
+    if (!next) throw new Error('Computer unavailable');
+    const saved = gw.db.prepare('UPDATE ai_grants SET key_sealed = ? WHERE id = ? AND key_sealed = ?')
+      .run(seal(gw.secret, 'key', next), grant.id, grant.key_sealed);
+    if (!saved.changes) throw new Error('Connection changed');
+    return next;
+  })();
+  renewing.set(grant.key_sealed, job);
+  try { return await job; } finally { renewing.delete(grant.key_sealed); }
+}
+
 /** One connection's key from the computer: kept sealed. Connecting the same app to the same computer again replaces it. */
-function saveGrant(gw: GatewayDeps, account: string, computer: string, app: string, key: string): string {
+function saveGrant(gw: GatewayDeps, account: string, computer: string, app: string, key: ComputerKey): string {
   const sealed = seal(gw.secret, 'key', key);
   const had = grantOf(gw.db, account, computer, app);
   if (had) {
@@ -280,7 +320,7 @@ export function dropGrantsOf(db: DatabaseSync, computer: string) {
  */
 export async function approveAuthorize(gw: GatewayDeps, account: string, b: Record<string, unknown>): Promise<{ redirect: string }> {
   const { ask, app, grantApp } = askOf(gw, b.req);
-  if (b.approve === false) return { redirect: back(ask.r, { error: 'access_denied', state: ask.s }) };
+  if (b.approve === false) return { redirect: back(ask.r, { error: 'access_denied', state: ask.s, iss: self(gw) }) };
   const row = computersOf(gw.db, account).find((c) => c.id === b.computer_id);
   if (!row) throw new HttpError(404, 'not_found');
   const ready = grantOf(gw.db, account, row.id, grantApp);
@@ -313,11 +353,11 @@ export async function computerCallback(gw: GatewayDeps, url: URL): Promise<Respo
   const leg = legs.get(state);
   legs.delete(state); // once, whatever happens next
   if (!leg || !(leg.exp > gw.now())) return page(400, 'This page is out of date. Start connecting again from the app.');
-  const refused = () => go(back(leg.ask.r, { error: 'access_denied', state: leg.ask.s }));
+  const refused = () => go(back(leg.ask.r, { error: 'access_denied', state: leg.ask.s, iss: self(gw) }));
   const code = url.searchParams.get('code') ?? '';
   const row = computersOf(gw.db, leg.account).find((c) => c.id === leg.computer);
   if (url.searchParams.get('error') || !code || !row) return refused();
-  let key = '';
+  let key: ComputerKey | null;
   try {
     const r = await (gw.fetch ?? fetch)(`${originOf(gw, row.hostname)}/api/oauth/token`, {
       method: 'POST',
@@ -325,16 +365,17 @@ export async function computerCallback(gw: GatewayDeps, url: URL): Promise<Respo
       body: new URLSearchParams({ grant_type: 'authorization_code', code, client_id: leg.cid, code_verifier: leg.verifier, redirect_uri: callback(gw) }).toString(),
       signal: AbortSignal.timeout(15_000),
     });
-    key = r.ok ? String(((await r.json()) as { access_token?: unknown }).access_token ?? '') : '';
+    key = await computerKey(gw, leg.cid, r);
   } catch {
-    key = '';
+    return refused();
   }
-  if (!COMPUTER_KEY.test(key)) return refused();
+  if (!key) return refused();
   return go(done(gw, saveGrant(gw, leg.account, leg.computer, leg.app, key), leg.ask));
 }
 
 /** POST /oauth/token (grant_type=authorization_code): the AI app swaps its code for its token here. PKCE proves it started the sign-in. */
 export function exchangeCode(gw: GatewayDeps, p: Record<string, string>, authorization: string | null): Response {
+  if (p.resource !== undefined && p.resource !== `${self(gw)}/mcp`) return json(400, { error: 'invalid_target' });
   const basic = /^Basic (.+)$/i.exec(authorization ?? '')?.[1];
   let basicId: string | undefined;
   let basicSecret: string | undefined;
@@ -480,7 +521,16 @@ export async function forwardMcp(gw: GatewayDeps, req: Request): Promise<Respons
         .get(sha(token)) as { id: string; app: string; key_sealed: string; used_at: number | null; computer: string; hostname: string; released_at: number | null } | undefined)
     : undefined;
   if (!g) return json(401, { error: 'unauthorized' }, challenge);
-  const key = unseal<string>(gw.secret, 'key', g.key_sealed);
+  let session = unseal<ComputerKey>(gw.secret, 'key', g.key_sealed);
+  let offlineRefresh = false;
+  if (g.released_at === null && session && typeof session !== 'string' && session.expires <= gw.now() + 300) {
+    try {
+      session = await renewComputer(gw, g, session);
+    } catch {
+      offlineRefresh = true;
+    }
+  }
+  const key = typeof session === 'string' ? session : session?.key;
   if (!key) {
     dropGrant(gw.db, g.id);
     return json(401, { error: 'unauthorized' }, challenge);
@@ -496,11 +546,11 @@ export async function forwardMcp(gw: GatewayDeps, req: Request): Promise<Respons
 
   let res: Response | null = null;
   // a computer whose tunnel was released while it was off is not asked: it has no address until it is back
-  if (g.released_at === null) {
+  if (g.released_at === null && !offlineRefresh) {
     try {
       res = await (gw.fetch ?? fetch)(`${originOf(gw, g.hostname)}/api/mcp`, {
         method: 'POST',
-        headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', accept: 'application/json' },
+        headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', accept: 'application/json', ...(['Claude', 'ChatGPT'].includes(g.app) ? { 'x-ct-client': 'web' } : {}) },
         // a link the AI app got from here and hands back (a Review video's) is the computer's own again
         body: text.replaceAll(`${self(gw)}/open/${g.computer}/`, `https://${g.hostname}/`),
         signal: AbortSignal.timeout(90_000),

@@ -45,7 +45,7 @@ export function webRowState(key?: { usedAt?: number }): "install" | "finish" | "
 }
 
 /** Whether this computer is linked through Connect (GET /api/connect answers the Connect service's address for AI apps). */
-function useLinked(): boolean {
+function useConnectAddress(): string | null {
   const [ai, setAi] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
@@ -57,7 +57,7 @@ function useLinked(): boolean {
       live = false;
     };
   }, []);
-  return !!ai;
+  return ai;
 }
 
 const NAME = "creator-toolset";
@@ -150,7 +150,8 @@ export function OwnAiSection() {
   const elsewhere = local?.local ? [] : REMOTE_APPS;
   // ChatGPT or Claude asking to connect: the Connect sign-in page sends the person here with ?allow=<app>
   const asking = typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("allow");
-  const web = aiAppsShown(useLinked(), WEB_APPS, asking);
+  const address = useConnectAddress();
+  const web = aiAppsShown(!!address, WEB_APPS, asking);
   // the apps with a row of their own above are not listed again under Other AI apps
   const rowed = [...here.map((r) => r.name), ...elsewhere.map((a) => APPS[a].name), ...web.map((a) => a.name)];
   const webRow = (a: (typeof WEB_APPS)[number]) => (
@@ -172,6 +173,13 @@ export function OwnAiSection() {
               <RemoteAppRow key={a} app={a} aiKey={keys.find((k) => k.name === APPS[a].name)} onDone={load} onDisconnect={disconnect} />
             ))}
             {web.map(webRow)}
+            {address && !asking && (
+              <details className="px-3 py-2 text-sm sm:px-4">
+                <summary className="cursor-pointer">Connect ChatGPT or Claude by address</summary>
+                <p className="my-2 text-muted-foreground">If the app accepts a custom connector, paste this address there. Sign in and choose this computer. Keep Creator Toolset open while you work.</p>
+                <CopyBox text={address} />
+              </details>
+            )}
             <OtherAppRow onMade={load} />
           </Card>
         )}

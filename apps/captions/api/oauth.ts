@@ -171,6 +171,8 @@ oauthApp.get("/oauth/authorize", (c) => {
   const client = clientOf(q.client_id ?? "");
   if (!client) return problem(c, "The app asking to connect isn't one this server knows. Add the connector again.");
   if (!client.r.includes(q.redirect_uri ?? "")) return problem(c, "The app's return link doesn't match the one it registered.");
+  if (c.req.queries("resource")?.some(value => value !== `${originOf(c)}/api/mcp`))
+    return back(c, q.redirect_uri!, { error: "invalid_target", state: q.state });
   if (q.response_type !== "code" || q.code_challenge_method !== "S256" || !CHALLENGE.test(q.code_challenge ?? "")) {
     return problem(c, "The app's request is missing its sign-in check (PKCE).");
   }
@@ -197,6 +199,7 @@ oauthApp.get("/oauth/authorize", (c) => {
 const back = (c: Context, redirect: string, params: Record<string, string | undefined>) => {
   const url = new URL(redirect);
   for (const [k, v] of Object.entries(params)) if (v !== undefined) url.searchParams.set(k, v);
+  url.searchParams.set("iss", originOf(c));
   return c.redirect(url.toString(), 302);
 };
 
@@ -243,6 +246,7 @@ oauthApp.post("/api/oauth/token", async (c) => {
   const b = (json ? await c.req.json().catch(() => ({})) : await c.req.parseBody().catch(() => ({}))) as Record<string, unknown>;
   const s = (k: string) => (typeof b[k] === "string" ? (b[k] as string) : "");
   const refuse = (error: string, status: 400 | 401 = 400) => c.json({ error }, status);
+  if ("resource" in b && b.resource !== `${originOf(c)}/api/mcp`) return refuse("invalid_target");
   const grantType = s("grant_type");
   if (grantType !== "authorization_code" && grantType !== "refresh_token") return refuse("unsupported_grant_type");
   // a client registered with a secret sends it in the body or as Basic auth

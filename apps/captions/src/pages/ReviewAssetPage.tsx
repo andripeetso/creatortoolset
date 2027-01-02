@@ -1154,7 +1154,7 @@ function Review({
     if (guest) setReviewerName(name.trim());
     const was = asset.approval.status;
     const put = async (to: Approval) => {
-      const a = await api.approve(to, guest ? name.trim() : undefined);
+      const a = await api.approve(to, guest ? name.trim() : undefined, undefined, version.n);
       setView((v) => (v ? { ...v, asset: { ...v.asset, approval: a.approval, versions: a.versions } } : v));
       return a.finals;
     };
@@ -2189,7 +2189,9 @@ function Header({
       {error && <span className="text-xs text-red-400">{error}</span>}
 
       <div data-bar-actions className="ml-auto flex items-center gap-2">
-        <ApprovalControl asset={asset} manage={manage} locked={locked} approve={(s) => approve(s).catch((e) => setError((e as Error).message))} />
+        {version.n === asset.versions.at(-1)?.n ? (
+          <ApprovalControl asset={asset} manage={manage} locked={locked} approve={(s) => approve(s).catch((e) => setError((e as Error).message))} />
+        ) : <span className="text-xs text-zinc-400">Open the latest version to approve</span>}
         {isLocalOnThisMac(version) && canReveal() && version.status !== "error" ? (
           // made on a computer: its own file, shown in Finder when it is on this Mac (else Review's copy downloads)
           <button

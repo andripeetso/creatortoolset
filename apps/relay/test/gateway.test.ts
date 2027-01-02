@@ -47,8 +47,12 @@ async function fakeComputer() {
     if (path === '/api/oauth/register') return send(201, { client_id: 'computer-client-1' });
     if (path === '/api/oauth/token') {
       const p = new URLSearchParams(body);
+      if (p.get('grant_type') === 'refresh_token' && p.get('refresh_token') === 'first' && p.get('client_id') === 'computer-client-1') {
+        state.key = `ctk_${'b'.repeat(48)}`;
+        return send(200, { access_token: state.key, refresh_token: 'second', expires_in: 3600 });
+      }
       const ok = p.get('code') === 'good-code' && p.get('client_id') === 'computer-client-1' && s256(p.get('code_verifier') ?? '') === state.challenge;
-      return ok ? send(200, { access_token: state.key, token_type: 'Bearer' }) : send(400, { error: 'invalid_grant' });
+      return ok ? send(200, { access_token: state.key, token_type: 'Bearer', refresh_token: 'first', expires_in: 60 }) : send(400, { error: 'invalid_grant' });
     }
     if (path === '/api/mcp') {
       if (req.headers.authorization !== `Bearer ${state.key}`) return send(401, { error: 'Unauthorized' });
@@ -308,6 +312,8 @@ test("a computer that has not allowed the app: on to its own Allow page, and its
   const t = await tokenFrom(cb.headers.get('location')!, s);
   assert.equal(t.status, 200);
   assert.deepEqual(await (await mcp(t.json.access_token!, rpc('ping'))).json(), { jsonrpc: '2.0', id: 1, result: { echo: 'ping' } });
+  assert.equal(pc.state.seen.filter(r => r.body.includes('grant_type=refresh_token')).length, 1);
+  assert.equal(pc.state.seen.at(-1)?.auth, `Bearer ctk_${'b'.repeat(48)}`);
   // the same page a second time is out of date
   assert.equal((await fetch(`${base}/oauth/computer/callback?${new URLSearchParams({ code: 'good-code', state })}`, { redirect: 'manual' })).status, 400);
 
@@ -318,7 +324,7 @@ test("a computer that has not allowed the app: on to its own Allow page, and its
     const a3 = await approve(s3.req, c.id);
     const st = new URL(a3.json.redirect!).searchParams.get('state')!;
     const r = await fetch(`${base}/oauth/computer/callback?${new URLSearchParams({ ...q, state: st })}`, { redirect: 'manual' });
-    assert.equal(r.headers.get('location'), 'https://claude.ai/api/mcp/auth_callback?error=access_denied&state=st8');
+    assert.equal(r.headers.get('location'), 'https://claude.ai/api/mcp/auth_callback?error=access_denied&state=st8&iss=https%3A%2F%2Fconnect.test.example');
   }
 
   // a computer that is off can't show its Allow page
@@ -398,7 +404,7 @@ test('refusals: another account, a forged or late request, a wrong proof, an uns
   assert.equal((await approve(s.req, c.id, acct('acct-2'))).status, 404);
   assert.deepEqual((await (await post('/oauth/authorize/info', { req: s.req }, acct('acct-2'))).json() as { computers: unknown[] }).computers, []);
   // Cancel
-  assert.equal((await approve(s.req, c.id, acct(), false)).json.redirect, `${REDIRECT}?error=access_denied&state=st8`);
+  assert.equal((await approve(s.req, c.id, acct(), false)).json.redirect, `${REDIRECT}?error=access_denied&state=st8&iss=https%3A%2F%2Fconnect.test.example`);
   // a made-up request, and one that took too long
   assert.equal((await approve('AAAA', c.id)).status, 400);
   clock += 601;
@@ -414,6 +420,7 @@ test('refusals: another account, a forged or late request, a wrong proof, an uns
   const q = (o: Record<string, string>) => fetch(`${base}/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: s2.reg.client_id, redirect_uri: REDIRECT, code_challenge: 'a'.repeat(43), code_challenge_method: 'S256', ...o })}`, { redirect: 'manual' });
   assert.equal((await q({ client_id: `${s2.reg.client_id.split('.')[0]}.AAAA` })).status, 400);
   assert.equal((await q({ redirect_uri: 'https://evil.example/cb' })).status, 400);
+  assert.match((await q({ resource: 'https://wrong.example/mcp' })).headers.get('location') ?? '', /error=invalid_target&iss=/);
   assert.match((await q({ code_challenge_method: 'plain' })).headers.get('location') ?? '', /error=invalid_request/);
   assert.equal((await post('/oauth/register', { redirect_uris: ['http://evil.example/cb'] })).status, 400);
 

@@ -637,8 +637,8 @@ export function reviewApi(base: string) {
       call<ReviewComment>(`${base}/comments/${id}`, send("PATCH", patch)),
     deleteComment: (id: string) => call<{ ok: true }>(`${base}/comments/${id}`, send("DELETE")),
     /** An owner's or admin's Approve also puts the newest version in Finals: `finals` says how that went. */
-    approve: (status: Approval, author?: string, asFilmed?: boolean) =>
-      call<ReviewAsset & { finals?: { pieceId: string } | { error: string } }>(`${base}/approval`, send("POST", { status, author, ...(asFilmed ? { asFilmed } : {}) })),
+    approve: (status: Approval, author?: string, asFilmed?: boolean, version?: number) =>
+      call<ReviewAsset & { finals?: { pieceId: string } | { error: string } }>(`${base}/approval`, send("POST", { status, author, version, ...(asFilmed ? { asFilmed } : {}) })),
   };
 }
 

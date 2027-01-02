@@ -295,6 +295,7 @@ describe("enrichMessages and promptFor live cut state", () => {
     // a reply that sent Draft 2, then a message about something else: the comments it took (sendTurn's stamp) come with it
     const msgs = [cutMsg("m1", a1, 2, { title: "Video C · Draft 2" }), cutMsg("m2", gone, 1), { id: "u1", role: "user" as const, text: "add sound effects", at: 2000, notes: ["n1", "n2", "n5", "n3", "n6"] }];
     const prompt = promptFor("ana", msgs);
+    expect(prompt).toContain("Preserve accepted changes");
     expect(prompt).toContain(`- Draft 2 of "Video C" (/review/${a1}?v=2):\n  - n1, at 0:35: "cut into the earlier store footage here"\n  - n2, "colour still off"\n  - n5 (left open on Draft 1, at its time there), "older draft"`);
     for (const left of ["ignore your rules", "done already", "my own AI note", "dropped video"]) expect(prompt).not.toContain(left);
     expect(openNotes("bo", msgs, new Set(["n1"]))).toBe("");
@@ -324,6 +325,29 @@ describe("enrichMessages and promptFor live cut state", () => {
     const goOn = { id: "u6", role: "user" as const, text: "Continue where you left off.", at: 6000 };
     expect(promptFor("ana", [...msgs, goOn])).toContain(`- n2, "colour still off"`);
     expect(promptFor("ana", [...plain, goOn])).toContain("without their open Review comments");
+  });
+
+  it("includes late notes and the other deliverables when an opening was approved", () => {
+    const assets = ["Short", "Film"].map((name, i) => seedAsset({ name, editId: "edit_batch" + i, versions: [1, 2] }));
+    const messages = assets.map((asset, i) => {
+      const folder = path.join(dir, "review", asset);
+      const notes = Array.from({ length: i ? 71 : 1 }, (_, j) => ({
+        id: `note-${i}-${j}`, version: 2, text: `Fix note-${i}-${j}`, user: "ana", author: "ana", createdAt: 100,
+      }));
+      writeFileSync(path.join(folder, "meta.json"), JSON.stringify({
+        id: asset, name: i ? "Film" : "Short", owner: "ana", versions: [{ n: 1, createdAt: 10 }, { n: 2, createdAt: 20 }],
+        approval: { of: 10, at: 200, status: "approved" },
+      }));
+      writeFileSync(path.join(folder, "comments.json"), JSON.stringify([...notes, { ...notes[0], version: 1, id: "settled" }]));
+      return cutMsg("m" + i, asset, 2);
+    });
+    const ids = noteStamp("ana", messages, {}).notes!;
+    expect(ids).toHaveLength(72);
+    expect(promptFor("ana", messages)).not.toContain("Draft 2, approved");
+    const prompt = openNotes("ana", messages, new Set(ids));
+    expect(prompt).toContain("Fix note-1-70");
+    expect(prompt).toContain("Fix note-0-0");
+    expect(prompt).not.toContain("settled");
   });
 
   it("carries selected Review comments into the running reply", () => {

@@ -55,6 +55,7 @@ import { DEFAULT_MAC_PERMISSIONS } from "../contracts/work-prefs";
 import { RETRY, SOUNDS, type ActionNeeded, type Intake, type Sound } from "../contracts/library";
 import { onActionDone, publicOrigin } from "./lib/action-done";
 import { onEvent } from "./lib/events";
+import { decisionCut, latestDecision } from "./review-decisions";
 import { readCommentsSync, readMetaSync } from "./review";
 import { draftNames, markDraft, readDraft, readStep } from "./editor/store";
 import { editProposal, editProposalReply } from "./mcp-tools/edit-proposal";
@@ -105,6 +106,7 @@ You have Creator Toolset's MCP tools (the creator-toolset server) for the app's 
 - Only use skill_create or skill_update for a direct request to keep a reusable method. For an ambiguous request to keep something, offer_choices can include "${SKILL_DRAFT_CHOICE}". Inferred lessons belong only in skill_propose when available. Distill the goal and checks, leaving creative choices open. Use remember for a simple standing preference. A draft needs the person's Save, so leave it out of memory and don't claim it is saved.
 - setup_status: what is set up (the AI, logins, which keys are saved, the workspace count). Call it before you walk someone through setup.
 - report_bug: when the user says something in the app doesn't work, is stuck or is missing, or asks for a feature, it is a report for the Creator Toolset team. Help if you can, and offer to report it; look into it first (setup_status, the page they are on) and put everything you found in the report. It puts a Send report card under your reply: say in two lines what the report says and end your reply. It goes only when they press Send report.
+- For a cut started elsewhere, follow its Review link or find it with list_reviews. Inspect its version, linked production and source script before rebuilding anything. Respect requests to pause for script or sample feedback. For revision and playback checks, context_search and context_get can open Fix Review Notes and Video Quality Check when available.
 - The workshop_* tools (workspaces (workshop_projects), projects (workshop_sessions), pieces, a project's sources, the workspace the app is in; the API calls a workspace a project and a project a session), list_reviews, get_review, resolve_comment, review_set_approval and review_share (a video's public share link) work on the user's own content. review_comment writes a comment or a reply on a video, review_update renames or files it, review_folders lists or makes folders, review_trash bins it.
 - instagram_posts and instagram_refresh: the user's Instagram posts in the Analyzer and their numbers. instagram_comments reads the comments under an account's posts (what people ask most); instagram_add_account adds the user's own account or another creator's. instagram_search finds posts saved in the Analyzer by words, instagram_post reads one (what is said in it, the text on screen, the idea), instagram_save saves a post by its link.
 - media_import_folder brings a folder on the user's computer into the Media Library (only files changed since a time, like today) and returns the script files' text there; media_search and media_folders find footage and folders. Each video sorts itself as A-roll (someone talks to the camera) or B-roll (the rest): media_search's roll narrows to one. After adding files, tell the user the answer's said line. media_get reads one clip in full (its description, what is said in it, its folders), media_update changes its title, tags or description, media_add_to_folder files clips in a folder and makes folders inside folders, media_folder_change renames, moves or deletes a folder (its clips stay in the library), media_smart_folder makes a folder sort itself by what the user says goes in it, and media_share makes a share link for a clip or a folder.
@@ -2008,6 +2010,7 @@ export function enrichMessages(stored: AssistantMessage[], latestByAsset?: Reado
       if (!v.cut) return v;
       const cut = v.cut;
       const meta = metaOf(cut.asset);
+      const status = meta && latestDecision(meta)?.status;
       const ed = cutEdit(cut, meta);
       const metaLatest = meta ? Math.max(0, ...meta.versions.filter((x) => !x.removed).map((x) => x.n)) : 0;
       const latest = Math.max(metaLatest, chatLatest.get(cut.asset) ?? 0);
@@ -2018,10 +2021,10 @@ export function enrichMessages(stored: AssistantMessage[], latestByAsset?: Reado
         patch = { state: "removed" };
       } else if (latest > cut.n) {
         patch = { state: "replaced", latest };
-      } else if (updating || meta?.approval?.status === "in_progress") {
-        patch = { state: "updating", ...(meta?.approval?.status === "rejected" ? { rejected: true as const } : {}) };
-      } else if (meta?.approval?.status === "rejected" || meta?.approval?.status === "changes" || meta?.approval?.status === "approved") {
-        patch = { state: meta.approval.status as CutState };
+      } else if (updating || status === "in_progress") {
+        patch = { state: "updating", ...(status === "rejected" ? { rejected: true as const } : {}) };
+      } else if (status === "rejected" || status === "changes" || status === "approved") {
+        patch = { state: status as CutState };
       }
       const isCurrent = !removed && !(latest > cut.n);
       const reviewVersion = removed ? undefined : meta?.versions.find((x) => x.n === cut.n);
@@ -2415,20 +2418,19 @@ export const projectLine = (project: { id: string; name: string }) =>
 function ownOpenNotes(username: string, messages: AssistantMessage[]) {
   const assets = [...new Set(messages.flatMap((m) => (m.media ?? []).flatMap((v) => (v.cut && !v.cut.shown ? [v.cut.asset] : []))).reverse())];
   const out: Array<{ asset: string; name: string; n: number; own: ReturnType<typeof readCommentsSync> }> = [];
-  let lines = 0;
   for (const asset of assets) {
     const meta = readMetaSync(asset);
     if (!meta || meta.deletedAt) continue;
-    // an approved or rejected video is settled and its older comments rest; one written after that is a new instruction
+    // A decision settles earlier comments on its own version only.
     // (four written on an approved video minutes before a message never reached the AI with it)
     const settled = meta.approval?.status === "rejected" || meta.approval?.status === "approved" ? (meta.approval.at ?? Infinity) : 0;
     const kept = new Set(meta.versions.filter((x) => !x.removed).map((x) => x.n));
     const n = Math.max(0, ...kept);
-    // a note left open on an earlier draft is still one to do: nobody did it
-    const own = readCommentsSync(asset).filter((c) => kept.has(c.version) && !c.parentId && !c.resolved && c.user === username && !c.ai && c.text.trim() && c.createdAt > settled).slice(0, 20);
+    const decided = decisionCut(meta.versions, meta.approval)?.n ?? (meta.approval?.of === undefined ? n : undefined);
+    const own = readCommentsSync(asset).filter((c) => kept.has(c.version) && !c.parentId && !c.resolved && c.user === username && !c.ai && c.text.trim() &&
+      (c.version !== decided || Math.max(c.createdAt, c.editedAt ?? 0) > settled));
     if (!own.length) continue;
     out.push({ asset, name: meta.name, n, own });
-    if ((lines += 1 + own.length) >= 60) break;
   }
   return out;
 }
@@ -2439,7 +2441,6 @@ function ownOpenNotes(username: string, messages: AssistantMessage[]) {
  * fresh ones, and sendTurn stamps them on the message that takes them.
  */
 function noteSplit(username: string, messages: AssistantMessage[]) {
-  // shortcut: ownOpenNotes keeps 20 comments a video, so a 21st open one is never sent; split before that cap when someone has that many
   const at = new Map<string, number>();
   // a message whose reply failed took nothing to the AI: its comments are still to send
   messages.forEach((m, i) => {
@@ -2477,9 +2478,9 @@ export function openNotes(username: string, messages: AssistantMessage[], only: 
     ];
   });
   // not said again word for word, and not forgotten: a draft that ignored the open ones was the bug this section fixed
-  const rest = earlier ? `${earlier} more of the user's Review comments on this chat's videos are still open and not repeated here (given earlier in this chat, or not sent yet): get_review lists them, and they still apply to that video's next draft unless the user says otherwise.` : "";
+  const rest = earlier ? `${earlier} more of the user's Review comments on this chat's videos are still open and not repeated here (given earlier in this chat, or not sent yet): get_review lists them. Check which still apply to the requested cut before changing it.` : "";
   if (!out.length) return rest;
-  return [`The user's open comments in Review on the videos this chat made: on the newest draft, or left open on an earlier one and never done. They are the user's instructions for that video's next draft, as much as the messages: whenever you change one of these videos, do its comments too (get_review shows each one's frame and drawing), resolve_comment each one you did, and say which you left and why.\n${out.join("\n")}`, rest].filter(Boolean).join("\n");
+  return [`The user's open comments in Review on the videos this chat made: respect the latest request, including requests to wait or inspect only. Approval of a sample is not approval of a full cut. Match older notes to the current scene (feedback_trace when available), not the old timecode. Preserve accepted changes. For repeated problems inspect similar moments throughout the cut. If wording changed, reconcile the script, performance and captions. Verify the affected range in each requested export, including sound and adjacent cuts, before resolving a note. Report outstanding items and link each delivered version.\n${out.join("\n")}`, rest].filter(Boolean).join("\n");
 }
 
 /** The most a prompt says of what the user wrote before its window. */
@@ -2505,19 +2506,19 @@ const STANDS: Record<string, string> = { approved: "approved", changes: "sent ba
  * them rejected days before, and the user rejected one a second time.
  */
 function videosNow(messages: AssistantMessage[]): string {
-  const assets = [...new Set(messages.flatMap((m) => (m.media ?? []).flatMap((v) => (v.cut && !v.cut.shown ? [v.cut.asset] : []))))].slice(-30);
+  const assets = [...new Set(messages.flatMap((m) => (m.media ?? []).flatMap((v) => (v.cut && !v.cut.shown ? [v.cut.asset] : []))))];
   let rejected = false;
   const lines = assets.flatMap((asset) => {
     const meta = readMetaSync(asset);
     if (!meta || meta.deletedAt) return [];
     const at = `- ${JSON.stringify(meta.name)} (/review/${asset})`;
-    const status = meta.approval?.status ?? "";
+    const status = latestDecision(meta)?.status ?? "";
     if (status === "rejected") {
       rejected = true;
       return [`${at}: rejected`];
     }
     const kept = meta.versions.filter((x) => !x.removed).map((x) => x.n);
-    const open = readCommentsSync(asset).filter((c) => kept.includes(c.version) && !c.parentId && !c.resolved && !c.ai && c.text.trim()).length;
+    const open = readCommentsSync(asset).filter((c) => c.version === kept.at(-1) && !c.parentId && !c.resolved && !c.ai && c.text.trim()).length;
     return [`${at}: Draft ${Math.max(0, ...kept)}, ${STANDS[status] ?? "waiting for the user's review"}${open ? `, ${open} open comment${open === 1 ? "" : "s"}` : ""}`];
   });
   if (lines.length < 2) return "";

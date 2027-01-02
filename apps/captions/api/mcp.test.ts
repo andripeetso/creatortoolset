@@ -532,6 +532,22 @@ describe("Creator Toolset as a remote MCP server", () => {
     expect(res.value).toContain("folder_list is for the assistant only.");
   });
 
+  it("separates an approved opening from its full cut and a completed film in the Review index", async () => {
+    const asset = (count: number, approved: number, open: number) => ({
+      versions: Array.from({ length: count }, (_, i) => ({ n: i + 1, createdAt: 100 + i })),
+      approval: { status: "approved", of: 99 + approved },
+      latestOpenComments: open,
+    });
+    const call = async (path: string) => Response.json(path === "/api/review" ? [asset(6, 5, 71), asset(11, 11, 0)] : []);
+    const response = await handle(call, new Headers({ authorization: full }), {
+      jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: "list_reviews", arguments: {} },
+    }, "https://tools.example.com", user) as { result: { content: { text: string }[] } };
+    expect(JSON.parse(response.result.content[0]!.text).reviews).toMatchObject([
+      { latest_version: 6, approval: "none", latest_open_comments: 71 },
+      { latest_version: 11, approval: "approved", latest_open_comments: 0 },
+    ]);
+  });
+
   it("get_review omits invalid images on 503/409/500 or non-image frame responses and includes an HTTP status note", async () => {
     const fakeJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
     const assetId = "11111111-1111-4111-8111-111111111111";
@@ -546,8 +562,7 @@ describe("Creator Toolset as a remote MCP server", () => {
                 { n: 1, createdAt: 1000, name: "v1.mp4", duration: 30, fps: 30, width: 1920, height: 1080, status: "ready" },
                 { n: 2, createdAt: 2000, name: "v2.mp4", status: "ready" },
               ],
-              approval: { of: 2000, status: "approved" },
-              approvals: [{ version: 1, at: new Date(1200).toISOString(), status: "changes" }],
+              approval: { of: 1000, status: "changes" },
             },
             comments: [
               { id: "c_ok", version: 1, text: "Good frame", author: "ana", t: 2, createdAt: 1000, resolved: false },
@@ -572,7 +587,7 @@ describe("Creator Toolset as a remote MCP server", () => {
     const res = (await handle(
       call,
       new Headers({ authorization: full }),
-      { jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: "get_review", arguments: { link: assetId, frames: 6, version: 1 } } },
+      { jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: "get_review", arguments: { link: `https://tools.example.com/review/${assetId}?v=1`, frames: 6 } } },
       "https://tools.example.com",
       user,
     )) as { result: { content: Array<{ type: string; text?: string; mimeType?: string; data?: string }>; isError?: boolean } };
@@ -580,8 +595,8 @@ describe("Creator Toolset as a remote MCP server", () => {
     expect(res.result.isError).toBeUndefined();
     const images = res.result.content.filter((c) => c.type === "image");
     expect(JSON.parse(res.result.content[0]!.text!)).toMatchObject({
-      approval: "changes", approval_version: 1,
-      versions: [{ approval: "changes" }, { approval: "approved" }],
+      selected_version: 1, approval: "changes", approval_version: 1,
+      versions: [{ approval: "changes", open_notes: 6 }, { n: 2 }],
     });
     // Only c_ok produces an image block — never base64-encoded JSON from 503/409/500/202/json-200
     expect(JSON.parse(res.result.content[0]!.text!).frame_coverage).toMatchObject({
@@ -590,6 +605,10 @@ describe("Creator Toolset as a remote MCP server", () => {
     const later = await handle(call, new Headers({ authorization: full }), {
       jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: "get_review", arguments: { link: assetId, frames: 1, frame_offset: 3, checks: [{ output: "clean", comments: ["c_ok", "c_ok", "other"] }, { output: "captions", comments: [] }] } },
     }, "https://tools.example.com", user) as { result: { content: { text: string }[] } };
+    expect(JSON.parse(later.result.content[0]!.text)).toMatchObject({
+      selected_version: 2, approval: "none", comment_scope: "all versions",
+      versions: [{ approval: "changes", open_notes: 6 }, { open_notes: 0 }],
+    });
     expect(JSON.parse(later.result.content[0]!.text).reported_coverage).toMatchObject([
       { output: "clean", total: 6, reported_checked: 1, unknown: ["other"], missing: ["c_503", "c_409", "c_500", "c_202", "c_json200"] },
       { output: "captions", total: 6, reported_checked: 0 },
